@@ -22,9 +22,10 @@ Double-clicked, `liminal-xiu` opens "Liminal 修" with a black surface, drawn wi
 adapter or surface works; the title names the renderer and the adapter ("Liminal 修 · Vulkan · <adapter>"). With
 neither, a message box says so and it exits with code 2. The first time it takes 2/3 of the work area of the monitor
 it opens on (the taskbar excluded), centred; after that it reopens where it was left, maximised or not, while that
-place is still at least half on a connected monitor's work area. The place is this OS account's: on Windows in
-`HKCU\Software\Liminal\Xiu` (x, y, w, h, maximised), on Linux in `$XDG_STATE_HOME/liminal-xiu/window.toml`
-(`~/.local/state/...`). For checks:
+place is still at least half on a connected monitor's work area (resized if that monitor's scale changed since). It
+is on the screen only once its first black frame is drawn, already maximised if it was left so. The place is this OS
+account's, kept whole: on Windows the string value `place` (`x,y,w,h,maximised,dpi`) in `HKCU\Software\Liminal\Xiu`,
+on Linux `$XDG_STATE_HOME/liminal-xiu/window.toml` (`~/.local/state/...`). For checks:
 
 - `LIMINAL_XIU_STATE=<folder>` keeps the place in `<folder>/window.toml` instead (on either OS);
 - `LIMINAL_XIU_BACKEND=vulkan` or `gl` tries that renderer only;

@@ -1,8 +1,13 @@
 //! Where the window's place is kept, per OS account, before anyone signs in (D10): the registry
-//! on Windows (HKCU\Software\Liminal\Xiu: x, y, w, h, maximised), the XDG state folder on Linux
-//! (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on either
-//! OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`] standing in
-//! for tests, so no test writes the user's registry or folders.
+//! on Windows (HKCU\Software\Liminal\Xiu, the one string value `place`), the XDG state folder on
+//! Linux (liminal-xiu/window.toml). `LIMINAL_XIU_STATE` names a folder that is used instead, on
+//! either OS, for checks and tests. Everything is behind [`PlaceStore`], with [`MemoryStore`]
+//! standing in for tests, and the registry behind [`Registry`], so no test writes the user's
+//! registry or folders.
+//!
+//! A place is kept whole or not at all: the registry's is one value written by one call, the
+//! file is written beside and renamed over, and reading either refuses anything partial or mixed
+//! (the window then opens afresh).
 
 use std::ffi::OsString;
 use std::fs;
@@ -21,6 +26,9 @@ pub const STATE_FILE: &str = "window.toml";
 
 /// The registry key (under HKEY_CURRENT_USER) the place is kept in on Windows.
 pub const REGISTRY_KEY: &str = r"Software\Liminal\Xiu";
+
+/// The registry value (REG_SZ) holding the whole place: `x,y,w,h,maximised,dpi`.
+pub const REGISTRY_VALUE: &str = "place";
 
 /// Something that keeps the window's place between runs.
 pub trait PlaceStore {
@@ -75,14 +83,15 @@ impl FolderStore {
 pub fn place_to_text(place: &WindowPlace) -> String {
     format!(
         "# Liminal Xiu: where its window was last left (this OS account's)\n\
-         x = {}\ny = {}\nw = {}\nh = {}\nmaximised = {}\n",
-        place.x, place.y, place.w, place.h, place.maximised
+         x = {}\ny = {}\nw = {}\nh = {}\nmaximised = {}\ndpi = {}\n",
+        place.x, place.y, place.w, place.h, place.maximised, place.dpi
     )
 }
 
-/// A place from the file's text; `None` when any of its values is missing or unreadable.
+/// A place from the file's text; `None` when any of its values is missing or unreadable (a
+/// file kept before the DPI was, without `dpi`, opens afresh once).
 pub fn place_from_text(text: &str) -> Option<WindowPlace> {
-    let (mut x, mut y, mut w, mut h, mut maximised) = (None, None, None, None, None);
+    let (mut x, mut y, mut w, mut h, mut maximised, mut dpi) = (None, None, None, None, None, None);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -96,6 +105,7 @@ pub fn place_from_text(text: &str) -> Option<WindowPlace> {
             "w" => w = value.parse::<u32>().ok(),
             "h" => h = value.parse::<u32>().ok(),
             "maximised" => maximised = value.parse::<bool>().ok(),
+            "dpi" => dpi = value.parse::<u32>().ok().filter(|d| *d > 0),
             _ => {}
         }
     }
@@ -105,6 +115,7 @@ pub fn place_from_text(text: &str) -> Option<WindowPlace> {
         w: w?,
         h: h?,
         maximised: maximised?,
+        dpi: dpi?,
     })
 }
 
@@ -130,6 +141,87 @@ impl PlaceStore for FolderStore {
         let fresh = self.folder.join(format!("{STATE_FILE}.new"));
         fs::write(&fresh, place_to_text(place))?;
         fs::rename(&fresh, &file)
+    }
+}
+
+/// The registry value's text for a place: `x,y,w,h,maximised,dpi`, maximised as 0 or 1.
+pub fn place_to_value(place: &WindowPlace) -> String {
+    format!(
+        "{},{},{},{},{},{}",
+        place.x,
+        place.y,
+        place.w,
+        place.h,
+        u8::from(place.maximised),
+        place.dpi
+    )
+}
+
+/// A place from the registry value's text; `None` unless it is exactly six fields, each a plain
+/// number of its kind (no spaces, no signs on sizes, maximised 0 or 1, a DPI above 0).
+pub fn place_from_value(value: &str) -> Option<WindowPlace> {
+    let fields: Vec<&str> = value.split(',').collect();
+    let [x, y, w, h, maximised, dpi] = fields[..] else {
+        return None;
+    };
+    let plain = |s: &str| {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    if ![x, y, w, h, maximised, dpi].iter().all(|f| plain(f)) {
+        return None;
+    }
+    Some(WindowPlace {
+        x: x.parse().ok()?,
+        y: y.parse().ok()?,
+        w: w.parse().ok()?,
+        h: h.parse().ok()?,
+        maximised: match maximised {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+        dpi: dpi.parse().ok().filter(|d: &u32| *d > 0)?,
+    })
+}
+
+/// The registry key the place is kept under, as [`RegistryStore`] needs it: one string value
+/// read and written whole. HKCU\Software\Liminal\Xiu on Windows; an in-memory stand-in in tests.
+pub trait Registry {
+    /// The string value `name`, or `None` when there is none.
+    fn read_string(&self, name: &str) -> io::Result<Option<String>>;
+    /// Sets the string value `name` to `value` in one write.
+    fn write_string(&self, name: &str, value: &str) -> io::Result<()>;
+}
+
+/// A store in the registry: the whole place in the one value [`REGISTRY_VALUE`], so a save is a
+/// single write, never part of a place beside part of another.
+#[derive(Debug)]
+pub struct RegistryStore<R: Registry> {
+    registry: R,
+}
+
+impl<R: Registry> RegistryStore<R> {
+    pub fn new(registry: R) -> Self {
+        RegistryStore { registry }
+    }
+}
+
+impl<R: Registry> PlaceStore for RegistryStore<R> {
+    fn load(&self) -> io::Result<Option<WindowPlace>> {
+        let Some(value) = self.registry.read_string(REGISTRY_VALUE)? else {
+            return Ok(None);
+        };
+        let place = place_from_value(&value);
+        if place.is_none() {
+            log::warn!("the kept place {value:?} is unreadable: opening afresh");
+        }
+        Ok(place)
+    }
+
+    fn save(&self, place: &WindowPlace) -> io::Result<()> {
+        self.registry
+            .write_string(REGISTRY_VALUE, &place_to_value(place))
     }
 }
 
@@ -171,36 +263,29 @@ pub fn open_store(location: Option<StateLocation>) -> Box<dyn PlaceStore> {
     match location {
         Some(StateLocation::Folder(folder)) => Box::new(FolderStore::new(folder)),
         #[cfg(windows)]
-        Some(StateLocation::Registry) => Box::new(registry::RegistryStore),
+        Some(StateLocation::Registry) => Box::new(RegistryStore::new(hkcu::XiuKey)),
         #[cfg(not(windows))]
         Some(StateLocation::Registry) => Box::new(MemoryStore::new()),
         None => Box::new(MemoryStore::new()),
     }
 }
 
-/// A position (which may be negative) as the DWORD the registry keeps, and back.
-pub fn to_dword(value: i32) -> u32 {
-    value as u32
-}
-
-pub fn from_dword(value: u32) -> i32 {
-    value as i32
-}
-
 #[cfg(windows)]
-mod registry {
-    //! HKCU\Software\Liminal\Xiu, one REG_DWORD per value. Never used by tests.
-    use super::{PlaceStore, REGISTRY_KEY, from_dword, to_dword};
-    use crate::WindowPlace;
+mod hkcu {
+    //! HKCU\Software\Liminal\Xiu itself: REG_SZ values read and written whole. Never used by
+    //! tests (they use an in-memory [`Registry`]).
+    use super::{REGISTRY_KEY, Registry};
     use std::io;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
+    };
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-        RRF_RT_REG_DWORD, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
     };
 
-    pub struct RegistryStore;
+    pub struct XiuKey;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -214,51 +299,42 @@ mod registry {
         }
     }
 
-    fn read(name: &str) -> io::Result<Option<u32>> {
-        let key = wide(REGISTRY_KEY);
-        let name = wide(name);
-        let mut value: u32 = 0;
-        let mut size = std::mem::size_of::<u32>() as u32;
-        // SAFETY: the strings are NUL-terminated UTF-16 and live across the call; `value` and
-        // `size` are valid for writes of a DWORD.
-        let code = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                name.as_ptr(),
-                RRF_RT_REG_DWORD,
-                ptr::null_mut(),
-                (&mut value as *mut u32).cast(),
-                &mut size,
-            )
-        };
-        if code == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        check(code).map(|()| Some(value))
-    }
-
-    impl PlaceStore for RegistryStore {
-        fn load(&self) -> io::Result<Option<WindowPlace>> {
-            let (Some(x), Some(y), Some(w), Some(h), Some(m)) = (
-                read("x")?,
-                read("y")?,
-                read("w")?,
-                read("h")?,
-                read("maximised")?,
-            ) else {
-                return Ok(None);
-            };
-            Ok(Some(WindowPlace {
-                x: from_dword(x),
-                y: from_dword(y),
-                w,
-                h,
-                maximised: m != 0,
-            }))
+    impl Registry for XiuKey {
+        fn read_string(&self, name: &str) -> io::Result<Option<String>> {
+            let key = wide(REGISTRY_KEY);
+            let name = wide(name);
+            let mut buffer: Vec<u16> = vec![0; 64];
+            loop {
+                let mut size = (buffer.len() * 2) as u32;
+                // SAFETY: the strings are NUL-terminated UTF-16 and live across the call; the
+                // buffer is valid for writes of `size` bytes.
+                let code = unsafe {
+                    RegGetValueW(
+                        HKEY_CURRENT_USER,
+                        key.as_ptr(),
+                        name.as_ptr(),
+                        RRF_RT_REG_SZ,
+                        ptr::null_mut(),
+                        buffer.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                };
+                if code == ERROR_FILE_NOT_FOUND {
+                    return Ok(None);
+                }
+                if code == ERROR_MORE_DATA && buffer.len() < 4096 {
+                    buffer.resize((size as usize).div_ceil(2) + 1, 0);
+                    continue;
+                }
+                check(code)?;
+                let chars = (size as usize / 2).min(buffer.len());
+                let text = &buffer[..chars];
+                let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+                return Ok(Some(String::from_utf16_lossy(&text[..end])));
+            }
         }
 
-        fn save(&self, place: &WindowPlace) -> io::Result<()> {
+        fn write_string(&self, name: &str, value: &str) -> io::Result<()> {
             let key_name = wide(REGISTRY_KEY);
             let mut key: HKEY = ptr::null_mut();
             // SAFETY: the key name is NUL-terminated UTF-16; `key` receives the opened handle.
@@ -275,37 +351,23 @@ mod registry {
                     ptr::null_mut(),
                 )
             })?;
-            let values = [
-                ("x", to_dword(place.x)),
-                ("y", to_dword(place.y)),
-                ("w", place.w),
-                ("h", place.h),
-                ("maximised", u32::from(place.maximised)),
-            ];
-            let mut result = Ok(());
-            for (name, value) in values {
-                let name = wide(name);
-                let bytes = value.to_le_bytes();
-                // SAFETY: `key` is open for writing; the name is NUL-terminated; the data is the
-                // four bytes of a DWORD.
-                let code = unsafe {
-                    RegSetValueExW(
-                        key,
-                        name.as_ptr(),
-                        0,
-                        REG_DWORD,
-                        bytes.as_ptr(),
-                        bytes.len() as u32,
-                    )
-                };
-                if let Err(e) = check(code) {
-                    result = Err(e);
-                    break;
-                }
-            }
+            let name = wide(name);
+            let data = wide(value);
+            // SAFETY: `key` is open for writing; the name is NUL-terminated; the data is the
+            // value's UTF-16 with its terminating NUL, its length in bytes.
+            let code = unsafe {
+                RegSetValueExW(
+                    key,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    (data.len() * 2) as u32,
+                )
+            };
             // SAFETY: `key` was opened above and is closed once.
             unsafe { RegCloseKey(key) };
-            result
+            check(code)
         }
     }
 }
@@ -313,6 +375,7 @@ mod registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -323,6 +386,7 @@ mod tests {
             w: 1280,
             h: 800,
             maximised: true,
+            dpi: 144,
         }
     }
 
@@ -353,6 +417,29 @@ mod tests {
     impl Drop for TempFolder {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The registry key in memory: its string values, each write noted, a write refused on ask.
+    #[derive(Default)]
+    struct InMemoryRegistry {
+        values: RefCell<HashMap<String, String>>,
+        writes: RefCell<Vec<(String, String)>>,
+        refuse_writes: bool,
+    }
+
+    impl Registry for InMemoryRegistry {
+        fn read_string(&self, name: &str) -> io::Result<Option<String>> {
+            Ok(self.values.borrow().get(name).cloned())
+        }
+
+        fn write_string(&self, name: &str, value: &str) -> io::Result<()> {
+            if self.refuse_writes {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refused"));
+            }
+            self.writes.borrow_mut().push((name.into(), value.into()));
+            self.values.borrow_mut().insert(name.into(), value.into());
+            Ok(())
         }
     }
 
@@ -436,10 +523,16 @@ mod tests {
     fn the_file_round_trips_and_refuses_a_half_written_one() {
         let text = place_to_text(&place());
         assert!(text.contains("x = -1500") && text.contains("maximised = true"));
+        assert!(text.contains("dpi = 144"));
         assert_eq!(place_from_text(&text), Some(place()));
         assert_eq!(place_from_text("x = 1\ny = 2\nw = 3\n"), None);
         assert_eq!(
-            place_from_text("x = 1\ny = 2\nw = -3\nh = 4\nmaximised = false"),
+            place_from_text("x = 1\ny = 2\nw = -3\nh = 4\nmaximised = false\ndpi = 96"),
+            None
+        );
+        // kept before the DPI was: opens afresh once
+        assert_eq!(
+            place_from_text("x = 1\ny = 2\nw = 3\nh = 4\nmaximised = false"),
             None
         );
     }
@@ -453,10 +546,88 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_position_survives_the_registrys_dword() {
-        for v in [-32000, -1, 0, 1, 1920, i32::MIN, i32::MAX] {
-            assert_eq!(from_dword(to_dword(v)), v);
+    fn the_registry_value_round_trips_a_whole_place() {
+        assert_eq!(place_to_value(&place()), "-1500,42,1280,800,1,144");
+        assert_eq!(place_from_value("-1500,42,1280,800,1,144"), Some(place()));
+        for v in [-32000, -1, 0, 1920, i32::MIN, i32::MAX] {
+            let p = WindowPlace {
+                x: v,
+                y: v,
+                maximised: false,
+                ..place()
+            };
+            assert_eq!(place_from_value(&place_to_value(&p)), Some(p));
         }
+    }
+
+    #[test]
+    fn a_partial_or_mixed_registry_value_is_refused() {
+        for bad in [
+            "",
+            "-1500,42,1280,800,1", // a field short (written before the DPI, or cut off)
+            "-1500,42,1280,800,1,144,9", // a field over
+            "-1500,42,1280,-800,1,144", // a negative size
+            "-1500,42,1280,800,2,144", // maximised neither 0 nor 1
+            "-1500,42,1280,800,true,144",
+            "-1500,42,1280,800,1,0", // no DPI
+            "-1500, 42,1280,800,1,144",
+            "+1,42,1280,800,1,144",
+            "-1500,42,12a0,800,1,144",
+            "-1500,42,99999999999,800,1,144",
+            "-,42,1280,800,1,144",
+        ] {
+            assert_eq!(place_from_value(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_registry_store_keeps_the_place_in_one_write() {
+        let store = RegistryStore::new(InMemoryRegistry::default());
+        assert_eq!(store.load().unwrap(), None, "nothing kept yet");
+        store.save(&place()).unwrap();
+        assert_eq!(
+            *store.registry.writes.borrow(),
+            vec![(
+                REGISTRY_VALUE.to_string(),
+                "-1500,42,1280,800,1,144".to_string()
+            )],
+            "the whole place in one value, written once"
+        );
+        assert_eq!(store.load().unwrap(), Some(place()));
+        let moved = WindowPlace {
+            x: 7,
+            maximised: false,
+            ..place()
+        };
+        store.save(&moved).unwrap();
+        assert_eq!(store.load().unwrap(), Some(moved));
+        assert_eq!(store.registry.writes.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_registry_write_leaves_the_place_kept_before() {
+        let registry = InMemoryRegistry::default();
+        registry
+            .values
+            .borrow_mut()
+            .insert(REGISTRY_VALUE.into(), place_to_value(&place()));
+        let store = RegistryStore::new(InMemoryRegistry {
+            refuse_writes: true,
+            ..registry
+        });
+        let moved = WindowPlace { x: 7, ..place() };
+        assert!(store.save(&moved).is_err());
+        assert_eq!(store.load().unwrap(), Some(place()));
+    }
+
+    #[test]
+    fn an_unreadable_registry_value_opens_afresh() {
+        let registry = InMemoryRegistry::default();
+        registry
+            .values
+            .borrow_mut()
+            .insert(REGISTRY_VALUE.into(), "-1500,42,1280".into());
+        assert_eq!(RegistryStore::new(registry).load().unwrap(), None);
     }
 
     #[test]

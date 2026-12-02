@@ -9,6 +9,7 @@ use std::fmt;
 
 use wgpu::rwh::HasDisplayHandle;
 use xiu_core::RenderBackend;
+use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
 
 /// The wgpu backend set for one of Xiu's renderers: exactly one backend, never DX12 or Metal.
 pub fn wgpu_backends(backend: RenderBackend) -> wgpu::Backends {
@@ -156,30 +157,12 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Draws a frame: the whole surface black.
-    pub fn render(&mut self) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // drawn now, reconfigured for the next one
-                self.draw(frame);
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                log::debug!("the surface is outdated: reconfiguring");
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                log::warn!("the surface's frame failed validation");
-                return;
-            }
-        };
-        self.draw(frame);
+    /// Draws a frame, the whole surface black, and says whether it was presented: a surface out
+    /// of date or lost is reconfigured and asked once more, a timeout asked once more
+    /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw now,
+    /// or once the window can be seen again.
+    pub fn render(&mut self) -> FrameOutcome {
+        present(&mut WgpuSurface(self))
     }
 
     fn draw(&self, frame: wgpu::SurfaceTexture) {
@@ -208,6 +191,33 @@ impl Renderer {
         }
         self.queue.submit([encoder.finish()]);
         self.queue.present(frame);
+    }
+}
+
+/// The renderer's wgpu surface as `xiu_core::frame` asks for one.
+struct WgpuSurface<'a>(&'a mut Renderer);
+
+impl FrameSurface for WgpuSurface<'_> {
+    type Texture = wgpu::SurfaceTexture;
+
+    fn acquire(&mut self) -> Acquired<wgpu::SurfaceTexture> {
+        match self.0.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Ready(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Acquired::Suboptimal(frame),
+            wgpu::CurrentSurfaceTexture::Outdated => Acquired::Outdated,
+            wgpu::CurrentSurfaceTexture::Lost => Acquired::Lost,
+            wgpu::CurrentSurfaceTexture::Timeout => Acquired::Timeout,
+            wgpu::CurrentSurfaceTexture::Occluded => Acquired::Occluded,
+            wgpu::CurrentSurfaceTexture::Validation => Acquired::Validation,
+        }
+    }
+
+    fn reconfigure(&mut self) {
+        self.0.surface.configure(&self.0.device, &self.0.config);
+    }
+
+    fn draw(&mut self, texture: wgpu::SurfaceTexture) {
+        self.0.draw(texture);
     }
 }
 

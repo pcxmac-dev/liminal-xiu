@@ -7,6 +7,13 @@ The login app is renamed Liminal Xiu, and Xiu's own program starts: its first wi
   pcxmac-dev/liminal-xiu on 2026-12-01 and its package follows. The Python module `liminal_login`, the `liminal-login`
   command, the LiminalLogin task and port 8795 keep their names until T26, so nothing that starts or asks the login
   changes. The README opens as Liminal Xiu's.
+- **Dependents must name liminal-xiu.** pip takes a package's name from its own metadata and refuses a requirement or
+  a direct reference by another, so `liminal-login @ git+...` and `liminal-login>=...` no longer install it. The
+  charts app's `login` extra (liminal-charts 0.2.20) and plugin-login-datastore's `dev` extra and CI (0.2.1) name
+  `liminal-xiu` from https://github.com/pcxmac-dev/liminal-xiu; no other repository named the distribution. An
+  existing virtual environment that holds liminal-login: `pip uninstall liminal-login`, then
+  `pip install -e <this repository>` (both install the same `liminal_login` module and `liminal-login` command, so
+  the old one goes first).
 - **A Rust workspace in xiu/**, beside the Python app in src/ (which Xiu replaces in time): `xiu-core` (the window's
   logic, without a window), `xiu-render` (wgpu 30, built with its Vulkan and OpenGL backends only) and `xiu-app` (the
   executable `liminal-xiu`, winit 0.30). Double-clicked on Windows, it opens "Liminal 修", a black surface that fills
@@ -16,13 +23,27 @@ The login app is renamed Liminal Xiu, and Xiu's own program starts: its first wi
   ends it cleanly.
 - **Where it opens:** where it was last left, maximised or not, while that is still at least half on a connected
   monitor's work area; otherwise 2/3 of the work area of the monitor it opens on (the taskbar excluded), centred,
-  never under 640x400 at that monitor's scale. The place is kept per OS account: `HKCU\Software\Liminal\Xiu` on
-  Windows, the XDG state folder on Linux, or the folder `LIMINAL_XIU_STATE` names (for checks).
+  never under 640x400 at that monitor's scale. The OS's frame (borders, title bar) is measured for the monitor the
+  window is placed on, at its DPI (AdjustWindowRectExForDpi on Windows), and the place keeps the DPI it was measured
+  at: a monitor whose scale was changed since gets the window back at the same size as seen. A window left maximised
+  is kept maximised, also when it was minimised from maximised before it was closed. The place is kept per OS
+  account, whole or not at all: on Windows the one string value `place` (`x,y,w,h,maximised,dpi`) under
+  `HKCU\Software\Liminal\Xiu`, written by one call; the XDG state folder's `window.toml` on Linux, or the folder
+  `LIMINAL_XIU_STATE` names (for checks), written beside and renamed over. A partial or mixed place is refused, and
+  the window opens afresh.
+- **On the screen only once drawn:** the window is made hidden (and cloaked on Windows), placed, maximised if it was
+  left so (shown to the OS only while cloaked, so its first frame is drawn at the maximised size and nothing jumps),
+  and put on the screen once a black frame was presented, tried again every 16 ms until then (after 30 misses a
+  message box says so and it exits non-zero). A frame not presented is never dropped silently: a surface out of
+  date or lost is reconfigured and asked once more, a timeout asked once more, and otherwise a redraw is asked for
+  (when the window can be seen again, if it is covered), up to 30 in a row. Nothing is drawn while the window is
+  minimised or has no size.
 - **CI:** a `xiu` job on Windows and Ubuntu runs cargo fmt --check, clippy (-D warnings), build and test; the Python
   jobs are unchanged. The Rust tests open no window and start no process: the place is kept through a trait with an
   in-memory stand-in, and in a temporary folder through `LIMINAL_XIU_STATE`.
-- Linux's window (Wayland, X11) and the message box there come next week; liminal-net joins when Xiu first talks to
-  another node.
+- Linux's window (Wayland, X11) and the message box there come next week.
+- **liminal-net is not a dependency yet:** it joins when Xiu first talks to another node. This is the main session's
+  pick under the user's D11 (the node network comes in with the first node-to-node call), not a step left out.
 
 ## 0.20.5 (2026-12-01)
 

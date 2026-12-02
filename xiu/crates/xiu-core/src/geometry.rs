@@ -46,15 +46,27 @@ pub struct WorkArea {
 }
 
 /// How much the OS's frame (borders, title bar) adds to the drawing surface, in physical pixels:
-/// the outer size less the inner size of a window just made.
+/// the outer size less the inner size. It grows with the monitor's DPI, so it is measured for the
+/// monitor the window is placed on (on Windows, AdjustWindowRectExForDpi at that monitor's DPI).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     pub w: u32,
     pub h: u32,
 }
 
-/// The window's place: its outer top-left corner, its inner (drawing surface) size, and whether
-/// it was maximised. When maximised, x/y/w/h are the place it returns to when restored.
+/// A frame measured at one scale, as it would be at another (where the OS cannot measure it).
+pub fn scale_frame(frame: Frame, from: f64, to: f64) -> Frame {
+    let (from, to) = (scale_of(dpi_of(from)), scale_of(dpi_of(to)));
+    let at = |len: u32| (f64::from(len) * to / from).round() as u32;
+    Frame {
+        w: at(frame.w),
+        h: at(frame.h),
+    }
+}
+
+/// The window's place: its outer top-left corner, its inner (drawing surface) size, whether it
+/// was maximised, and the DPI of the monitor it was on (96 at 100 %), which its physical size
+/// was measured at. When maximised, x/y/w/h are the place it returns to when restored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowPlace {
     pub x: i32,
@@ -62,6 +74,24 @@ pub struct WindowPlace {
     pub w: u32,
     pub h: u32,
     pub maximised: bool,
+    pub dpi: u32,
+}
+
+/// The DPI of a monitor at 100 % (a scale factor of 1.0).
+pub const BASE_DPI: u32 = 96;
+
+/// A scale factor as a DPI (1.5 is 144); a scale that is not a positive number is 100 %.
+pub fn dpi_of(scale: f64) -> u32 {
+    if scale.is_finite() && scale > 0.0 {
+        (scale * f64::from(BASE_DPI)).round().max(1.0) as u32
+    } else {
+        BASE_DPI
+    }
+}
+
+/// A DPI as a scale factor (144 is 1.5).
+pub fn scale_of(dpi: u32) -> f64 {
+    f64::from(dpi.max(1)) / f64::from(BASE_DPI)
 }
 
 impl WindowPlace {
@@ -84,7 +114,7 @@ pub const FIRST_SHARE: (u32, u32) = (2, 3);
 
 /// The place the first time: the outer window 2/3 of the work area each way, centred in it.
 /// The surface is never smaller than [`MIN_LOGICAL`] at the monitor's scale, nor larger than the
-/// work area allows.
+/// work area allows. `frame` is the frame at this monitor's DPI.
 pub fn first_place(work: WorkArea, frame: Frame) -> WindowPlace {
     let (num, den) = FIRST_SHARE;
     let share = |len: u32| (u64::from(len) * u64::from(num) / u64::from(den)) as u32;
@@ -115,6 +145,45 @@ pub fn first_place(work: WorkArea, frame: Frame) -> WindowPlace {
         w,
         h,
         maximised: false,
+        dpi: dpi_of(work.scale),
+    }
+}
+
+/// The work area holding most of `outer` (`None` when it is on none).
+pub fn holding_most(outer: &Rect, works: &[WorkArea]) -> Option<WorkArea> {
+    works
+        .iter()
+        .map(|w| (outer.overlap(&w.rect), *w))
+        .filter(|(on, _)| *on > 0)
+        .max_by_key(|(on, _)| *on)
+        .map(|(_, w)| w)
+}
+
+/// A kept place on the monitor it is on now: when that monitor's DPI is no longer the one the
+/// place was measured at (its scale was changed since), the size is scaled by the change, so the
+/// window keeps its size as seen; the corner stays where it was.
+pub fn rescaled(
+    place: WindowPlace,
+    works: &[WorkArea],
+    frame_for: impl Fn(f64) -> Frame,
+) -> WindowPlace {
+    let outer = place.outer(frame_for(scale_of(place.dpi)));
+    let Some(now) = holding_most(&outer, works).map(|w| dpi_of(w.scale)) else {
+        return place;
+    };
+    if now == place.dpi || place.dpi == 0 {
+        return place;
+    }
+    let at = |len: u32| (u64::from(len) * u64::from(now) / u64::from(place.dpi)) as u32;
+    log::info!(
+        "the kept place was measured at {} DPI; its monitor is at {now} now: rescaled",
+        place.dpi
+    );
+    WindowPlace {
+        w: at(place.w),
+        h: at(place.h),
+        dpi: now,
+        ..place
     }
 }
 
@@ -130,23 +199,26 @@ pub fn restorable(place: &WindowPlace, works: &[WorkArea], frame: Frame) -> bool
     on_screen * 2 >= outer.area()
 }
 
-/// The place Xiu opens at: the kept one if [`restorable`], else [`first_place`] on `opening_on`
-/// (the monitor the new window appeared on). `None` when there is no monitor to measure.
+/// The place Xiu opens at: the kept one, [`rescaled`] to its monitor's DPI now, if
+/// [`restorable`]; else [`first_place`] on `opening_on` (the monitor the new window appeared on).
+/// `frame_for` gives the OS's frame at a scale factor, so each monitor's place is measured with
+/// its own frame. `None` when there is no monitor to measure.
 pub fn opening_place(
     kept: Option<WindowPlace>,
     works: &[WorkArea],
     opening_on: Option<WorkArea>,
-    frame: Frame,
+    frame_for: impl Fn(f64) -> Frame,
 ) -> Option<WindowPlace> {
-    if let Some(place) = kept {
-        if restorable(&place, works, frame) {
+    if let Some(kept) = kept {
+        let place = rescaled(kept, works, &frame_for);
+        if restorable(&place, works, frame_for(scale_of(place.dpi))) {
             return Some(place);
         }
-        log::info!("the kept window place {place:?} is no longer on a monitor: opening afresh");
+        log::info!("the kept window place {kept:?} is no longer on a monitor: opening afresh");
     }
     opening_on
         .or_else(|| works.first().copied())
-        .map(|work| first_place(work, frame))
+        .map(|work| first_place(work, frame_for(work.scale)))
 }
 
 /// What to remember as the window's normal place after it moved or resized: nothing while it is
@@ -157,6 +229,7 @@ pub fn normal_place(
     size: (u32, u32),
     minimised: bool,
     maximised: bool,
+    scale: f64,
 ) -> Option<WindowPlace> {
     if minimised || maximised || size.0 == 0 || size.1 == 0 {
         return None;
@@ -167,7 +240,88 @@ pub fn normal_place(
         w: size.0,
         h: size.1,
         maximised: false,
+        dpi: dpi_of(scale),
     })
+}
+
+/// The window as the OS reports it after a move or a resize.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observed {
+    pub position: (i32, i32),
+    pub size: (u32, u32),
+    pub minimised: bool,
+    pub maximised: bool,
+    pub scale: f64,
+}
+
+/// What the window's place to keep is, followed as it moves, resizes, maximises and minimises:
+/// its last normal place, and whether it was maximised when last not minimised. A window
+/// minimised from maximised comes back maximised, so it is kept so, although the OS no longer
+/// reports it maximised while it is minimised.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlaceTracker {
+    normal: Option<WindowPlace>,
+    maximised: bool,
+}
+
+impl PlaceTracker {
+    /// Following from the place the window opened at.
+    pub fn new(opened_at: Option<WindowPlace>) -> Self {
+        PlaceTracker {
+            normal: opened_at.map(|p| WindowPlace {
+                maximised: false,
+                ..p
+            }),
+            maximised: opened_at.is_some_and(|p| p.maximised),
+        }
+    }
+
+    /// The window as it is now. A window with no size is minimised.
+    pub fn observe(&mut self, now: Observed) {
+        let minimised = now.minimised || now.size.0 == 0 || now.size.1 == 0;
+        if !minimised {
+            self.maximised = now.maximised;
+        }
+        if let Some(p) = normal_place(now.position, now.size, minimised, now.maximised, now.scale) {
+            self.normal = Some(p);
+        }
+    }
+
+    /// The place to keep: the normal place, maximised as it was last seen while not minimised.
+    pub fn to_keep(&self) -> Option<WindowPlace> {
+        self.normal.map(|n| WindowPlace {
+            maximised: self.maximised,
+            ..n
+        })
+    }
+}
+
+/// Whether to draw now: never while the window is minimised or has no size (there is nothing to
+/// draw on; it is drawn again when it is restored).
+pub fn should_draw(size: (u32, u32), minimised: bool) -> bool {
+    !minimised && size.0 > 0 && size.1 > 0
+}
+
+/// How the window comes on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RevealPlan {
+    /// Maximised while still off the screen, so its first frame is drawn at the maximised size
+    /// and it never jumps from its normal size.
+    pub maximise_before_first_frame: bool,
+    /// Shown to the OS while cloaked, before the first frame: on Windows a hidden window cannot
+    /// be maximised without being shown, and a cloaked one is shown to the OS but not drawn on
+    /// the screen until it is uncloaked.
+    pub show_cloaked_before_first_frame: bool,
+}
+
+impl RevealPlan {
+    /// The plan for a window opening `maximised` or not, on an OS that `can_cloak` (Windows) or not.
+    pub fn new(maximised: bool, can_cloak: bool) -> Self {
+        RevealPlan {
+            maximise_before_first_frame: maximised,
+            show_cloaked_before_first_frame: maximised && can_cloak,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,10 +401,11 @@ mod tests {
             w: 1000,
             h: 700,
             maximised: true,
+            dpi: 96,
         };
         assert!(restorable(&kept, &works, FRAME));
         assert_eq!(
-            opening_place(Some(kept), &works, Some(works[0]), FRAME),
+            opening_place(Some(kept), &works, Some(works[0]), |_| FRAME),
             Some(kept)
         );
     }
@@ -265,10 +420,11 @@ mod tests {
             w: 1200,
             h: 800,
             maximised: false,
+            dpi: 96,
         };
         assert!(!restorable(&kept, &works, FRAME));
         assert_eq!(
-            opening_place(Some(kept), &works, Some(works[0]), FRAME),
+            opening_place(Some(kept), &works, Some(works[0]), |_| FRAME),
             Some(first_place(works[0], FRAME))
         );
     }
@@ -283,6 +439,7 @@ mod tests {
             w: 1000 - FRAME.w,
             h: 500 - FRAME.h,
             maximised: false,
+            dpi: 96,
         };
         assert!(!restorable(&mostly_off, &works, FRAME));
         // exactly half on
@@ -304,6 +461,7 @@ mod tests {
             w: 1200 - FRAME.w,
             h: 1000 - FRAME.h,
             maximised: false,
+            dpi: 96,
         };
         let outer = across.outer(FRAME);
         assert!(outer.overlap(&works[0].rect) * 2 < outer.area());
@@ -321,6 +479,7 @@ mod tests {
             w: 0,
             h: 600,
             maximised: false,
+            dpi: 96,
         };
         assert!(!restorable(&empty, &works, FRAME));
     }
@@ -329,30 +488,155 @@ mod tests {
     fn without_a_kept_place_it_opens_on_the_monitor_it_appeared_on() {
         let works = [work(0, 0, 1920, 1032, 1.0), work(1920, 0, 2560, 1392, 1.5)];
         assert_eq!(
-            opening_place(None, &works, Some(works[1]), FRAME),
+            opening_place(None, &works, Some(works[1]), |_| FRAME),
             Some(first_place(works[1], FRAME))
         );
         assert_eq!(
-            opening_place(None, &works, None, FRAME),
+            opening_place(None, &works, None, |_| FRAME),
             Some(first_place(works[0], FRAME))
         );
-        assert_eq!(opening_place(None, &[], None, FRAME), None);
+        assert_eq!(opening_place(None, &[], None, |_| FRAME), None);
     }
 
     #[test]
     fn a_minimised_or_maximised_window_is_not_its_normal_place() {
-        assert_eq!(normal_place((-32000, -32000), (0, 0), true, false), None);
-        assert_eq!(normal_place((0, 0), (1920, 1009), false, true), None);
-        assert_eq!(normal_place((5, 5), (0, 10), false, false), None);
         assert_eq!(
-            normal_place((-5, 7), (800, 600), false, false),
+            normal_place((-32000, -32000), (0, 0), true, false, 1.0),
+            None
+        );
+        assert_eq!(normal_place((0, 0), (1920, 1009), false, true, 1.0), None);
+        assert_eq!(normal_place((5, 5), (0, 10), false, false, 1.0), None);
+        assert_eq!(
+            normal_place((-5, 7), (800, 600), false, false, 1.5),
             Some(WindowPlace {
                 x: -5,
                 y: 7,
                 w: 800,
                 h: 600,
-                maximised: false
+                maximised: false,
+                dpi: 144,
             })
         );
+    }
+
+    /// The frame as Windows gives it at a scale: borders and title bar grow with the DPI.
+    fn frame_at(scale: f64) -> Frame {
+        scale_frame(FRAME, 1.0, scale)
+    }
+
+    #[test]
+    fn the_frame_is_measured_at_the_scale_of_the_monitor_the_window_opens_on() {
+        // opening on a 200 % monitor: its frame is twice the 100 % one
+        let works = [work(0, 0, 1920, 1032, 1.0), work(1920, 0, 3840, 2080, 2.0)];
+        let p = opening_place(None, &works, Some(works[1]), frame_at).unwrap();
+        assert_eq!(frame_at(2.0), Frame { w: 32, h: 78 });
+        assert_eq!(p, first_place(works[1], frame_at(2.0)));
+        let outer = p.outer(frame_at(2.0));
+        assert_eq!((outer.w, outer.h), (3840 * 2 / 3, 2080 * 2 / 3));
+        assert_eq!(p.dpi, 192);
+    }
+
+    #[test]
+    fn a_kept_place_is_rescaled_when_its_monitors_scale_changed() {
+        // kept at 100 %; the monitor is at 150 % now: the same size as seen, the corner kept
+        let works = [work(0, 0, 2560, 1392, 1.5)];
+        let kept = WindowPlace {
+            x: 100,
+            y: 50,
+            w: 1000,
+            h: 600,
+            maximised: true,
+            dpi: 96,
+        };
+        let p = opening_place(Some(kept), &works, Some(works[0]), frame_at).unwrap();
+        assert_eq!(
+            p,
+            WindowPlace {
+                w: 1500,
+                h: 900,
+                dpi: 144,
+                ..kept
+            }
+        );
+        // on a monitor whose scale did not change it is as kept
+        let same = WindowPlace { dpi: 144, ..kept };
+        assert_eq!(
+            opening_place(Some(same), &works, None, frame_at),
+            Some(same)
+        );
+    }
+
+    #[test]
+    fn a_window_minimised_from_maximised_is_kept_maximised() {
+        let normal = WindowPlace {
+            x: 10,
+            y: 20,
+            w: 800,
+            h: 600,
+            maximised: false,
+            dpi: 96,
+        };
+        let mut t = PlaceTracker::new(Some(normal));
+        let seen = |position, size, minimised, maximised| Observed {
+            position,
+            size,
+            minimised,
+            maximised,
+            scale: 1.0,
+        };
+        // maximised, then minimised (Windows: -32000,-32000, 0x0, no longer maximised), then closed
+        t.observe(seen((-8, -8), (1920, 1009), false, true));
+        t.observe(seen((-32000, -32000), (0, 0), true, false));
+        t.observe(seen((-32000, -32000), (0, 0), false, false));
+        assert_eq!(
+            t.to_keep(),
+            Some(WindowPlace {
+                maximised: true,
+                ..normal
+            })
+        );
+        // restored to normal and moved: kept normal, where it was moved to
+        t.observe(seen((30, 40), (800, 600), false, false));
+        assert_eq!(
+            t.to_keep(),
+            Some(WindowPlace {
+                x: 30,
+                y: 40,
+                ..normal
+            })
+        );
+        // a window opened maximised from a kept place is kept maximised until seen otherwise
+        let opened = PlaceTracker::new(Some(WindowPlace {
+            maximised: true,
+            ..normal
+        }));
+        assert_eq!(opened.to_keep().map(|p| p.maximised), Some(true));
+    }
+
+    #[test]
+    fn nothing_is_drawn_while_minimised_or_without_a_size() {
+        assert!(!should_draw((0, 0), false));
+        assert!(!should_draw((800, 0), false));
+        assert!(!should_draw((800, 600), true));
+        assert!(should_draw((800, 600), false));
+    }
+
+    #[test]
+    fn a_maximised_window_is_maximised_before_its_first_frame() {
+        let on_windows = RevealPlan::new(true, true);
+        assert!(on_windows.maximise_before_first_frame);
+        assert!(on_windows.show_cloaked_before_first_frame);
+        let elsewhere = RevealPlan::new(true, false);
+        assert!(elsewhere.maximise_before_first_frame);
+        assert!(!elsewhere.show_cloaked_before_first_frame);
+        let normal = RevealPlan::new(false, true);
+        assert!(!normal.maximise_before_first_frame && !normal.show_cloaked_before_first_frame);
+    }
+
+    #[test]
+    fn scales_are_dpis() {
+        assert_eq!((dpi_of(1.0), dpi_of(1.25), dpi_of(1.5)), (96, 120, 144));
+        assert_eq!((dpi_of(0.0), dpi_of(f64::NAN)), (96, 96));
+        assert_eq!(scale_of(144), 1.5);
     }
 }

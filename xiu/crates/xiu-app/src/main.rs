@@ -9,34 +9,47 @@
 
 mod monitors;
 mod notice;
+mod os;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
-use xiu_core::geometry::{normal_place, opening_place};
+use xiu_core::frame::{FirstFrame, FirstStep, MAX_MISSES_IN_A_ROW, Misses, Next};
+use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
-use xiu_core::{Frame, RenderBackend, WindowPlace};
+use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
 const EXIT_NO_RENDERER: i32 = 2;
 /// The exit code when the window could not be made at all.
 const EXIT_NO_WINDOW: i32 = 3;
+/// How soon the first frame is tried again while the window is still off the screen.
+const FIRST_FRAME_RETRY: Duration = Duration::from_millis(16);
 
 struct Xiu {
     store: Box<dyn PlaceStore>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    /// The place to keep: the last one the window had while neither minimised nor maximised.
-    normal: Option<WindowPlace>,
+    /// The place to keep, followed as the window moves, resizes, maximises and minimises.
+    tracker: PlaceTracker,
+    /// How the window comes on the screen.
+    plan: RevealPlan,
+    /// Whether the window is cloaked now (Windows).
+    cloaked: bool,
+    /// Whether the window is on the screen (its first frame presented).
+    revealed: bool,
+    first: FirstFrame,
+    misses: Misses,
     exit_code: i32,
 }
 
@@ -47,20 +60,28 @@ impl Xiu {
             order,
             window: None,
             renderer: None,
-            normal: None,
+            tracker: PlaceTracker::default(),
+            plan: RevealPlan::new(false, false),
+            cloaked: false,
+            revealed: false,
+            first: FirstFrame::new(),
+            misses: Misses::new(),
             exit_code: 0,
         }
     }
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, code: i32, text: &str) {
         log::error!("{}", text.replace('\n', " "));
+        self.renderer = None;
+        self.window = None;
         notice::error(APP_TITLE, text);
         self.exit_code = code;
         event_loop.exit();
     }
 
-    /// Makes the window hidden, places it, starts the renderer, draws the first black frame,
-    /// then shows it: nothing flashes white or jumps.
+    /// Makes the window off the screen (hidden, and cloaked on Windows), places it at its own
+    /// monitor's DPI, maximises it if it was left so, starts the renderer at that size, and puts
+    /// it on the screen only once a black frame was presented: nothing flashes white or jumps.
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let attributes = Window::default_attributes()
             .with_title(APP_TITLE)
@@ -76,13 +97,18 @@ impl Xiu {
                 return;
             }
         };
+        self.cloaked = os::set_cloaked(&window, true);
         monitors::log_dpi_awareness();
 
-        let outer = window.outer_size();
-        let inner = window.inner_size();
-        let frame = Frame {
+        let (outer, inner) = (window.outer_size(), window.inner_size());
+        let measured = Frame {
             w: outer.width.saturating_sub(inner.width),
             h: outer.height.saturating_sub(inner.height),
+        };
+        let measured_at = window.scale_factor();
+        let frame_for = |scale: f64| {
+            os::frame_at(&window, scale)
+                .unwrap_or_else(|| scale_frame(measured, measured_at, scale))
         };
         let works = monitors::work_areas(event_loop);
         let opening_on = window
@@ -95,15 +121,23 @@ impl Xiu {
                 None
             }
         };
-        let place = opening_place(kept, &works, opening_on, frame);
-        log::info!("monitors {works:?}, frame {frame:?}, kept {kept:?}, opening at {place:?}");
+        let place = opening_place(kept, &works, opening_on, frame_for);
+        log::info!(
+            "monitors {works:?}; frame {measured:?} measured at scale {measured_at}, {:?} computed; \
+             kept {kept:?}, opening at {place:?}",
+            frame_for(measured_at)
+        );
         if let Some(p) = place {
             window.set_outer_position(PhysicalPosition::new(p.x, p.y));
             let _ = window.request_inner_size(PhysicalSize::new(p.w, p.h));
-            self.normal = Some(WindowPlace {
-                maximised: false,
-                ..p
-            });
+        }
+        self.tracker = PlaceTracker::new(place);
+        self.plan = RevealPlan::new(place.is_some_and(|p| p.maximised), self.cloaked);
+        if self.plan.show_cloaked_before_first_frame {
+            window.set_visible(true);
+        }
+        if self.plan.maximise_before_first_frame {
+            window.set_maximized(true);
         }
 
         let size = window.inner_size();
@@ -114,12 +148,17 @@ impl Xiu {
             (size.width, size.height),
             &self.order,
         ) {
-            Ok(mut renderer) => {
+            Ok(renderer) => {
                 window.set_title(&window_title(Some((
                     renderer.backend(),
                     renderer.adapter_name(),
                 ))));
-                renderer.render();
+                log::info!(
+                    "the first frame at {}x{} (maximised {})",
+                    size.width,
+                    size.height,
+                    os::is_maximised(&window)
+                );
                 self.renderer = Some(renderer);
             }
             Err(e) => {
@@ -132,39 +171,96 @@ impl Xiu {
                 return;
             }
         }
-        window.set_visible(true);
-        if place.is_some_and(|p| p.maximised) {
-            window.set_maximized(true);
-        }
-        window.request_redraw();
         self.window = Some(window);
+        self.try_first_frame(event_loop);
     }
 
-    /// Notes the window's normal place after it moved or was resized.
-    fn note_place(&mut self) {
+    /// Draws the first frame while the window is off the screen; puts it on the screen once that
+    /// frame was presented, else tries again shortly (or, after too many, says so and ends).
+    fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
+            return;
+        };
+        let outcome = renderer.render();
+        match self.first.after(outcome) {
+            FirstStep::Reveal => {
+                let size = window.inner_size();
+                log::info!(
+                    "the first black frame is presented at {}x{}: showing the window",
+                    size.width,
+                    size.height
+                );
+                if !self.plan.show_cloaked_before_first_frame {
+                    window.set_visible(true);
+                }
+                if self.cloaked {
+                    self.cloaked = !os::set_cloaked(window, false);
+                }
+                self.revealed = true;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            FirstStep::TryAgain => {
+                log::debug!("the first frame was not presented ({outcome:?}): trying again");
+                event_loop
+                    .set_control_flow(ControlFlow::WaitUntil(Instant::now() + FIRST_FRAME_RETRY));
+            }
+            FirstStep::GiveUp => {
+                let text = format!(
+                    "{APP_TITLE} could not draw its first frame ({MAX_MISSES_IN_A_ROW} attempts)."
+                );
+                self.fail(event_loop, EXIT_NO_RENDERER, &text);
+            }
+        }
+    }
+
+    /// Draws a frame now, unless the window is minimised or has no size; asks for another when
+    /// it was not presented.
+    fn draw(&mut self) {
+        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
+            return;
+        };
+        let size = window.inner_size();
+        let minimised = window.is_minimized().unwrap_or(false);
+        if !should_draw((size.width, size.height), minimised) {
+            log::trace!("not drawn: minimised or without a size");
+            return;
+        }
+        renderer.resize((size.width, size.height));
+        let outcome = renderer.render();
+        match self.misses.after(outcome) {
+            Next::Nothing => {}
+            Next::Redraw => window.request_redraw(),
+            Next::WaitUntilVisible => log::debug!("the window cannot be seen: drawn when it can"),
+            Next::GiveUp => {
+                if self.misses.in_a_row() == MAX_MISSES_IN_A_ROW + 1 {
+                    log::warn!(
+                        "{MAX_MISSES_IN_A_ROW} frames in a row were not presented: no more \
+                         redraws asked until the window changes"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Notes the window as it is now, for the place to keep.
+    fn observe(&mut self) {
         let Some(window) = &self.window else { return };
         let Ok(pos) = window.outer_position() else {
             return;
         };
         let size = window.inner_size();
-        let minimised = window.is_minimized().unwrap_or(false);
-        if let Some(p) = normal_place(
-            (pos.x, pos.y),
-            (size.width, size.height),
-            minimised,
-            window.is_maximized(),
-        ) {
-            self.normal = Some(p);
-        }
+        self.tracker.observe(Observed {
+            position: (pos.x, pos.y),
+            size: (size.width, size.height),
+            minimised: window.is_minimized().unwrap_or(false),
+            maximised: os::is_maximised(window),
+            scale: window.scale_factor(),
+        });
     }
 
     /// Keeps the place for the next run, and closes.
     fn close(&mut self, event_loop: &ActiveEventLoop) {
-        if let (Some(window), Some(normal)) = (&self.window, self.normal) {
-            let place = WindowPlace {
-                maximised: window.is_maximized(),
-                ..normal
-            };
+        if let Some(place) = self.tracker.to_keep() {
             match self.store.save(&place) {
                 Ok(()) => log::info!("kept the window place {place:?}"),
                 Err(e) => log::warn!("the window place could not be kept: {e}"),
@@ -183,6 +279,12 @@ impl ApplicationHandler for Xiu {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() && !self.revealed && self.exit_code == 0 {
+            self.try_first_frame(event_loop);
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
@@ -191,24 +293,34 @@ impl ApplicationHandler for Xiu {
             }
             WindowEvent::Resized(size) => {
                 log::debug!("resized to {}x{}", size.width, size.height);
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize((size.width, size.height));
-                    // drawn at once, at the new size: the old frame is never stretched to fit
-                    renderer.render();
+                // the window's size now: a Resized queued while it was opening can be out of date
+                if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+                    let now = window.inner_size();
+                    renderer.resize((now.width, now.height));
                 }
-                self.note_place();
+                self.observe();
+                if self.revealed {
+                    // drawn at once, at the new size: the old frame is never stretched to fit
+                    self.draw();
+                }
             }
             WindowEvent::Moved(pos) => {
                 log::debug!("moved to {},{}", pos.x, pos.y);
-                self.note_place();
+                self.observe();
             }
             WindowEvent::RedrawRequested => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.render();
+                if self.revealed {
+                    self.draw();
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 log::debug!("scale factor now {scale_factor}");
+            }
+            WindowEvent::Occluded(occluded) => {
+                log::debug!("occluded: {occluded}");
+                if !occluded && let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             WindowEvent::Focused(focused) => log::debug!("focused: {focused}"),
             WindowEvent::KeyboardInput { event, .. } => log::debug!(
@@ -232,7 +344,6 @@ impl ApplicationHandler for Xiu {
                 log::debug!("wheel {delta:?} {phase:?}")
             }
             WindowEvent::Touch(t) => log::debug!("touch {:?} at {:?}", t.phase, t.location),
-            WindowEvent::Occluded(occluded) => log::debug!("occluded: {occluded}"),
             _ => {}
         }
     }
