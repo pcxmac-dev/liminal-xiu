@@ -1,6 +1,7 @@
-//! The renderers Xiu tries, in order: Vulkan first, OpenGL when no Vulkan adapter or surface
-//! works (D10, O6). DirectX and Metal are not renderers Xiu knows: there is no value for them
-//! here, and they are not compiled into wgpu (the workspace's Cargo.toml).
+//! The renderers Xiu tries, in order: natively Vulkan first, OpenGL when no Vulkan adapter or
+//! surface works; in a browser WebGPU first, WebGL when WebGPU gives no adapter (D10, O6).
+//! DirectX and Metal are not renderers Xiu knows: there is no value for them here, and they are
+//! not compiled into wgpu (xiu-render's Cargo.toml).
 
 use std::fmt;
 
@@ -10,6 +11,10 @@ pub enum RenderBackend {
     Vulkan,
     /// OpenGL (wgpu's GLES backend: WGL on Windows, EGL on Linux).
     Gl,
+    /// WebGPU, in a browser.
+    WebGpu,
+    /// WebGL 2, in a browser (wgpu's GLES backend on the page's canvas).
+    WebGl,
 }
 
 impl RenderBackend {
@@ -18,6 +23,8 @@ impl RenderBackend {
         match self {
             RenderBackend::Vulkan => "Vulkan",
             RenderBackend::Gl => "OpenGL",
+            RenderBackend::WebGpu => "WebGPU",
+            RenderBackend::WebGl => "WebGL",
         }
     }
 }
@@ -46,6 +53,38 @@ pub fn attempt_order(choice: Option<&str>) -> Vec<RenderBackend> {
             default
         }
     }
+}
+
+/// The address's query parameter that narrows the browser's order to one renderer for a check
+/// (`?backend=webgl` or `?backend=webgpu`); without it both are tried, WebGPU first.
+pub const BACKEND_QUERY: &str = "backend";
+
+/// The order a browser tries renderers in, from the value of [`BACKEND_QUERY`] (if given).
+/// An unknown value is ignored (a warning is logged) and the default order is used.
+pub fn web_attempt_order(choice: Option<&str>) -> Vec<RenderBackend> {
+    let default = vec![RenderBackend::WebGpu, RenderBackend::WebGl];
+    match choice.map(|c| c.trim().to_ascii_lowercase()) {
+        None => default,
+        Some(c) if c.is_empty() => default,
+        Some(c) if c == "webgpu" => vec![RenderBackend::WebGpu],
+        Some(c) if c == "webgl" || c == "gl" => vec![RenderBackend::WebGl],
+        Some(other) => {
+            log::warn!(
+                "{BACKEND_QUERY}={other:?} is not webgpu or webgl: trying WebGPU, then WebGL"
+            );
+            default
+        }
+    }
+}
+
+/// The value of one parameter in an address's query ("?a=1&backend=webgl"), as given.
+pub fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
 }
 
 #[cfg(test)]
@@ -83,8 +122,35 @@ mod tests {
     }
 
     #[test]
-    fn the_names_shown_are_vulkan_and_opengl() {
+    fn the_names_shown_are_the_four_renderers() {
         assert_eq!(RenderBackend::Vulkan.to_string(), "Vulkan");
         assert_eq!(RenderBackend::Gl.to_string(), "OpenGL");
+        assert_eq!(RenderBackend::WebGpu.to_string(), "WebGPU");
+        assert_eq!(RenderBackend::WebGl.to_string(), "WebGL");
+    }
+
+    #[test]
+    fn a_browser_tries_webgpu_before_webgl() {
+        let both = vec![RenderBackend::WebGpu, RenderBackend::WebGl];
+        assert_eq!(web_attempt_order(None), both);
+        assert_eq!(web_attempt_order(Some("")), both);
+        assert_eq!(web_attempt_order(Some("WebGL")), vec![RenderBackend::WebGl]);
+        assert_eq!(
+            web_attempt_order(Some("webgpu")),
+            vec![RenderBackend::WebGpu]
+        );
+        assert_eq!(web_attempt_order(Some("vulkan")), both);
+    }
+
+    #[test]
+    fn a_query_parameter_is_read_from_the_address() {
+        assert_eq!(query_value("?backend=webgl", "backend"), Some("webgl"));
+        assert_eq!(
+            query_value("?a=1&backend=webgpu&b", "backend"),
+            Some("webgpu")
+        );
+        assert_eq!(query_value("?backend", "backend"), Some(""));
+        assert_eq!(query_value("", "backend"), None);
+        assert_eq!(query_value("?backends=x", "backend"), None);
     }
 }

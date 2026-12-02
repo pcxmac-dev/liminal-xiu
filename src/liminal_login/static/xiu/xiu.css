@@ -1,0 +1,24 @@
+/* Liminal 修 in a browser: the canvas fills the window; Xiu draws everything in it (xiu/crates/xiu-app/src/web.rs) */
+html, body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+}
+
+#xiu {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+  touch-action: none;
+}
+
+/* what is shown in place of the canvas when Xiu cannot start (no WebGPU and no WebGL, say) */
+.xiu-failure {
+  margin: 0;
+  padding: 1.5em;
+  color: #ff8a80;
+  font: 15px/1.5 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+}

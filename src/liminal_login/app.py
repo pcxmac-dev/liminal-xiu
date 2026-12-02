@@ -47,7 +47,7 @@ from liminal_libs import layout, web
 from liminal_libs.apps import (PAIRS_PATH, REMOTES_VAR, SESSION_HEADER, SUPER_TITLE_VAR, SUPER_URL_VAR, SUPER_VAR, App,
                                Refused, Scope, remotes_from)
 from liminal_libs.apps import remote_url as remote_address
-from liminal_libs.apps.app import APIS_PATH, CODEBASE_PATH as CODEBASE
+from liminal_libs.apps.app import APIS_PATH, CODEBASE_PATH as CODEBASE, make_handler
 from liminal_libs.layout import data_dir
 from liminal_libs.mail import MailError, Mailer, mask, mx_records
 from liminal_libs.web import WRITE_HEADER
@@ -55,6 +55,7 @@ from liminal_libs.apps import asking
 from liminal_libs.sources.plugin import Keystore, LoginPlugin, LoginRefusal, UsersPlace, Viewer
 from . import __version__
 from .routes import ROUTES
+from .xiu import with_xiu
 from .throttle import Throttle
 from .users import CODE_MINUTES, DEFAULT_NAME, User, UserStore, WrongCode, WrongPassword
 from .vault import PAIR_NAME, KeyPairStore, VaultClosed, store_file
@@ -418,6 +419,9 @@ class LoginApp(App):
         self._remote_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),  # https, its certificate checked
                                                           urllib.request.HTTPSHandler(context=remote_tls()))
         self._signing_out: list[threading.Thread] = []  # remote users' sessions being signed out at their own logins
+        # Xiu in a browser at /xiu/ (0.22.0, xiu.py), also where an app holds this login as an object: the handler the
+        # frame's serve_object makes for it the first time, made now with Xiu's paths
+        self.__dict__["_inner_handler"] = with_xiu(make_handler(self), self)
 
     @property
     def namespace(self) -> str | None:
@@ -700,6 +704,17 @@ class LoginApp(App):
         """Who is signed in now (the names), for the command line."""
         with self._lock:
             return sorted({s.user.name for s in self._sessions.values()})
+
+    def start(self, port: int | None = None, open_browser: bool = False) -> str:
+        """The frame's start (its own server on its own port), its handler extended with Xiu's paths (/xiu/, xiu.py).
+        The frame makes the handler and starts serving in one call, so the extension is put on the server just after:
+        a request for /xiu/ in that first instant is answered as the frame answers it (not found); every other path is
+        the frame's either way."""
+        url = super().start(port, open_browser)
+        server = self._httpd  # the frame's server, made by this start (a start after a stop makes a new one)
+        if server is not None:
+            server.RequestHandlerClass = with_xiu(server.RequestHandlerClass, self)
+        return url
 
     def stop(self) -> None:
         super().stop()

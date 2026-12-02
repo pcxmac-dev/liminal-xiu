@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/xiu-core", "crates/xiu-render", "crates/xiu-app"]
 
 [workspace.package]
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -16,8 +16,18 @@ log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 pollster = "0.4"
 winit = "0.30.13"
-# Vulkan first, OpenGL (GLES/WGL/EGL) as the fallback; no DX12, no Metal, no WebGPU compiled in (D10, O6)
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "vulkan", "gles", "wgsl"] }
+# The backends are chosen per target in xiu-render's Cargo.toml: Vulkan first and OpenGL (GLES/WGL/EGL) as the
+# fallback natively, WebGPU first and WebGL as the fallback in a browser; no DX12 or Metal anywhere (D10, O6)
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+# text on wgpu 30: its atlas and pipeline, every cell drawn as one of its custom glyphs (0.22.0)
+glyphon = "0.12"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+png = "0.18"
+# the browser build (wasm32-unknown-unknown) only; the CLI that binds it must be this same version (xiu/build_web.py)
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
 
 [profile.release]
 lto = "thin"

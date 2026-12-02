@@ -35,7 +35,7 @@ def test_its_internal_api_lists_its_own_then_the_frames(folder):
         app.close()
     rows = inner["routes"]
     own = [(r["method"], r["path"]) for r in rows if r["own"]]
-    assert own == [(r[0], r[1]) for r in routes.ROUTES] and inner["counts"]["own"] == len(routes.ROUTES) == 23
+    assert own == [(r[0], r[1]) for r in routes.ROUTES] and inner["counts"]["own"] == len(routes.ROUTES) == 24
     assert rows[:len(own)] == [r for r in rows if r["own"]]  # its own first
     # the three it narrows are its own rows, said for whom; the frame's other rows follow, each once
     narrowed = {("GET", CODEBASE_PATH), ("POST", CODEBASE_PATH + "/fetch"), ("GET", APIS_PATH)}

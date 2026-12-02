@@ -1,6 +1,6 @@
 [package]
 name = "xiu-core"
-description = "Liminal Xiu's window logic without a window: first size, restore, the kept place, the title"
+description = "Liminal Xiu's logic without a window: first size, restore, the kept place, the title, the shell"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 log.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }

@@ -1,0 +1,189 @@
+//! The keyboard, an input method and the wheel, as the shell takes them: the same natively and
+//! in a browser (winit gives both the same events).
+
+use winit::event::{Ime, MouseScrollDelta};
+use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use xiu_core::shell::{Effect, Key, Shell};
+
+/// How many rows one notch of the wheel scrolls.
+pub const ROWS_PER_NOTCH: f64 = 3.0;
+
+/// The shell's key for a key pressed: its logical key and the text it typed (winit's
+/// `KeyEvent::logical_key` and `text`), with the modifiers held. Ctrl or Alt with a character
+/// types nothing (they are shortcuts, none of which the shell has yet).
+pub fn shell_key(logical: &WinitKey, text: Option<&str>, modifiers: ModifiersState) -> Option<Key> {
+    let key = match logical {
+        WinitKey::Named(NamedKey::Backspace) => Key::Backspace,
+        WinitKey::Named(NamedKey::Delete) => Key::Delete,
+        WinitKey::Named(NamedKey::ArrowLeft) => Key::Left,
+        WinitKey::Named(NamedKey::ArrowRight) => Key::Right,
+        WinitKey::Named(NamedKey::ArrowUp) => Key::Up,
+        WinitKey::Named(NamedKey::ArrowDown) => Key::Down,
+        WinitKey::Named(NamedKey::Home) => Key::Home,
+        WinitKey::Named(NamedKey::End) => Key::End,
+        WinitKey::Named(NamedKey::PageUp) => Key::PageUp,
+        WinitKey::Named(NamedKey::PageDown) => Key::PageDown,
+        WinitKey::Named(NamedKey::Enter) => Key::Enter,
+        _ => {
+            if modifiers.control_key() || modifiers.alt_key() {
+                // AltGr reads as Ctrl+Alt on Windows and types a character: let that through
+                if !(modifiers.control_key() && modifiers.alt_key()) {
+                    return None;
+                }
+            }
+            let typed = text.or(match logical {
+                WinitKey::Character(c) => Some(c.as_str()),
+                WinitKey::Named(NamedKey::Space) => Some(" "),
+                _ => None,
+            })?;
+            if typed.is_empty() || typed.chars().all(char::is_control) {
+                return None;
+            }
+            Key::Text(typed.to_string())
+        }
+    };
+    Some(key)
+}
+
+/// What an input method's event does to the shell: text composed is shown underlined until it
+/// is committed, and then typed.
+pub fn ime(shell: &mut Shell, event: &Ime) -> Effect {
+    match event {
+        Ime::Preedit(text, _) => shell.set_preedit(text),
+        Ime::Commit(text) => {
+            let shown = shell.set_preedit("");
+            match shell.key(Key::Text(text.clone())) {
+                Effect::None => shown,
+                other => other,
+            }
+        }
+        Ime::Enabled => Effect::None,
+        Ime::Disabled => shell.set_preedit(""),
+    }
+}
+
+/// Collects the wheel's movement into whole rows (a touchpad gives pixels a little at a time):
+/// the rows to scroll back (positive) or forward (negative) now, the rest kept for the next.
+#[derive(Debug, Default)]
+pub struct Wheel {
+    rest: f64,
+}
+
+impl Wheel {
+    pub fn rows(&mut self, delta: MouseScrollDelta, row_height: u32) -> isize {
+        let rows = match delta {
+            MouseScrollDelta::LineDelta(_, y) => f64::from(y) * ROWS_PER_NOTCH,
+            MouseScrollDelta::PixelDelta(p) => p.y / f64::from(row_height.max(1)),
+        };
+        let total = self.rest + rows;
+        let whole = total.trunc();
+        self.rest = total - whole;
+        whole as isize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+    use xiu_core::shell::{Platform, ShellInfo};
+
+    fn shell() -> Shell {
+        Shell::new(ShellInfo {
+            version: "0.22.0".into(),
+            renderer: "Vulkan".into(),
+            adapter: String::new(),
+            account: "me".into(),
+            platform: Platform::Native,
+        })
+    }
+
+    fn none() -> ModifiersState {
+        ModifiersState::empty()
+    }
+
+    #[test]
+    fn editing_keys_map_to_the_shell_s_keys() {
+        let named = |k| shell_key(&WinitKey::Named(k), None, none());
+        assert_eq!(named(NamedKey::Backspace), Some(Key::Backspace));
+        assert_eq!(named(NamedKey::Delete), Some(Key::Delete));
+        assert_eq!(named(NamedKey::ArrowLeft), Some(Key::Left));
+        assert_eq!(named(NamedKey::ArrowRight), Some(Key::Right));
+        assert_eq!(named(NamedKey::ArrowUp), Some(Key::Up));
+        assert_eq!(named(NamedKey::ArrowDown), Some(Key::Down));
+        assert_eq!(named(NamedKey::Home), Some(Key::Home));
+        assert_eq!(named(NamedKey::End), Some(Key::End));
+        assert_eq!(named(NamedKey::PageUp), Some(Key::PageUp));
+        assert_eq!(named(NamedKey::PageDown), Some(Key::PageDown));
+        assert_eq!(named(NamedKey::Enter), Some(Key::Enter));
+        assert_eq!(named(NamedKey::Shift), None);
+        assert_eq!(named(NamedKey::Tab), None);
+    }
+
+    #[test]
+    fn a_character_types_its_text_cjk_included() {
+        let c = WinitKey::Character("修".into());
+        assert_eq!(
+            shell_key(&c, Some("修"), none()),
+            Some(Key::Text("修".into()))
+        );
+        // the text winit gives wins over the key's name (a dead key's result, a shifted one)
+        let a = WinitKey::Character("a".into());
+        assert_eq!(
+            shell_key(&a, Some("A"), ModifiersState::SHIFT),
+            Some(Key::Text("A".into()))
+        );
+        assert_eq!(
+            shell_key(&WinitKey::Named(NamedKey::Space), None, none()),
+            Some(Key::Text(" ".into()))
+        );
+    }
+
+    #[test]
+    fn ctrl_or_alt_with_a_letter_types_nothing_but_altgr_does() {
+        let c = WinitKey::Character("c".into());
+        assert_eq!(shell_key(&c, Some("\u{3}"), ModifiersState::CONTROL), None);
+        assert_eq!(shell_key(&c, Some("c"), ModifiersState::ALT), None);
+        let euro = WinitKey::Character("€".into());
+        let altgr = ModifiersState::CONTROL | ModifiersState::ALT;
+        assert_eq!(
+            shell_key(&euro, Some("€"), altgr),
+            Some(Key::Text("€".into()))
+        );
+        // a control character alone is never typed
+        assert_eq!(
+            shell_key(
+                &WinitKey::Character("\u{1b}".into()),
+                Some("\u{1b}"),
+                none()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_input_method_composes_then_types() {
+        let mut s = shell();
+        let pre = Ime::Preedit("xiu".into(), Some((3, 3)));
+        assert_eq!(ime(&mut s, &pre), Effect::Redraw);
+        assert_eq!(s.view().underlines.len(), 3);
+        assert_eq!(ime(&mut s, &Ime::Commit("修".into())), Effect::Redraw);
+        assert_eq!(s.input().0, "修");
+        assert!(s.view().underlines.is_empty());
+        // a composition given up leaves nothing typed
+        ime(&mut s, &Ime::Preedit("x".into(), None));
+        assert_eq!(ime(&mut s, &Ime::Disabled), Effect::Redraw);
+        assert_eq!(s.input().0, "修");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_whole_rows_and_keeps_the_rest() {
+        let mut w = Wheel::default();
+        assert_eq!(w.rows(MouseScrollDelta::LineDelta(0.0, 1.0), 20), 3);
+        assert_eq!(w.rows(MouseScrollDelta::LineDelta(0.0, -2.0), 20), -6);
+        let px = |y| MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, y));
+        assert_eq!(w.rows(px(15.0), 20), 0);
+        assert_eq!(w.rows(px(15.0), 20), 1);
+        assert_eq!(w.rows(px(10.0), 20), 1);
+    }
+}

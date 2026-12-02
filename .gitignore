@@ -12,3 +12,7 @@ dist/
 data/
 logs/
 xiu/target/
+# Xiu for a browser, built by xiu/build_web.py (its page, index.html and xiu.css, is committed)
+src/liminal_login/static/xiu/*.wasm
+src/liminal_login/static/xiu/*.js
+src/liminal_login/static/xiu/*.part

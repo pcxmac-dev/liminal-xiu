@@ -1,0 +1,164 @@
+//! `liminal-xiu --snapshot FILE.png`: the shell drawn off-screen with the window's own renderer
+//! and painter, each `--type` typed and Enter pressed after it, written as a PNG. No window is
+//! opened, nothing is kept (the window's place is not read or written), and nothing is shown but
+//! a line on the terminal.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use xiu_core::backend::{BACKEND_ENV, attempt_order};
+use xiu_core::cli::Snapshot;
+use xiu_core::shell::{Effect, Key, Platform, Shell, ShellInfo};
+use xiu_render::fonts::SystemGlyphs;
+use xiu_render::snapshot::{Picture, snapshot};
+
+use crate::account;
+use crate::console::{complain, say};
+
+/// The exit code when the PNG could not be written.
+pub const EXIT_NOT_WRITTEN: i32 = 1;
+
+/// The shell with each line of `typed` typed and entered, at a grid of `grid`.
+pub fn typed_shell(info: ShellInfo, typed: &[String], grid: (usize, usize)) -> Shell {
+    let mut shell = Shell::new(info);
+    shell.resize(grid.0, grid.1);
+    for line in typed {
+        shell.key(Key::Text(line.clone()));
+        if shell.key(Key::Enter) == Effect::Exit {
+            // `exit` in a snapshot draws the line as entered; there is no window to close
+            break;
+        }
+    }
+    shell
+}
+
+/// Draws the snapshot and writes it; the process's exit code.
+pub fn run(args: &Snapshot) -> i32 {
+    let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
+    let glyphs = Box::new(SystemGlyphs::new(args.scale));
+    let drawn = snapshot(
+        &order,
+        args.size,
+        args.scale,
+        glyphs,
+        |backend, adapter, grid| {
+            let info = ShellInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                renderer: backend.to_string(),
+                adapter: adapter.to_string(),
+                account: account::os_account(),
+                platform: Platform::Native,
+            };
+            typed_shell(info, &args.typed, grid).view()
+        },
+    );
+    let picture = match drawn {
+        Ok(p) => p,
+        Err(e) => {
+            complain(&format!("liminal-xiu: the snapshot was not drawn: {e}"));
+            return crate::window::EXIT_NO_RENDERER;
+        }
+    };
+    match write_png(&args.path, &picture) {
+        Ok(()) => {
+            say(&format!(
+                "wrote {} ({}x{}, {} on {})",
+                args.path.display(),
+                picture.width,
+                picture.height,
+                picture.backend,
+                picture.adapter
+            ));
+            0
+        }
+        Err(e) => {
+            complain(&format!(
+                "liminal-xiu: {} was not written: {e}",
+                args.path.display()
+            ));
+            EXIT_NOT_WRITTEN
+        }
+    }
+}
+
+/// Writes RGBA pixels to `path` as an 8-bit sRGB PNG.
+pub fn write_png(path: &Path, picture: &Picture) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| e.to_string())?;
+    encode_png(BufWriter::new(file), picture)
+}
+
+/// Encodes RGBA pixels as an 8-bit sRGB PNG into `out`.
+pub fn encode_png(out: impl Write, picture: &Picture) -> Result<(), String> {
+    let mut encoder = png::Encoder::new(out, picture.width, picture.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer
+        .write_image_data(&picture.rgba)
+        .map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xiu_core::RenderBackend;
+
+    fn info() -> ShellInfo {
+        ShellInfo {
+            version: "0.22.0".into(),
+            renderer: "Vulkan".into(),
+            adapter: String::new(),
+            account: "me".into(),
+            platform: Platform::Native,
+        }
+    }
+
+    #[test]
+    fn each_typed_line_is_entered_and_the_prompt_follows() {
+        let typed = vec!["echo 修 mixed".to_string(), "whoami".to_string()];
+        let view = typed_shell(info(), &typed, (80, 24)).view();
+        let rows: Vec<&str> = view.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            rows,
+            [
+                "Liminal 修 0.22.0 · Vulkan",
+                "λ echo 修 mixed",
+                "修 mixed",
+                "λ whoami",
+                "me",
+                "λ "
+            ]
+        );
+        assert!(view.cursor.is_some());
+    }
+
+    #[test]
+    fn exit_in_a_snapshot_stops_the_typing() {
+        let typed = vec!["exit".to_string(), "echo never".to_string()];
+        let shell = typed_shell(info(), &typed, (80, 24));
+        assert!(shell.lines().all(|l| !l.text.contains("never")));
+    }
+
+    #[test]
+    fn a_picture_is_encoded_as_a_png_it_can_be_read_back_from() {
+        let picture = Picture {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            backend: RenderBackend::Vulkan,
+            adapter: "stand-in".into(),
+        };
+        // in memory: a test writes no file
+        let mut bytes = Vec::new();
+        encode_png(&mut bytes, &picture).unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(&pixels[..8], &picture.rgba[..]);
+    }
+}

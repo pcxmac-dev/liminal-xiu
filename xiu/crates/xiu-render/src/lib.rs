@@ -1,21 +1,37 @@
-//! Xiu's drawing surface: wgpu on Vulkan, with wgpu's OpenGL as the fallback (D10, O6).
-//! No other wgpu backend is compiled in (the workspace's Cargo.toml turns wgpu's default
-//! features off), and each attempt's instance is limited to the one backend it tries.
+//! Xiu's drawing surface and the shell drawn on it (D10, O6). Natively it is wgpu on Vulkan,
+//! with wgpu's OpenGL as the fallback; in a browser WebGPU, with WebGL as the fallback. No other
+//! wgpu backend is compiled in (xiu-render's Cargo.toml turns wgpu's default features off and
+//! names the backends per target), and each attempt's instance is limited to the one backend it
+//! tries.
 //!
-//! This week the surface is black: every frame clears it, and a resize reconfigures it before
-//! the next frame, so nothing is stretched.
+//! Every frame clears the surface black and draws the shell's view on it ([`paint`]); a resize
+//! reconfigures the surface before the next frame, so nothing is stretched. The same painter
+//! draws a snapshot off-screen, without a window ([`snapshot`]).
 
 use std::fmt;
 
-use wgpu::rwh::HasDisplayHandle;
 use xiu_core::RenderBackend;
 use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
+use xiu_core::grid::{CellSize, fit_surface};
+use xiu_core::shell::View;
+
+#[cfg(target_arch = "wasm32")]
+pub mod canvas;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fonts;
+pub mod glyphs;
+pub mod paint;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
+
+use paint::Painter;
 
 /// The wgpu backend set for one of Xiu's renderers: exactly one backend, never DX12 or Metal.
 pub fn wgpu_backends(backend: RenderBackend) -> wgpu::Backends {
     match backend {
         RenderBackend::Vulkan => wgpu::Backends::VULKAN,
-        RenderBackend::Gl => wgpu::Backends::GL,
+        RenderBackend::Gl | RenderBackend::WebGl => wgpu::Backends::GL,
+        RenderBackend::WebGpu => wgpu::Backends::BROWSER_WEBGPU,
     }
 }
 
@@ -38,8 +54,31 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
-/// A running renderer: the surface on the window, the device and what it draws with.
+/// The limits asked of a device: WebGL 2's, so the same device works everywhere, with the
+/// adapter's own largest texture (a big window needs more than WebGL 2's 2048).
+fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    wgpu::DeviceDescriptor {
+        label: Some("liminal-xiu"),
+        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+            .using_resolution(adapter.limits()),
+        ..Default::default()
+    }
+}
+
+/// A running renderer: the surface on the window (or the page's canvas), the device and the
+/// painter that draws the shell on it.
 pub struct Renderer {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    backend: RenderBackend,
+    adapter: wgpu::AdapterInfo,
+    painter: Painter,
+}
+
+/// What one renderer attempt gave before its painter is made.
+struct Started {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -48,25 +87,67 @@ pub struct Renderer {
     adapter: wgpu::AdapterInfo,
 }
 
+/// Configures `surface` for `adapter` and `device` at `size` (within the device's largest
+/// texture), in a format that is not sRGB when the surface offers one, else its first.
+fn configure(
+    surface: &wgpu::Surface<'static>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: (u32, u32),
+) -> Result<wgpu::SurfaceConfiguration, String> {
+    let (w, h) = fit_surface(size, device.limits().max_texture_dimension_2d);
+    let mut config = surface
+        .get_default_config(adapter, w, h)
+        .ok_or_else(|| "the adapter cannot present to this window".to_string())?;
+    let formats = surface.get_capabilities(adapter).formats;
+    config.format = pick_format(&formats, config.format);
+    // Fifo is always there; it paces frames to the display and does not tear
+    config.present_mode = wgpu::PresentMode::AutoVsync;
+    surface.configure(device, &config);
+    Ok(config)
+}
+
+/// The surface's format: the first the surface offers that is not sRGB, so the text is blended
+/// as a browser or a terminal blends it (in sRGB, not linear light, which thickens light text
+/// on black); else the default.
+pub fn pick_format(
+    offered: &[wgpu::TextureFormat],
+    default: wgpu::TextureFormat,
+) -> wgpu::TextureFormat {
+    offered
+        .iter()
+        .copied()
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .unwrap_or(default)
+}
+
 impl Renderer {
     /// Tries each backend in `order` on the window `target` until one gives a surface, an
-    /// adapter that can present to it, and a device. `display` gives the platform's display
-    /// handle for each attempt (winit's `OwnedDisplayHandle`); `size` is the surface's size in
-    /// physical pixels.
+    /// adapter that can present to it, and a device; the shell is drawn with `glyphs` at `scale`.
+    /// `display` gives the platform's display handle for each attempt (winit's
+    /// `OwnedDisplayHandle`); `size` is the surface's size in physical pixels.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start<T, D>(
         target: T,
         display: impl Fn() -> D,
         size: (u32, u32),
         order: &[RenderBackend],
+        glyphs: Box<dyn glyphs::GlyphSource>,
+        scale: f64,
     ) -> Result<Renderer, StartError>
     where
         T: Into<wgpu::SurfaceTarget<'static>> + Clone,
-        D: HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
+        D: wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
     {
         let mut failures = Vec::new();
         for &backend in order {
             match Self::try_backend(target.clone(), display(), size, backend) {
-                Ok(renderer) => return Ok(renderer),
+                Ok(started) => return Ok(Self::finish(started, glyphs, scale)),
                 Err(why) => {
                     log::warn!("{backend} could not draw: {why}");
                     failures.push((backend, why));
@@ -76,15 +157,16 @@ impl Renderer {
         Err(StartError { failures })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn try_backend<T, D>(
         target: T,
         display: D,
         size: (u32, u32),
         backend: RenderBackend,
-    ) -> Result<Renderer, String>
+    ) -> Result<Started, String>
     where
         T: Into<wgpu::SurfaceTarget<'static>>,
-        D: HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
+        D: wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
     {
         let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
         desc.backends = wgpu_backends(backend);
@@ -96,35 +178,18 @@ impl Renderer {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: Some(&surface),
-            ..Default::default()
+            apply_limit_buckets: false,
         }))
         .map_err(|e| format!("no adapter: {e}"))?;
         let info = adapter.get_info();
         if !wgpu_backends(backend).contains(info.backend.into()) {
             return Err(format!("the adapter is {:?}, not {backend}", info.backend));
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("liminal-xiu"),
-            required_limits:
-                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no device: {e}"))?;
-        let (w, h) = (size.0.max(1), size.1.max(1));
-        let mut config = surface
-            .get_default_config(&adapter, w, h)
-            .ok_or_else(|| "the adapter cannot present to this window".to_string())?;
-        // Fifo is always there; it paces frames to the display and does not tear
-        config.present_mode = wgpu::PresentMode::AutoVsync;
-        surface.configure(&device, &config);
-        log::info!(
-            "drawing with {backend} on {} ({:?}, driver {} {})",
-            info.name,
-            info.device_type,
-            info.driver,
-            info.driver_info
-        );
-        Ok(Renderer {
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
+                .map_err(|e| format!("no device: {e}"))?;
+        let config = configure(&surface, &adapter, &device, size)?;
+        Ok(Started {
             surface,
             device,
             queue,
@@ -132,6 +197,116 @@ impl Renderer {
             backend,
             adapter: info,
         })
+    }
+
+    /// Tries each backend in `order` on the page's `canvas`: WebGPU only when the browser gives
+    /// a WebGPU adapter (asked before any surface is made, so a canvas WebGPU cannot draw on is
+    /// still free for WebGL), then WebGL. The shell's glyphs are drawn by the browser.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn start_web(
+        canvas: web_sys::HtmlCanvasElement,
+        size: (u32, u32),
+        order: &[RenderBackend],
+        scale: f64,
+    ) -> Result<Renderer, StartError> {
+        let mut failures = Vec::new();
+        for &backend in order {
+            match Self::try_web(canvas.clone(), size, backend).await {
+                Ok(started) => match canvas::CanvasGlyphs::new(scale) {
+                    Ok(glyphs) => return Ok(Self::finish(started, Box::new(glyphs), scale)),
+                    Err(why) => {
+                        failures.push((backend, format!("the browser cannot draw text: {why}")));
+                        break;
+                    }
+                },
+                Err(why) => {
+                    log::warn!("{backend} could not draw: {why}");
+                    failures.push((backend, why));
+                }
+            }
+        }
+        Err(StartError { failures })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn try_web(
+        canvas: web_sys::HtmlCanvasElement,
+        size: (u32, u32),
+        backend: RenderBackend,
+    ) -> Result<Started, String> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu_backends(backend);
+        let instance = wgpu::Instance::new(desc);
+        let options = |surface| wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        };
+        let (surface, adapter) = if backend == RenderBackend::WebGpu {
+            let adapter = instance
+                .request_adapter(&options(None))
+                .await
+                .map_err(|e| format!("no adapter: {e}"))?;
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|e| format!("no surface: {e}"))?;
+            (surface, adapter)
+        } else {
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(|e| format!("no surface: {e}"))?;
+            let adapter = instance
+                .request_adapter(&options(Some(&surface)))
+                .await
+                .map_err(|e| format!("no adapter: {e}"))?;
+            (surface, adapter)
+        };
+        let info = adapter.get_info();
+        let (device, queue) = adapter
+            .request_device(&device_descriptor(&adapter))
+            .await
+            .map_err(|e| format!("no device: {e}"))?;
+        let config = configure(&surface, &adapter, &device, size)?;
+        Ok(Started {
+            surface,
+            device,
+            queue,
+            config,
+            backend,
+            adapter: info,
+        })
+    }
+
+    fn finish(started: Started, glyphs: Box<dyn glyphs::GlyphSource>, scale: f64) -> Renderer {
+        let Started {
+            surface,
+            device,
+            queue,
+            config,
+            backend,
+            adapter,
+        } = started;
+        log::info!(
+            "drawing with {backend} on {} ({:?}, driver {} {}), {:?} at {}x{}",
+            adapter.name,
+            adapter.device_type,
+            adapter.driver,
+            adapter.driver_info,
+            config.format,
+            config.width,
+            config.height
+        );
+        let painter = Painter::new(&device, &queue, config.format, glyphs, scale);
+        Renderer {
+            surface,
+            device,
+            queue,
+            config,
+            backend,
+            adapter,
+            painter,
+        }
     }
 
     pub fn backend(&self) -> RenderBackend {
@@ -147,9 +322,34 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
-    /// Fits the surface to the window's new inner size (a minimised window, 0x0, is skipped).
+    /// The size of one cell of the grid, in physical pixels.
+    pub fn cell(&self) -> CellSize {
+        self.painter.cell()
+    }
+
+    /// The margin around the grid, in physical pixels.
+    pub fn margin(&self) -> u32 {
+        self.painter.margin()
+    }
+
+    /// The grid's columns and rows on the surface as it is now.
+    pub fn grid(&self) -> (usize, usize) {
+        self.painter.grid(self.size())
+    }
+
+    /// The text at the monitor's new scale factor.
+    pub fn set_scale(&mut self, scale: f64) {
+        self.painter.set_scale(&self.device, &self.queue, scale);
+    }
+
+    /// Fits the surface to the window's new inner size (a minimised window, 0x0, is skipped),
+    /// within the largest texture the device holds.
     pub fn resize(&mut self, size: (u32, u32)) {
-        if size.0 == 0 || size.1 == 0 || size == self.size() {
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let size = fit_surface(size, self.device.limits().max_texture_dimension_2d);
+        if size == self.size() {
             return;
         }
         self.config.width = size.0;
@@ -157,51 +357,39 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Draws a frame, the whole surface black, and says whether it was presented: a surface out
-    /// of date or lost is reconfigured and asked once more, a timeout asked once more
-    /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw now,
-    /// or once the window can be seen again.
-    pub fn render(&mut self) -> FrameOutcome {
-        present(&mut WgpuSurface(self))
+    /// Draws a frame of `view` and says whether it was presented: a surface out of date or lost
+    /// is reconfigured and asked once more, a timeout asked once more
+    /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
+    /// now, or once the window can be seen again.
+    pub fn render(&mut self, view: &View) -> FrameOutcome {
+        present(&mut WgpuSurface {
+            renderer: self,
+            view,
+        })
     }
 
-    fn draw(&self, frame: wgpu::SurfaceTexture) {
-        let view = frame
+    fn draw(&mut self, frame: wgpu::SurfaceTexture, view: &View) {
+        let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("liminal-xiu frame"),
-            });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("black"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
-        self.queue.submit([encoder.finish()]);
+        let size = self.size();
+        self.painter
+            .paint(&self.device, &self.queue, &target, size, view);
         self.queue.present(frame);
     }
 }
 
-/// The renderer's wgpu surface as `xiu_core::frame` asks for one.
-struct WgpuSurface<'a>(&'a mut Renderer);
+/// The renderer's wgpu surface as `xiu_core::frame` asks for one, with the view to draw.
+struct WgpuSurface<'a> {
+    renderer: &'a mut Renderer,
+    view: &'a View,
+}
 
 impl FrameSurface for WgpuSurface<'_> {
     type Texture = wgpu::SurfaceTexture;
 
     fn acquire(&mut self) -> Acquired<wgpu::SurfaceTexture> {
-        match self.0.surface.get_current_texture() {
+        match self.renderer.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Acquired::Ready(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Acquired::Suboptimal(frame),
             wgpu::CurrentSurfaceTexture::Outdated => Acquired::Outdated,
@@ -213,11 +401,12 @@ impl FrameSurface for WgpuSurface<'_> {
     }
 
     fn reconfigure(&mut self) {
-        self.0.surface.configure(&self.0.device, &self.0.config);
+        let r = &mut self.renderer;
+        r.surface.configure(&r.device, &r.config);
     }
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
-        self.0.draw(texture);
+        self.renderer.draw(texture, self.view);
     }
 }
 
@@ -229,6 +418,11 @@ mod tests {
     fn each_renderer_asks_wgpu_for_exactly_its_own_backend() {
         assert_eq!(wgpu_backends(RenderBackend::Vulkan), wgpu::Backends::VULKAN);
         assert_eq!(wgpu_backends(RenderBackend::Gl), wgpu::Backends::GL);
+        assert_eq!(
+            wgpu_backends(RenderBackend::WebGpu),
+            wgpu::Backends::BROWSER_WEBGPU
+        );
+        assert_eq!(wgpu_backends(RenderBackend::WebGl), wgpu::Backends::GL);
     }
 
     #[test]
@@ -242,6 +436,18 @@ mod tests {
         for b in asked {
             assert!(!b.intersects(never), "{b:?}");
         }
+    }
+
+    #[test]
+    fn a_browser_asks_wgpu_for_webgpu_then_webgl_and_nothing_else() {
+        let asked: Vec<wgpu::Backends> = xiu_core::backend::web_attempt_order(None)
+            .into_iter()
+            .map(wgpu_backends)
+            .collect();
+        assert_eq!(
+            asked,
+            vec![wgpu::Backends::BROWSER_WEBGPU, wgpu::Backends::GL]
+        );
     }
 
     #[test]
@@ -259,6 +465,27 @@ mod tests {
                 "{built:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_surface_is_given_an_8_bit_format_that_is_not_srgb_when_there_is_one() {
+        use wgpu::TextureFormat as F;
+        let srgb_first = [F::Bgra8UnormSrgb, F::Bgra8Unorm, F::Rgba8UnormSrgb];
+        assert_eq!(pick_format(&srgb_first, F::Bgra8UnormSrgb), F::Bgra8Unorm);
+        assert_eq!(
+            pick_format(&[F::Rgba8UnormSrgb, F::Rgba8Unorm], F::Rgba8UnormSrgb),
+            F::Rgba8Unorm
+        );
+        // only sRGB, or only a wider format: the default
+        assert_eq!(
+            pick_format(&[F::Bgra8UnormSrgb], F::Bgra8UnormSrgb),
+            F::Bgra8UnormSrgb
+        );
+        assert_eq!(
+            pick_format(&[F::Rgba16Float, F::Rgb10a2Unorm], F::Rgba16Float),
+            F::Rgba16Float
+        );
+        assert_eq!(pick_format(&[], F::Bgra8UnormSrgb), F::Bgra8UnormSrgb);
     }
 
     #[test]

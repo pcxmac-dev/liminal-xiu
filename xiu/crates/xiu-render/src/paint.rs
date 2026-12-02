@@ -1,0 +1,405 @@
+//! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
+//! snapshot's texture off-screen): a black background, the cursor and the underlines as solid
+//! boxes, and every grapheme in its cells, through glyphon's atlas and pipeline.
+
+use glyphon::{
+    Buffer, Cache, Color, ColorMode, ContentType, CustomGlyph, FontSystem, Metrics,
+    RasterizedCustomGlyph, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
+    Viewport, fontdb,
+};
+use xiu_core::grid::{CellSize, cell_origin, grid_size, margin_px};
+use xiu_core::shell::{LineKind, View};
+use xiu_core::text::cells;
+
+use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
+
+/// A colour as sRGB bytes.
+pub type Rgb = (u8, u8, u8);
+
+/// The background.
+pub const BACKGROUND: Rgb = (0, 0, 0);
+/// The cursor's box; the character it stands on is drawn in the background's colour.
+pub const CURSOR: Rgb = (220, 220, 220);
+
+/// The colour of a line of each kind.
+pub fn line_colour(kind: LineKind) -> Rgb {
+    match kind {
+        LineKind::Banner => (126, 200, 255),
+        LineKind::Input => (236, 236, 236),
+        LineKind::Output => (196, 196, 196),
+        LineKind::Error => (255, 138, 128),
+    }
+}
+
+fn colour((r, g, b): Rgb) -> Color {
+    Color::rgb(r, g, b)
+}
+
+/// The boxes to draw for `view` on a grid of `cell`s inside `margin`: the cursor and the
+/// underlines first (solid boxes), then each character in its cells, the one under the cursor
+/// in the background's colour. A space draws nothing.
+pub fn lay_out(
+    view: &View,
+    cell: CellSize,
+    margin: u32,
+    scale: f64,
+    ids: &mut GlyphIds,
+) -> Vec<CustomGlyph> {
+    let mut drawn = Vec::new();
+    let boxed = |row: usize, col: usize, cols: usize, top: u32, height: u32, rgb: Rgb| {
+        let (x, y) = cell_origin(row, col, cell, margin);
+        CustomGlyph {
+            id: SOLID,
+            left: x as f32,
+            top: (y + top) as f32,
+            width: (cols as u32 * cell.width) as f32,
+            height: height as f32,
+            color: Some(colour(rgb)),
+            snap_to_physical_pixel: true,
+            metadata: 0,
+        }
+    };
+    if let Some(c) = view.cursor {
+        drawn.push(boxed(c.row, c.col, c.width, 0, cell.height, CURSOR));
+    }
+    // an underline one pixel thick at scale 1, two at scale 2
+    let thickness = scale.max(1.0).round() as u32;
+    for u in &view.underlines {
+        let kind = view.rows.get(u.row).map_or(LineKind::Input, |r| r.kind);
+        let top = cell.height.saturating_sub(thickness);
+        drawn.push(boxed(
+            u.row,
+            u.col,
+            u.width,
+            top,
+            thickness,
+            line_colour(kind),
+        ));
+    }
+    for (r, row) in view.rows.iter().enumerate() {
+        for (col, grapheme, width) in cells(&row.text) {
+            if grapheme.trim().is_empty() {
+                continue;
+            }
+            let under_cursor = view.cursor.is_some_and(|c| c.row == r && c.col == col);
+            let rgb = if under_cursor {
+                BACKGROUND
+            } else {
+                line_colour(row.kind)
+            };
+            let (x, y) = cell_origin(r, col, cell, margin);
+            drawn.push(CustomGlyph {
+                id: ids.id(grapheme),
+                left: x as f32,
+                top: y as f32,
+                width: (width as u32 * cell.width) as f32,
+                height: cell.height as f32,
+                color: Some(colour(rgb)),
+                snap_to_physical_pixel: true,
+                metadata: 0,
+            });
+        }
+    }
+    drawn
+}
+
+/// What glyphon draws with, made for one texture format.
+struct Text {
+    atlas: TextAtlas,
+    renderer: TextRenderer,
+}
+
+impl Text {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &Cache,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        // an sRGB target is written in linear light; any other as the colours are given
+        let mode = if format.is_srgb() {
+            ColorMode::Accurate
+        } else {
+            ColorMode::Web
+        };
+        let mut atlas = TextAtlas::with_color_mode(device, queue, cache, format, mode);
+        let renderer =
+            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        Text { atlas, renderer }
+    }
+}
+
+/// The shell's painter: its glyph source, the glyphs' ids, and glyphon's state.
+pub struct Painter {
+    glyphs: Box<dyn GlyphSource>,
+    ids: GlyphIds,
+    cache: Cache,
+    text: Text,
+    viewport: Viewport,
+    format: wgpu::TextureFormat,
+    /// glyphon shapes no text here (every cell is a custom glyph): its font system is empty
+    fonts: FontSystem,
+    swash: SwashCache,
+    empty: Buffer,
+    scale: f64,
+    drawn: Vec<CustomGlyph>,
+}
+
+impl Painter {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        glyphs: Box<dyn GlyphSource>,
+        scale: f64,
+    ) -> Self {
+        let cache = Cache::new(device);
+        let text = Text::new(device, queue, &cache, format);
+        let viewport = Viewport::new(device, &cache);
+        log::info!("glyphs from {}", glyphs.describe());
+        Painter {
+            glyphs,
+            ids: GlyphIds::new(),
+            text,
+            viewport,
+            format,
+            cache,
+            fonts: FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new()),
+            swash: SwashCache::new(),
+            empty: Buffer::new_empty(Metrics::new(1.0, 1.0)),
+            scale,
+            drawn: Vec::new(),
+        }
+    }
+
+    pub fn cell(&self) -> CellSize {
+        self.glyphs.cell()
+    }
+
+    pub fn margin(&self) -> u32 {
+        margin_px(self.scale)
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// The grid's columns and rows on a texture of `size`.
+    pub fn grid(&self, size: (u32, u32)) -> (usize, usize) {
+        grid_size(size, self.cell(), self.margin())
+    }
+
+    /// The text at a new scale: measured again, and the glyphs drawn before forgotten.
+    pub fn set_scale(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scale: f64) {
+        if scale == self.scale {
+            return;
+        }
+        self.scale = scale;
+        self.glyphs.set_scale(scale);
+        // the atlas holds the glyphs at the old size: a new one is drawn at the new size
+        self.text = Text::new(device, queue, &self.cache, self.format);
+    }
+
+    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it.
+    pub fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view: &View,
+    ) {
+        self.drawn = lay_out(view, self.cell(), self.margin(), self.scale, &mut self.ids);
+        self.viewport.update(
+            queue,
+            Resolution {
+                width: size.0,
+                height: size.1,
+            },
+        );
+        let area = TextArea {
+            buffer: &self.empty,
+            left: 0.0,
+            top: 0.0,
+            scale: 1.0,
+            bounds: TextBounds {
+                left: 0,
+                top: 0,
+                right: size.0 as i32,
+                bottom: size.1 as i32,
+            },
+            default_color: colour(line_colour(LineKind::Output)),
+            custom_glyphs: &self.drawn,
+        };
+        let (ids, glyphs) = (&self.ids, &mut self.glyphs);
+        let prepared = self.text.renderer.prepare_with_custom(
+            device,
+            queue,
+            &mut self.fonts,
+            &mut self.text.atlas,
+            &self.viewport,
+            [area],
+            &mut self.swash,
+            |request| {
+                let (w, h) = (request.width, request.height);
+                let data = match ids.text(request.id)? {
+                    _ if request.id == SOLID => solid(w, h),
+                    grapheme => fit_coverage(glyphs.rasterize(grapheme, w, h), w, h),
+                };
+                Some(RasterizedCustomGlyph {
+                    data,
+                    content_type: ContentType::Mask,
+                })
+            },
+        );
+        if let Err(e) = prepared {
+            log::warn!("the text could not all be prepared ({e}): drawn as far as it was");
+        }
+        log::debug!(
+            "{} boxes prepared at {}x{}",
+            self.drawn.len(),
+            size.0,
+            size.1
+        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("liminal-xiu frame"),
+        });
+        {
+            let (r, g, b) = BACKGROUND;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("the shell"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(r) / 255.0,
+                            g: f64::from(g) / 255.0,
+                            b: f64::from(b) / 255.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Err(e) = self
+                .text
+                .renderer
+                .render(&self.text.atlas, &self.viewport, &mut pass)
+            {
+                log::warn!("the text could not be drawn: {e}");
+            }
+        }
+        queue.submit([encoder.finish()]);
+        self.text.atlas.trim();
+        log::debug!("the frame is submitted");
+    }
+
+    /// The boxes the last view was laid out as (for tests and logs).
+    pub fn laid_out(&self) -> &[CustomGlyph] {
+        &self.drawn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xiu_core::shell::{Cursor, Underline, ViewRow};
+
+    const CELL: CellSize = CellSize {
+        width: 10,
+        height: 20,
+    };
+
+    fn row(text: &str, kind: LineKind) -> ViewRow {
+        ViewRow {
+            text: text.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn each_character_is_drawn_in_its_cells_and_a_wide_one_in_two() {
+        let mut ids = GlyphIds::new();
+        let view = View {
+            rows: vec![row("a 修b", LineKind::Output)],
+            cursor: None,
+            underlines: vec![],
+        };
+        let drawn = lay_out(&view, CELL, 5, 1.0, &mut ids);
+        // the space draws nothing: a, 修, b
+        let boxes: Vec<(f32, f32, f32, f32, Option<&str>)> = drawn
+            .iter()
+            .map(|g| (g.left, g.top, g.width, g.height, ids.text(g.id)))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                (5.0, 5.0, 10.0, 20.0, Some("a")),
+                (25.0, 5.0, 20.0, 20.0, Some("修")),
+                (45.0, 5.0, 10.0, 20.0, Some("b")),
+            ]
+        );
+        assert!(drawn.iter().all(|g| g.snap_to_physical_pixel));
+    }
+
+    #[test]
+    fn the_cursor_is_a_box_under_its_character_drawn_in_the_background_colour() {
+        let mut ids = GlyphIds::new();
+        let view = View {
+            rows: vec![row("x", LineKind::Banner), row("λ 修", LineKind::Input)],
+            cursor: Some(Cursor {
+                row: 1,
+                col: 2,
+                width: 2,
+            }),
+            underlines: vec![],
+        };
+        let drawn = lay_out(&view, CELL, 0, 1.0, &mut ids);
+        // the cursor's box comes first, so the character is drawn over it
+        assert_eq!(drawn[0].id, SOLID);
+        assert_eq!((drawn[0].left, drawn[0].top), (20.0, 20.0));
+        assert_eq!((drawn[0].width, drawn[0].height), (20.0, 20.0));
+        assert_eq!(drawn[0].color, Some(colour(CURSOR)));
+        let xiu = drawn.iter().find(|g| ids.text(g.id) == Some("修")).unwrap();
+        assert_eq!(xiu.color, Some(colour(BACKGROUND)));
+        let banner = drawn.iter().find(|g| ids.text(g.id) == Some("x")).unwrap();
+        assert_eq!(banner.color, Some(colour(line_colour(LineKind::Banner))));
+    }
+
+    #[test]
+    fn an_underline_is_a_thin_box_at_the_bottom_of_its_cells() {
+        let mut ids = GlyphIds::new();
+        let view = View {
+            rows: vec![row("λ し", LineKind::Input)],
+            cursor: None,
+            underlines: vec![Underline {
+                row: 0,
+                col: 2,
+                width: 2,
+            }],
+        };
+        let drawn = lay_out(&view, CELL, 0, 2.0, &mut ids);
+        assert_eq!(drawn[0].id, SOLID);
+        assert_eq!((drawn[0].left, drawn[0].top), (20.0, 18.0));
+        assert_eq!((drawn[0].width, drawn[0].height), (20.0, 2.0));
+    }
+
+    #[test]
+    fn each_kind_of_line_has_its_own_colour() {
+        let kinds = [
+            LineKind::Banner,
+            LineKind::Input,
+            LineKind::Output,
+            LineKind::Error,
+        ];
+        for (i, a) in kinds.iter().enumerate() {
+            assert_ne!(line_colour(*a), BACKGROUND);
+            for b in &kinds[i + 1..] {
+                assert_ne!(line_colour(*a), line_colour(*b), "{a:?} {b:?}");
+            }
+        }
+    }
+}

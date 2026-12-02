@@ -6,30 +6,90 @@ liminal-xiu since 0.21.0 (D10); the Python module `liminal_login`, the `liminal-
 and port 8795 keep their names until T26. Xiu's own program is the Rust workspace in `xiu/` (below), beside the
 Python app in `src/`, which it replaces in time.
 
-## Xiu's window (xiu/, T5)
+## Xiu (xiu/): a text shell in a window, or in a browser
 
 `xiu/` is a Cargo workspace: `xiu-core` (where the window opens, where its place is kept, the renderer order, the
-title, tested without a window), `xiu-render` (the drawing surface: wgpu on Vulkan, wgpu's OpenGL as the fallback;
-no DirectX or Metal is compiled in) and `xiu-app` (the executable, `liminal-xiu`).
+title, and the text shell: its line editing, history, scrollback, commands and UTF-8 widths; tested without a window),
+`xiu-render` (the drawing surface and the shell's text on it: wgpu on Vulkan with OpenGL as the fallback, or in a
+browser WebGPU with WebGL as the fallback; no DirectX or Metal is compiled in; the text through glyphon) and `xiu-app`
+(the executable, `liminal-xiu`, also built for a browser).
+
+### In a terminal
+
+Built and installed once (to `%USERPROFILE%\.cargo\bin`, on PATH; on Linux `~/.cargo/bin`):
+
+```
+cargo install --path xiu/crates/xiu-app --locked
+```
+
+Then, from any terminal:
+
+```
+liminal-xiu                        # opens the window: "Liminal 修", a text shell
+liminal-xiu --version              # liminal-xiu 0.22.0
+liminal-xiu --help                 # what it takes
+liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
+```
+
+The window's first line names Xiu and its renderer ("Liminal 修 0.22.0 · Vulkan", or OpenGL), then the prompt `λ`.
+Type at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete,
+Left/Right, Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and
+PageUp/PageDown scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter),
+`version`, `whoami` (the OS account), `exit` (closes the window, as its close button does); anything else is answered
+in one line. The text is the system's (Cascadia Mono or Consolas on Windows, with Microsoft YaHei or Yu Gothic for
+CJK; DejaVu Sans Mono or Noto on Linux; a character no font has is a hollow box), at the monitor's DPI.
+
+`--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, each `--type`
+typed and Enter pressed after it (`--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale): how its
+drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
+`--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
+(cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,
+they go there).
+
+Building from the checkout, for checks:
 
 ```
 cd xiu
-cargo test --workspace             # no window and no process: geometry, the kept place, the order, the title
-cargo build --release              # target/release/liminal-xiu(.exe), a GUI program: no console window
+cargo test --workspace             # no window and no process: geometry, the kept place, the shell, the text, the grid
+cargo build --release              # target/release/liminal-xiu(.exe)
 ```
 
-Double-clicked, `liminal-xiu` opens "Liminal 修" with a black surface, drawn with Vulkan, or OpenGL when no Vulkan
-adapter or surface works; the title names the renderer and the adapter ("Liminal 修 · Vulkan · <adapter>"). With
-neither, a message box says so and it exits with code 2. The first time it takes 2/3 of the work area of the monitor
-it opens on (the taskbar excluded), centred; after that it reopens where it was left, maximised or not, while that
-place is still at least half on a connected monitor's work area (resized if that monitor's scale changed since). It
-is on the screen only once its first black frame is drawn, already maximised if it was left so. The place is this OS
-account's, kept whole: on Windows the string value `place` (`x,y,w,h,maximised,dpi`) in `HKCU\Software\Liminal\Xiu`,
-on Linux `$XDG_STATE_HOME/liminal-xiu/window.toml` (`~/.local/state/...`). For checks:
+The window opens drawn with Vulkan, or OpenGL when no Vulkan adapter or surface works; the title names the renderer and
+the adapter ("Liminal 修 · Vulkan · <adapter>"). With neither, a message box says so and it exits with code 2. The
+first time it takes 2/3 of the work area of the monitor it opens on (the taskbar excluded), centred; after that it
+reopens where it was left, maximised or not, while that place is still at least half on a connected monitor's work
+area (resized if that monitor's scale changed since). It is on the screen only once its first frame is drawn, already
+maximised if it was left so. The place is this OS account's, kept whole: on Windows the string value `place`
+(`x,y,w,h,maximised,dpi`) in `HKCU\Software\Liminal\Xiu`, on Linux `$XDG_STATE_HOME/liminal-xiu/window.toml`
+(`~/.local/state/...`). For checks:
 
 - `LIMINAL_XIU_STATE=<folder>` keeps the place in `<folder>/window.toml` instead (on either OS);
-- `LIMINAL_XIU_BACKEND=vulkan` or `gl` tries that renderer only;
-- `RUST_LOG=debug` logs every input event (keys, pointer, wheel, resize, focus, close) to standard error.
+- `LIMINAL_XIU_BACKEND=vulkan` or `gl` tries that renderer only (the window and a snapshot);
+- `RUST_LOG=debug` logs every input event (keys, input method, pointer, wheel, resize, focus, close) to standard error.
+
+### In a browser
+
+The same app, compiled for `wasm32-unknown-unknown` and bound with wasm-bindgen, runs in a page the login app serves at
+http://127.0.0.1:8795/xiu/ (public, as the sign-in is; where an app holds the login, at that app's `/login/xiu/`). It
+draws with WebGPU, or WebGL when the browser gives no WebGPU adapter (`?backend=webgl` or `?backend=webgpu` tries one
+only; `?log=debug` logs each frame to the browser's console), and the browser draws its glyphs with its own fonts: no font file is shipped. `whoami` says `browser`, and
+`exit` closes the session (the page stays; reload it for a new one). Build it once, and after each change, as the user
+(nothing system-wide):
+
+```
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked     # the version xiu/Cargo.lock holds
+python xiu/build_web.py                                       # writes src/liminal_login/static/xiu/
+```
+
+`build_web.py` (no npm or other JavaScript tooling) builds the release for wasm32, binds it, and writes
+`liminal_xiu_bg.wasm` and `liminal_xiu.js`, wasm-bindgen's loader, beside the committed `index.html` (a full-window
+canvas) and `xiu.css`; the two built files are not committed. The loader is the page's only JavaScript; the page has
+no script of its own, so one call that starts Xiu is appended to it. The login serves the folder's files only, by
+their exact names, with their own types (application/wasm for the app) and a Content-Security-Policy that allows
+WebAssembly (`'wasm-unsafe-eval'`) on these paths alone. Open http://127.0.0.1:8795/xiu/ once the login runs (its
+files are read at each request: a new build needs no restart). Not wired yet in a browser: an input method (winit's
+web backend gives none), so CJK is shown and echoed there but typed only natively.
 
 ## The login app (src/)
 

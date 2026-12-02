@@ -1,0 +1,324 @@
+//! Xiu in a browser (0.22.0): the same shell, drawn into the page's canvas (`<canvas id="xiu">`)
+//! with WebGPU, or WebGL when the browser gives no WebGPU adapter, and its glyphs drawn by the
+//! browser's own fonts. winit's web backend gives the keyboard, the wheel, resizes and the page's
+//! scale (devicePixelRatio) as natively. The only JavaScript is wasm-bindgen's generated loader
+//! that starts this module; everything the page does is Rust calling the browser through web-sys.
+//!
+//! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use wasm_bindgen::JsCast;
+use web_sys::HtmlCanvasElement;
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::ModifiersState;
+use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
+use winit::window::{Window, WindowId};
+use xiu_core::RenderBackend;
+use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
+use xiu_core::frame::{FrameOutcome, Misses, Next};
+use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
+use xiu_core::title::{APP_TITLE, no_renderer_message};
+use xiu_render::{Renderer, StartError};
+
+use crate::input::{Wheel, ime, shell_key};
+
+/// The id of the page's canvas (index.html).
+pub const CANVAS_ID: &str = "xiu";
+
+/// The address's query parameter that sets how much is logged to the console.
+pub const LOG_QUERY: &str = "log";
+
+/// What `whoami` says in a browser: a page has no account of this computer.
+pub const BROWSER_ACCOUNT: &str = "browser";
+
+/// Starts Xiu in the page: called by `main` once the loader has instantiated the module.
+pub fn start() {
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&format!("{APP_TITLE} stopped: {info}").into());
+    }));
+    // `?log=debug` (or trace, warn) in the address for a closer look; info unless said
+    let level = page_query(LOG_QUERY)
+        .and_then(|l| l.parse::<log::LevelFilter>().ok())
+        .unwrap_or(log::LevelFilter::Info);
+    let _ = log::set_logger(&CONSOLE).map(|()| log::set_max_level(level));
+    let event_loop = match EventLoop::new() {
+        Ok(l) => l,
+        Err(e) => {
+            show_failure(&format!("{APP_TITLE} cannot start in this browser: {e}"));
+            return;
+        }
+    };
+    let order = web_attempt_order(page_query(BACKEND_QUERY).as_deref());
+    log::info!(
+        "{APP_TITLE} {} starting in the browser; renderers tried: {order:?}",
+        env!("CARGO_PKG_VERSION")
+    );
+    event_loop.spawn_app(WebXiu::new(order));
+}
+
+/// A renderer starting (the browser answers its adapter and device later), and what came of it.
+type Starting = Rc<RefCell<Option<Result<Renderer, StartError>>>>;
+
+struct WebXiu {
+    order: Vec<RenderBackend>,
+    window: Option<Arc<Window>>,
+    starting: Starting,
+    renderer: Option<Renderer>,
+    shell: Option<Shell>,
+    misses: Misses,
+    wheel: Wheel,
+    modifiers: ModifiersState,
+    failed: bool,
+    /// Whether a frame was presented yet (logged once).
+    presented: bool,
+}
+
+impl WebXiu {
+    fn new(order: Vec<RenderBackend>) -> Self {
+        WebXiu {
+            order,
+            window: None,
+            starting: Rc::new(RefCell::new(None)),
+            renderer: None,
+            shell: None,
+            misses: Misses::new(),
+            wheel: Wheel::default(),
+            modifiers: ModifiersState::empty(),
+            failed: false,
+            presented: false,
+        }
+    }
+
+    /// Makes the window on the page's canvas and starts the renderer on it.
+    fn open(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(canvas) = page_canvas() else {
+            self.fail(&format!(
+                "{APP_TITLE} finds no canvas#{CANVAS_ID} on this page."
+            ));
+            return;
+        };
+        let attributes = Window::default_attributes()
+            .with_title(APP_TITLE)
+            .with_canvas(Some(canvas.clone()));
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                self.fail(&format!("{APP_TITLE} cannot use the page's canvas: {e}"));
+                return;
+            }
+        };
+        // typed text goes to the canvas from the start
+        let _ = canvas.focus();
+        let scale = window.scale_factor();
+        let size = window.inner_size();
+        let size = if size.width > 0 && size.height > 0 {
+            (size.width, size.height)
+        } else {
+            // before the page's layout: the canvas's CSS size at the page's scale
+            let at = |css: i32| ((f64::from(css.max(1))) * scale).round() as u32;
+            (at(canvas.client_width()), at(canvas.client_height()))
+        };
+        let (order, slot, waker) = (self.order.clone(), self.starting.clone(), window.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let started = Renderer::start_web(canvas, size, &order, scale).await;
+            *slot.borrow_mut() = Some(started);
+            waker.request_redraw();
+        });
+        self.window = Some(window);
+    }
+
+    /// Takes the renderer once it has started, and makes the shell (its banner names it).
+    fn take_renderer(&mut self) {
+        if self.renderer.is_some() || self.failed {
+            return;
+        }
+        let Some(started) = self.starting.borrow_mut().take() else {
+            return;
+        };
+        match started {
+            Ok(renderer) => {
+                log::info!(
+                    "drawing with {} on {:?}",
+                    renderer.backend(),
+                    renderer.adapter_name()
+                );
+                self.shell = Some(Shell::new(ShellInfo {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    renderer: renderer.backend().to_string(),
+                    adapter: renderer.adapter_name().to_string(),
+                    account: BROWSER_ACCOUNT.to_string(),
+                    platform: Platform::Browser,
+                }));
+                self.renderer = Some(renderer);
+            }
+            Err(e) => self.fail(&no_renderer_message(&e.failures)),
+        }
+    }
+
+    fn fail(&mut self, text: &str) {
+        log::error!("{}", text.replace('\n', " "));
+        self.failed = true;
+        self.renderer = None;
+        show_failure(text);
+    }
+
+    fn draw(&mut self) {
+        self.take_renderer();
+        let (Some(window), Some(renderer), Some(shell)) =
+            (&self.window, &mut self.renderer, &mut self.shell)
+        else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        renderer.resize((size.width, size.height));
+        let (cols, rows) = renderer.grid();
+        shell.resize(cols, rows);
+        let outcome = renderer.render(&shell.view());
+        log::debug!("a frame at {}x{}: {outcome:?}", size.width, size.height);
+        if !self.presented && outcome == FrameOutcome::Presented {
+            self.presented = true;
+            log::info!(
+                "the first frame is presented at {}x{}, a grid of {cols}x{rows}",
+                size.width,
+                size.height
+            );
+        }
+        match self.misses.after(outcome) {
+            Next::Nothing | Next::WaitUntilVisible | Next::GiveUp => {}
+            Next::Redraw => window.request_redraw(),
+        }
+    }
+
+    fn after(&mut self, effect: Effect) {
+        if effect != Effect::None
+            && let Some(window) = &self.window
+        {
+            self.misses.rearm();
+            window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler for WebXiu {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() && !self.failed {
+            self.open(event_loop);
+        }
+    }
+
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Resized(size) => {
+                log::debug!("resized to {}x{}", size.width, size.height);
+                self.misses.rearm();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_scale(scale_factor);
+                }
+                self.after(Effect::Redraw);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);
+                if let (Some(key), Some(shell)) = (key, &mut self.shell) {
+                    let effect = shell.key(key);
+                    self.after(effect);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::Ime(event) => {
+                if let Some(shell) = &mut self.shell {
+                    let effect = ime(shell, &event);
+                    self.after(effect);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
+                let rows = self.wheel.rows(delta, row);
+                if let Some(shell) = &mut self.shell {
+                    let effect = shell.scroll_by(rows);
+                    self.after(effect);
+                }
+            }
+            WindowEvent::Focused(true) => self.after(Effect::Redraw),
+            _ => {}
+        }
+    }
+}
+
+/// The page's canvas for Xiu.
+fn page_canvas() -> Option<HtmlCanvasElement> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(CANVAS_ID)?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()
+}
+
+/// One parameter of the page's address.
+fn page_query(name: &str) -> Option<String> {
+    let search = web_sys::window()?.location().search().ok()?;
+    query_value(&search, name).map(str::to_string)
+}
+
+/// Shows why Xiu cannot run, in the page's own text in place of its canvas.
+fn show_failure(text: &str) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let Ok(message) = document.create_element("pre") else {
+        return;
+    };
+    message.set_text_content(Some(text));
+    message.set_class_name("xiu-failure");
+    match document.get_element_by_id(CANVAS_ID) {
+        Some(canvas) => {
+            let _ = canvas.replace_with_with_node_1(&message);
+        }
+        None => {
+            if let Some(body) = document.body() {
+                let _ = body.append_child(&message);
+            }
+        }
+    }
+}
+
+/// The log, written to the browser's console.
+struct ConsoleLog;
+
+static CONSOLE: ConsoleLog = ConsoleLog;
+
+impl log::Log for ConsoleLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let text = format!("liminal-xiu {}: {}", record.level(), record.args()).into();
+        match record.level() {
+            log::Level::Error => web_sys::console::error_1(&text),
+            log::Level::Warn => web_sys::console::warn_1(&text),
+            _ => web_sys::console::log_1(&text),
+        }
+    }
+
+    fn flush(&self) {}
+}

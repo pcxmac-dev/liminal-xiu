@@ -1,6 +1,6 @@
 //! The window's title: "Liminal 修" (D8, D10), and once a renderer runs, which one and on what
-//! adapter ("Liminal 修 · Vulkan · NVIDIA GeForce RTX 5090"). There is no text drawn in the
-//! surface yet, so the title is where the renderer is named this week.
+//! adapter ("Liminal 修 · Vulkan · NVIDIA GeForce RTX 5090"); the shell's banner names the
+//! renderer too (shell.rs). And the words shown when no renderer can draw.
 
 use crate::RenderBackend;
 
@@ -25,13 +25,23 @@ pub fn window_title(running: Option<(RenderBackend, &str)>) -> String {
     }
 }
 
-/// The words shown when neither Vulkan nor OpenGL could draw: what was tried and why each failed.
+/// The words shown when no renderer could draw (natively Vulkan and OpenGL, in a browser WebGPU
+/// and WebGL): what was tried and why each failed.
 pub fn no_renderer_message(failures: &[(RenderBackend, String)]) -> String {
     let which = match failures {
         [(only, _)] => format!("{only} (the only renderer asked for) could not"),
-        _ => "neither Vulkan nor OpenGL could".to_string(),
+        [(a, _), (b, _)] => format!("neither {a} nor {b} could"),
+        _ => "no renderer could".to_string(),
     };
-    let mut text = format!("{APP_TITLE} cannot start: {which} draw its window on this computer.");
+    let place = if failures
+        .iter()
+        .any(|(b, _)| matches!(b, RenderBackend::WebGpu | RenderBackend::WebGl))
+    {
+        "in this browser"
+    } else {
+        "on this computer"
+    };
+    let mut text = format!("{APP_TITLE} cannot start: {which} draw its window {place}.");
     for (backend, why) in failures {
         text.push_str(&format!("\n\n{backend}: {why}"));
     }
@@ -88,5 +98,18 @@ mod tests {
             "{one}"
         );
         assert!(!one.contains("OpenGL"), "{one}");
+    }
+
+    #[test]
+    fn in_a_browser_the_message_names_webgpu_and_webgl() {
+        let text = no_renderer_message(&[
+            (RenderBackend::WebGpu, "no adapter".into()),
+            (RenderBackend::WebGl, "no surface".into()),
+        ]);
+        assert!(
+            text.contains("neither WebGPU nor WebGL could draw its window in this browser"),
+            "{text}"
+        );
+        assert!(text.contains("WebGPU: no adapter"));
     }
 }

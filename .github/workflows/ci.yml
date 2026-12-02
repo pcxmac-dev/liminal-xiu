@@ -47,3 +47,39 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+
+  # Liminal Xiu for a browser (0.22.0): the same app for wasm32-unknown-unknown (wgpu's WebGPU and WebGL), bound by the
+  # wasm-bindgen CLI of the version xiu/Cargo.lock holds, written by xiu/build_web.py where the login serves it (/xiu/)
+  xiu-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/wasm-bindgen
+            xiu/target
+          key: xiu-web-${{ hashFiles('xiu/Cargo.lock') }}
+      - name: wasm-bindgen-cli, the version xiu/Cargo.lock holds
+        run: |
+          v=$(python xiu/build_web.py --wasm-bindgen-version)
+          if ! wasm-bindgen --version 2>/dev/null | grep -qx "wasm-bindgen $v"; then
+            cargo install wasm-bindgen-cli --version "$v" --locked --force
+          fi
+          wasm-bindgen --version
+      - run: cargo clippy -p xiu-core -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
+        working-directory: xiu
+      - run: python xiu/build_web.py
+      - name: the page, its loader (which starts Xiu) and the app are there
+        run: |
+          d=src/liminal_login/static/xiu
+          test -s $d/index.html && test -s $d/liminal_xiu_bg.wasm
+          tail -n 1 $d/liminal_xiu.js | grep -qx "__wbg_init();"
