@@ -94,6 +94,18 @@ def test_nothing_else_of_the_folder_or_outside_it_is_served(served, built, path)
     assert "'wasm-unsafe-eval'" in r.getheader("Content-Security-Policy")
 
 
+@pytest.mark.parametrize("path", ["/./xiu/xiu.css", "/Xiu/index.html", "/XIU/xiu.css", "/xiu/./xiu.css"])
+def test_xius_folder_is_never_reached_by_another_path(served, path):
+    """The frame serves its static folder's files by any path that finds them (another case on Windows, a "./"): never
+    Xiu's, which go out only as /xiu/<name> (the real folder, its committed page and stylesheet)."""
+    _app, port, _lines = served
+    assert (xiu.FOLDER / "xiu.css").is_file()
+    status, body, r = _get(port, path)
+    assert (status, body) == (404, b"not found"), path
+    assert _get(port, "/xiu/xiu.css")[0] == 200
+    assert _get(port, "/login.css")[0] == 200  # the frame's own files as before
+
+
 def test_a_name_is_served_only_as_the_folder_holds_it(built):
     assert xiu.xiu_file("/xiu/") == built / "index.html"
     assert xiu.xiu_file("/xiu/liminal_xiu.js") == built / "liminal_xiu.js"
@@ -211,6 +223,19 @@ def test_the_versions_agree():
     cargo = tomllib.loads((ROOT / "xiu" / "Cargo.toml").read_text(encoding="utf-8"))
     assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.22.0"
     assert "static/xiu/*" in project["tool"]["setuptools"]["package-data"]["liminal_login"]
+
+
+def test_xius_route_has_its_row_in_the_logins_table(folder):
+    from liminal_login import routes
+
+    rows = [r for r in routes.ROUTES if r[1].startswith(xiu.PREFIX)]
+    assert [(r[0], r[1], r[3], r[4]) for r in rows] == [("GET", "/xiu/{file}", "read", "page")]
+    app = LoginApp(folder, log=lambda m: None, failure_delay=0)
+    try:
+        listed = {(r["method"], r["path"]) for r in app.internal()["routes"] if r["own"]}
+    finally:
+        app.close()
+    assert ("GET", "/xiu/{file}") in listed
 
 
 def test_the_login_puts_xius_paths_on_its_handlers(folder):

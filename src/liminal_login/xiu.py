@@ -4,7 +4,8 @@ browser when I check later"): its page (static/xiu/index.html, a full-window can
 xiu/build_web.py. Public, as the sign-in page is: the files hold nothing of anyone's, and Xiu asks nothing of the login.
 
 Only a file the folder itself holds is served, by its exact name, one of a few kinds: no path, no folder, no encoded
-character, no other case of a name (Windows would find the same file), never a file outside the folder. Each is sent
+character, no other case of a name (Windows would find the same file), never a file outside the folder; and no other
+path reaches the folder through the frame's own static files (/Xiu/..., /./xiu/...: 404). Each is sent
 with its own type (application/wasm for the app: a browser compiles it as it arrives only so; text/javascript for the
 loader, which the frame's nosniff would otherwise refuse to run) and the frame's headers (no caching, no sniffing), and
 with a Content-Security-Policy of its own: scripts from this origin only, never inline, and WebAssembly compiled
@@ -70,6 +71,13 @@ def is_xiu(path: str) -> bool:
     return path == PREFIX.rstrip("/") or path.startswith(PREFIX)
 
 
+def reaches_folder(path: str, dirs) -> bool:
+    """Whether the frame would serve `path` (not one of Xiu's own) from Xiu's folder: /Xiu/index.html on Windows,
+    /./xiu/xiu.css anywhere. Such a path is refused, so the folder's files go out only as answer() sends them."""
+    target = web.static_target(path.lstrip("/"), dirs)
+    return target is not None and FOLDER.resolve() in target.parents
+
+
 def answer(handler, path: str, folder: Path | None = None) -> None:
     """Answers a GET of one of Xiu's paths on `handler` (the frame's checks done before it)."""
     if path == PREFIX.rstrip("/"):
@@ -89,12 +97,15 @@ def with_xiu(base, app):
     class XiuHandler(base):
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
-            if not is_xiu(path):
+            xius = is_xiu(path)
+            if not xius and not reaches_folder(path, app.static_dirs()):
                 return super().do_GET()
             app.touch()
             if not web.local_only(self):
                 return
-            answer(self, path)
+            if xius:
+                return answer(self, path)
+            web.send(self, HTTPStatus.NOT_FOUND, b"not found", "text/plain", {"Content-Security-Policy": CSP})
 
     XiuHandler.__name__ = XiuHandler.__qualname__ = f"{base.__name__}WithXiu"
     return XiuHandler

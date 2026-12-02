@@ -41,7 +41,8 @@ xiu in terminal or browser when I check later").
   exact names as the folder holds them (no path, no encoded character, no other case of a name, no other kind of file:
   404), each with its own type (application/wasm, text/javascript) and the frame's headers, and a
   Content-Security-Policy allowing scripts from the page's origin and WebAssembly (`'wasm-unsafe-eval'`), on these
-  paths alone. `/xiu` is sent to `/xiu/`. Held by an app, the login answers it at that app's `/login/xiu/`. The
+  paths alone; no other path reaches the folder through the frame's static files (`/Xiu/...` on Windows,
+  `/./xiu/...`: 404, the review's find). `/xiu` is sent to `/xiu/`. Held by an app, the login answers it at that app's `/login/xiu/`. The
   frame's handler is extended by a subclass the login puts on its server as it starts (and on the handler made for it
   when an app holds it): a request for /xiu/ in the first instant after the server starts is answered by the frame
   (404).
