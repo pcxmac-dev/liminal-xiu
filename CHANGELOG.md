@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.20.5 (2026-12-01)
+
+No test asks this PC's running apps anything, nor keeps anything in the user's environment (Monday list item 12:
+tests that reach the user's real environment). Tests only: the login's own code did not change.
+- **The apps' ports answer nothing in a test** (tests/conftest.py, `_not_this_machines_apps`): `status` with no
+  --port asks whether something answers at the login's own port (cli.cmd_status through liminal_libs.web.listening:
+  a connection to 127.0.0.1:8795), which on this PC is the user's running login. Two tests did so
+  (`test_a_user_is_added_with_the_password_typed_hidden`, `--for integrator status`, and
+  `test_a_test_message_goes_through_the_mail_account_or_says_why_not`, `status`): read only, but what they saw hung
+  on whether the user's login ran. In a test nothing answers at the apps' ports (8765 to 8795, and 9765 to 9795 for
+  the WSL suite), said without asking.
+- **A new test** (`test_the_status_never_asks_this_pcs_running_login`): a connection to one of those ports is noted
+  and refused, and `status` with no --port makes none; without the guard it makes one and the test fails.
+- **The mail account's settings a test keeps stay in the process** (tests/conftest.py,
+  `_nothing_kept_in_this_users_environment` and `_nothing_kept_in_this_users_credentials`, every test; the platform's
+  suite has had the first since 2026-11-26): `mail setup` and `mail dkim init` keep the account's settings as the
+  user's environment variables (on Windows the Environment key in the registry) and its password in the user's
+  Credential Manager, and their tests stood in for both, each its own. In any test both are now kept in this process
+  and gone at its end; off Windows nothing changes. No test was found writing either on 2026-12-01; the guards keep
+  it so for the tests to come. Their test (`test_the_mail_accounts_settings_a_test_keeps_stay_in_the_process`)
+  refuses the registry's and the Credential Manager's own ways in itself, so nothing is written either way; without
+  either guard it fails.
+
 ## 0.20.4 (2026-12-01)
 
 A tab left at the sign-in card moves on once you sign in on another tab (Monday list item 11, a gap the live checks of

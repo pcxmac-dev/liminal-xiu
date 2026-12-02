@@ -2,6 +2,8 @@
 `serve` with its port; no server runs here."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from liminal_login import cli
@@ -38,6 +40,58 @@ def test_a_user_is_added_with_the_password_typed_hidden(folder, monkeypatch, cap
     assert cli.main(["--for", "integrator", "user", "list"]) == 0 and "no users yet" in capsys.readouterr().out
     assert cli.main(["--for", "integrator", "status"]) == 0 and "login app inherited by integrator: 0 user(s)" in capsys.readouterr().out
     assert (folder / "users.db").is_file() and (folder / "integrator" / "users.db").is_file()
+
+
+def test_the_status_never_asks_this_pcs_running_login(folder, monkeypatch, capsys):
+    """0.20.5 (Monday list item 12): `status` with no --port says whether the login answers at its own port, 8795,
+    where this PC's own login runs; a test never asks it (conftest's _not_this_machines_apps). A connection to one of
+    the apps' ports is noted and refused here, so nothing is asked either way: without the guard it is noted, and this
+    test fails."""
+    import socket
+
+    from conftest import APP_PORTS
+
+    reached: list = []
+    connect = socket.socket.connect
+
+    def noted(self, address):
+        if isinstance(address, tuple) and len(address) >= 2 and address[1] in APP_PORTS:
+            reached.append(address)
+            raise ConnectionRefusedError(10061, "a test asked one of this PC's running apps")
+        return connect(self, address)
+    monkeypatch.setattr(socket.socket, "connect", noted)
+    assert cli.main(["status"]) == 0
+    assert "not running at port 8795" in capsys.readouterr().out and reached == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows' registry and Credential Manager: elsewhere neither is written")
+def test_the_mail_accounts_settings_a_test_keeps_stay_in_the_process(monkeypatch):
+    """0.20.5 (Monday list item 12): `mail setup` and `mail dkim init` keep the mail account's settings as this user's
+    environment variables (cli.save_user_variable: on Windows the Environment key in the registry) and its password
+    in this user's Credential Manager (cli.secrets.put); the tests of them stand in for both, each its own. In any
+    test both are kept in this process alone, gone when the test ends (conftest's two guards,
+    _nothing_kept_in_this_users_environment and _nothing_kept_in_this_users_credentials). The registry's and the
+    Credential Manager's own ways in are stood in here by ones that note each use and refuse it, so nothing is written
+    either way: without either guard this test fails."""
+    import winreg
+
+    from conftest import REAL_CREDENTIAL_MANAGER
+
+    reached: list[str] = []
+
+    def refuse(*args, **kwargs):
+        reached.append(repr(args[:3])[:160])
+        raise OSError("the test reached this user's own for real")
+    monkeypatch.setattr(winreg, "OpenKey", refuse)
+    for name in ("write", "read", "delete"):
+        monkeypatch.setattr(REAL_CREDENTIAL_MANAGER, name, refuse)
+    cli.save_user_variable("LIMINAL_TEST_KEPT_NOWHERE", "x")
+    cli.secrets.put("LIMINAL_TEST_KEPT_NOWHERE", "kept nowhere")
+    assert os.environ.get("LIMINAL_TEST_KEPT_NOWHERE") == "x"
+    assert cli.secrets.get("LIMINAL_TEST_KEPT_NOWHERE") == "kept nowhere"
+    cli.save_user_variable("LIMINAL_TEST_KEPT_NOWHERE", None)
+    assert cli.secrets.remove("LIMINAL_TEST_KEPT_NOWHERE") and cli.secrets.get("LIMINAL_TEST_KEPT_NOWHERE") is None
+    assert "LIMINAL_TEST_KEPT_NOWHERE" not in os.environ and reached == []
 
 
 def test_a_test_message_goes_through_the_mail_account_or_says_why_not(folder, monkeypatch, capsys):

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "liminal-login"
-version = "0.20.4"  # the login app's own release (CHANGELOG.md)
+version = "0.20.5"  # the login app's own release (CHANGELOG.md)
 description = "The Liminal login app: one instance per app (charts, integrator), its users signing up by a code mailed to them, each with a store of key-vector pairs (API keys, account names, passwords) encrypted from their password, which only this app opens; its page with the one user icon; what every other app and plugin asks for a key."
 readme = "README.md"
 requires-python = ">=3.10"
