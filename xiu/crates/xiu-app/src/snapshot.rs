@@ -13,7 +13,7 @@ use xiu_core::backend::{BACKEND_ENV, attempt_order};
 use xiu_core::cli::Snapshot;
 use xiu_core::shell::{Effect, Key, Platform, Shell, ShellInfo};
 use xiu_render::fonts::SystemGlyphs;
-use xiu_render::snapshot::{Picture, snapshot};
+use xiu_render::snapshot::{Bench, Picture, snapshot};
 
 use crate::account;
 use crate::console::{complain, say};
@@ -63,6 +63,11 @@ pub fn run(args: &Snapshot) -> i32 {
             let shell = typed_shell(info, &args.typed, grid, args.animation);
             (shell.view(), shell.animation())
         },
+        args.bench.map(|seconds| Bench {
+            seconds,
+            hz: 60.0,
+            cpu: crate::os::process_cpu_time,
+        }),
     );
     let picture = match drawn {
         Ok(p) => p,
@@ -81,6 +86,9 @@ pub fn run(args: &Snapshot) -> i32 {
                 picture.backend,
                 picture.adapter
             ));
+            if let Some(report) = &picture.bench {
+                say(&report.line());
+            }
             0
         }
         Err(e) => {
@@ -171,6 +179,7 @@ mod tests {
             rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
             backend: RenderBackend::Vulkan,
             adapter: "stand-in".into(),
+            bench: None,
         };
         // in memory: a test writes no file
         let mut bytes = Vec::new();

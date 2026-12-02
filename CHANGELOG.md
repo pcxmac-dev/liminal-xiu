@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.22.1 (2026-12-02)
+
+Typing in a browser beyond key presses, pasting, and the text no longer prepared every frame (the review of the live
+0.22.0: real key presses typed in a browser, but text inserted without them, a paste or an input method, never reached
+the shell).
+- **A textarea of Xiu's own in a browser** (xiu-app's `web_input.rs`, xiu-core's `browser`): made from Rust beside the
+  canvas, out of sight and put at the cursor (for an input method's candidates), it holds the keyboard's focus; a
+  click or a Tab on the canvas gives it the focus. Its events are read in Rust closures through web-sys, so the page
+  still has no script of its own. `keydown` takes only the keys that type nothing (Enter, Backspace, Delete, the
+  arrows, Home, End, PageUp, PageDown; not with Ctrl, Alt or Meta, not while composing) and prevents their default;
+  `beforeinput` takes inserted text (a key's character, `insertText`, an on-screen keyboard), line breaks and
+  deletions and prevents its default, so a key press is typed once; `paste` reads the clipboard's text;
+  `compositionupdate` shows the composition underlined and `compositionend` types it. What comes is queued and given
+  to the shell at the next frame.
+- **Pasting** (`Shell::paste`): each complete line typed and entered, the last line without a line end left typed at
+  the prompt; `\r\n`, `\n` and `\r` all end a line; an `exit` among the lines ends it there. Natively Ctrl+V and
+  Shift+Insert paste the system clipboard's text (arboard 3, text only).
+- **The text prepared only when it changes** (xiu-render's `PrepareCache`): glyphon lays out and uploads the text only
+  when the view (text, cursor, underlines, scroll), the surface's size or the scale changed; a frame drawn for the
+  animation alone draws the text prepared before, and the atlas is trimmed only after a prepare. Measured natively
+  off-screen with the new `--snapshot ... --bench SECONDS` (frames for that long at 60 a second; the process's CPU time
+  and each frame's times printed), 1280x720, a screenful of text, the animation on, 10 s each, two rounds: 0.16 to 0.20
+  ms of CPU a frame against 0.22 to 0.24 ms when the text was prepared every frame; the process's CPU over the 10 s read
+  0.0 to 3.6% of one core either way (Windows counts it in 15.6 ms steps, too coarse to tell them apart). In headless
+  Edge with WebGPU (Performance.getMetrics over 10 s, a screenful of text): the main thread busy 2.8 to 3.1% of the time
+  against 3.5 to 3.6% before, its script 1.6 to 1.7% against 2.2 to 2.3%.
+
 ## 0.22.0 (2026-12-02)
 
 Liminal Xiu is a text shell, run from a terminal or opened in a browser (the user, 2026-12-02: "I should be able to run

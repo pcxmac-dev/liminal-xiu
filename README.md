@@ -27,12 +27,13 @@ Then, from any terminal:
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
 liminal-xiu --no-animation         # the same, without the lines moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.0
+liminal-xiu --version              # liminal-xiu 0.22.1
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
+liminal-xiu --snapshot shot.png --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window's first line names Xiu and its renderer ("Liminal 修 0.22.0 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window's first line names Xiu and its renderer ("Liminal 修 0.22.1 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -102,8 +103,17 @@ script of its own, so one call that starts Xiu is appended to it. The login serv
 exact names, with their own types (application/wasm for the app) and a strict Content-Security-Policy (scripts from the
 login's origin only, never inline, and WebAssembly: `'wasm-unsafe-eval'`). These paths are the only ones that carry a
 Content-Security-Policy; the login's other pages send none. Open http://127.0.0.1:8795/xiu/ once the login runs (its
-files are read at each request: a new build needs no restart). Not wired yet in a browser: an input method (winit's web
-backend gives none), so CJK is shown and echoed there but typed only natively.
+files are read at each request: a new build needs no restart).
+
+Typing in a browser goes through a textarea of Xiu's own beside the canvas, out of sight, which holds the keyboard's
+focus (a click or a Tab on the canvas gives it the focus); Rust reads its events, so the page still has no script of
+its own (0.22.1). Through it come a paste (Ctrl+V, Shift+Insert or the browser's menu), an input method's composition
+(shown underlined at the cursor, then typed: CJK can be typed in a browser too) and text a browser inserts by other
+means (an on-screen keyboard, dictation). A key that types a character is typed once: the browser inserts it and Xiu
+reads it there; Enter, Backspace, Delete, the arrows, Home, End, PageUp and PageDown are taken as keys.
+
+Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard): each complete line of what is pasted
+is typed and entered, as if Enter followed it, and a last line without a line end is left typed at the prompt.
 
 ## The login app (src/)
 

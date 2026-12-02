@@ -11,6 +11,7 @@
 //! per-monitor-DPI-aware (v2) process; a monitor's scale factor is carried beside them.
 
 pub mod backend;
+pub mod browser;
 pub mod cli;
 pub mod frame;
 pub mod geometry;

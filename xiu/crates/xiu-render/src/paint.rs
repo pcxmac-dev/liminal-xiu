@@ -107,6 +107,34 @@ pub fn lay_out(
     drawn
 }
 
+/// What the text was last prepared for (0.22.1): glyphon lays out and uploads the text only when
+/// the view (its text, cursor, underlines, scroll), the surface's size or the scale changed; a
+/// frame drawn only for the animation behind it draws the text prepared before.
+#[derive(Debug, Default)]
+pub struct PrepareCache {
+    last: Option<(View, (u32, u32), f64)>,
+}
+
+impl PrepareCache {
+    /// Whether the text must be prepared for `view` at `size` and `scale`; remembers them.
+    pub fn wants(&mut self, view: &View, size: (u32, u32), scale: f64) -> bool {
+        if let Some((v, s, k)) = &self.last
+            && v == view
+            && *s == size
+            && *k == scale
+        {
+            return false;
+        }
+        self.last = Some((view.clone(), size, scale));
+        true
+    }
+
+    /// Forgets what was prepared (a new atlas: everything is prepared again).
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
 /// What glyphon draws with, made for one texture format.
 struct Text {
     atlas: TextAtlas,
@@ -149,6 +177,7 @@ pub struct Painter {
     drawn: Vec<CustomGlyph>,
     mystify: Mystify,
     backdrop: Backdrop,
+    prepared: PrepareCache,
 }
 
 impl Painter {
@@ -177,6 +206,7 @@ impl Painter {
             drawn: Vec::new(),
             mystify: Mystify::new(SEED),
             backdrop: Backdrop::new(device, format),
+            prepared: PrepareCache::default(),
         }
     }
 
@@ -206,25 +236,17 @@ impl Painter {
         self.glyphs.set_scale(scale);
         // the atlas holds the glyphs at the old size: a new one is drawn at the new size
         self.text = Text::new(device, queue, &self.cache, self.format);
+        self.prepared.forget();
     }
 
-    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
-    /// behind it the animation as it is `animation` seconds in, or none.
-    pub fn paint(
+    /// Lays `view` out and prepares glyphon's text for it (the atlas and the vertex buffer).
+    fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        target: &wgpu::TextureView,
         size: (u32, u32),
         view: &View,
-        animation: Option<f64>,
     ) {
-        let lines = match animation {
-            Some(t) => self.mystify.frame(t, size),
-            None => Vec::new(),
-        };
-        let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
-        self.backdrop.prepare(device, queue, &lines, width, size);
         self.drawn = lay_out(view, self.cell(), self.margin(), self.scale, &mut self.ids);
         self.viewport.update(
             queue,
@@ -270,6 +292,8 @@ impl Painter {
         );
         if let Err(e) = prepared {
             log::warn!("the text could not all be prepared ({e}): drawn as far as it was");
+            // tried again at the next frame
+            self.prepared.forget();
         }
         log::debug!(
             "{} boxes prepared at {}x{}",
@@ -277,6 +301,29 @@ impl Painter {
             size.0,
             size.1
         );
+    }
+
+    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
+    /// behind it the animation as it is `animation` seconds in, or none.
+    pub fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view: &View,
+        animation: Option<f64>,
+    ) {
+        let lines = match animation {
+            Some(t) => self.mystify.frame(t, size),
+            None => Vec::new(),
+        };
+        let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
+        self.backdrop.prepare(device, queue, &lines, width, size);
+        let changed = self.prepared.wants(view, size, self.scale);
+        if changed {
+            self.prepare(device, queue, size, view);
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
@@ -327,7 +374,9 @@ impl Painter {
             }
         }
         queue.submit([encoder.finish()]);
-        self.text.atlas.trim();
+        if changed {
+            self.text.atlas.trim();
+        }
         log::debug!("the frame is submitted");
     }
 
@@ -419,6 +468,40 @@ mod tests {
         assert_eq!(drawn[0].id, SOLID);
         assert_eq!((drawn[0].left, drawn[0].top), (20.0, 18.0));
         assert_eq!((drawn[0].width, drawn[0].height), (20.0, 2.0));
+    }
+
+    #[test]
+    fn the_text_is_prepared_again_only_when_what_it_shows_changes() {
+        let mut cache = PrepareCache::default();
+        let view = View {
+            rows: vec![row("λ ", LineKind::Input)],
+            cursor: Some(Cursor {
+                row: 0,
+                col: 2,
+                width: 1,
+            }),
+            underlines: vec![],
+        };
+        assert!(cache.wants(&view, (800, 600), 1.0));
+        // frames for the animation alone: nothing to prepare
+        for _ in 0..3 {
+            assert!(!cache.wants(&view, (800, 600), 1.0));
+        }
+        let mut typed = view.clone();
+        typed.rows[0].text.push('x');
+        assert!(cache.wants(&typed, (800, 600), 1.0));
+        let mut moved = typed.clone();
+        moved.cursor = Some(Cursor {
+            row: 0,
+            col: 3,
+            width: 1,
+        });
+        assert!(cache.wants(&moved, (800, 600), 1.0));
+        assert!(cache.wants(&moved, (801, 600), 1.0));
+        assert!(cache.wants(&moved, (801, 600), 1.5));
+        assert!(!cache.wants(&moved, (801, 600), 1.5));
+        cache.forget();
+        assert!(cache.wants(&moved, (801, 600), 1.5));
     }
 
     #[test]

@@ -31,7 +31,7 @@ use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
 use xiu_render::fonts::SystemGlyphs;
 
-use crate::input::{Wheel, ime, shell_key};
+use crate::input::{Wheel, ime, is_paste, shell_key};
 use crate::{account, monitors, notice, os};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
@@ -453,6 +453,14 @@ impl ApplicationHandler for Xiu {
                 if event.state != ElementState::Pressed {
                     return;
                 }
+                if is_paste(&event.logical_key, self.modifiers) {
+                    let effect = match (clipboard_text(), &mut self.shell) {
+                        (Some(text), Some(shell)) => shell.paste(&text),
+                        _ => Effect::None,
+                    };
+                    self.after(event_loop, effect);
+                    return;
+                }
                 let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);
                 if let (Some(key), Some(shell)) = (key, &mut self.shell) {
                     let effect = shell.key(key);
@@ -489,6 +497,18 @@ impl ApplicationHandler for Xiu {
             }
             WindowEvent::Touch(t) => log::debug!("touch {:?} at {:?}", t.phase, t.location),
             _ => {}
+        }
+    }
+}
+
+/// The clipboard's text, for a paste; none when it holds no text or cannot be read (said in the
+/// log).
+fn clipboard_text() -> Option<String> {
+    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            log::info!("nothing pasted: {e}");
+            None
         }
     }
 }

@@ -45,6 +45,18 @@ pub fn shell_key(logical: &WinitKey, text: Option<&str>, modifiers: ModifiersSta
     Some(key)
 }
 
+/// Whether a key pressed pastes: Ctrl+V, or Shift+Insert (with no other modifier). Natively
+/// only: in a browser the browser pastes, into Xiu's textarea (web_input.rs).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn is_paste(logical: &WinitKey, modifiers: ModifiersState) -> bool {
+    let only = |held: ModifiersState| modifiers == held;
+    match logical {
+        WinitKey::Character(c) => c.eq_ignore_ascii_case("v") && only(ModifiersState::CONTROL),
+        WinitKey::Named(NamedKey::Insert) => only(ModifiersState::SHIFT),
+        _ => false,
+    }
+}
+
 /// What an input method's event does to the shell: text composed is shown underlined until it
 /// is committed, and then typed.
 pub fn ime(shell: &mut Shell, event: &Ime) -> Effect {
@@ -85,6 +97,28 @@ impl Wheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_v_and_shift_insert_paste_and_nothing_else_does() {
+        let v = WinitKey::Character("v".into());
+        let big_v = WinitKey::Character("V".into());
+        let insert = WinitKey::Named(NamedKey::Insert);
+        assert!(is_paste(&v, ModifiersState::CONTROL));
+        assert!(is_paste(&big_v, ModifiersState::CONTROL));
+        assert!(is_paste(&insert, ModifiersState::SHIFT));
+        assert!(!is_paste(&v, ModifiersState::empty()));
+        assert!(!is_paste(&v, ModifiersState::CONTROL | ModifiersState::ALT));
+        assert!(!is_paste(
+            &v,
+            ModifiersState::CONTROL | ModifiersState::SHIFT
+        ));
+        assert!(!is_paste(&insert, ModifiersState::empty()));
+        assert!(!is_paste(&insert, ModifiersState::CONTROL));
+        assert!(!is_paste(
+            &WinitKey::Character("c".into()),
+            ModifiersState::CONTROL
+        ));
+    }
     use winit::dpi::PhysicalPosition;
     use xiu_core::shell::{Platform, ShellInfo};
 

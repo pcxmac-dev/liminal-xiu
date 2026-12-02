@@ -2,6 +2,8 @@
 //! then OpenGL), the same painter, onto a texture whose pixels are read back. It is how Xiu's
 //! drawing is checked on a computer whose screen cannot be looked at (locked, or none).
 
+use std::time::{Duration, Instant};
+
 use xiu_core::RenderBackend;
 use xiu_core::grid::fit_surface;
 use xiu_core::shell::View;
@@ -23,6 +25,106 @@ pub struct Picture {
     pub rgba: Vec<u8>,
     pub backend: RenderBackend,
     pub adapter: String,
+    /// What drawing frames after it cost, when asked (`--bench`).
+    pub bench: Option<BenchReport>,
+}
+
+/// A run of frames drawn off-screen after the snapshot, as a window draws them while the
+/// animation runs: `seconds` long, `hz` frames a second, the animation's time going on from the
+/// snapshot's, each frame waited for on the GPU. `cpu` reads the process's CPU time.
+#[derive(Clone, Copy)]
+pub struct Bench {
+    pub seconds: f64,
+    pub hz: f64,
+    pub cpu: fn() -> Option<Duration>,
+}
+
+/// What a bench's frames cost.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchReport {
+    pub frames: usize,
+    /// How long the run took.
+    pub wall: Duration,
+    /// The process's CPU time over the run (all its threads), when the OS says.
+    pub cpu: Option<Duration>,
+    /// Each frame's time from the start of its drawing to the GPU having finished it.
+    pub mean_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    /// Of that, the time spent on the CPU drawing it (laying out, preparing, recording,
+    /// submitting), on average: what preparing the text every frame costs shows here.
+    pub paint_ms: f64,
+}
+
+impl BenchReport {
+    pub fn new(
+        frame_times: &[Duration],
+        paint_times: &[Duration],
+        wall: Duration,
+        cpu: Option<Duration>,
+    ) -> Self {
+        let paint_ms = if paint_times.is_empty() {
+            0.0
+        } else {
+            paint_times
+                .iter()
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .sum::<f64>()
+                / paint_times.len() as f64
+        };
+        let mut ms: Vec<f64> = frame_times
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        let n = ms.len();
+        let at = |q: f64| {
+            if n == 0 {
+                0.0
+            } else {
+                ms[((q * n as f64).ceil() as usize).clamp(1, n) - 1]
+            }
+        };
+        BenchReport {
+            frames: n,
+            wall,
+            cpu,
+            mean_ms: if n == 0 {
+                0.0
+            } else {
+                ms.iter().sum::<f64>() / n as f64
+            },
+            p99_ms: at(0.99),
+            max_ms: at(1.0),
+            paint_ms,
+        }
+    }
+
+    /// The CPU the run took, in percent of one core.
+    pub fn cpu_percent(&self) -> Option<f64> {
+        let wall = self.wall.as_secs_f64();
+        self.cpu
+            .filter(|_| wall > 0.0)
+            .map(|c| c.as_secs_f64() / wall * 100.0)
+    }
+
+    /// One line for the terminal.
+    pub fn line(&self) -> String {
+        let cpu = match self.cpu_percent() {
+            Some(p) => format!("{p:.1}% of one core"),
+            None => "CPU time not known here".into(),
+        };
+        format!(
+            "{} frames in {:.1} s: {cpu}; a frame {:.3} ms on the CPU, {:.2} ms in all on \
+             average, {:.2} ms at the 99th percentile, {:.2} ms at most",
+            self.frames,
+            self.wall.as_secs_f64(),
+            self.paint_ms,
+            self.mean_ms,
+            self.p99_ms,
+            self.max_ms
+        )
+    }
 }
 
 /// The bytes a row of `width` RGBA pixels takes in a buffer a texture is copied to (wgpu wants
@@ -54,6 +156,7 @@ pub fn snapshot(
     time: f64,
     glyphs: Box<dyn GlyphSource>,
     view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool),
+    bench: Option<Bench>,
 ) -> Result<Picture, StartError> {
     let mut failures = Vec::new();
     let mut found = None;
@@ -156,12 +259,42 @@ pub fn snapshot(
         unpad(&view, width, height)
     };
     buffer.unmap();
+    let bench = bench.map(|b| {
+        let (mut frame_times, mut paint_times) = (Vec::new(), Vec::new());
+        let gap = Duration::from_secs_f64(1.0 / b.hz.max(1.0));
+        let (start, cpu_start) = (Instant::now(), (b.cpu)());
+        while start.elapsed().as_secs_f64() < b.seconds {
+            let due = start + gap * frame_times.len() as u32;
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let began = Instant::now();
+            let t = time + (began - start).as_secs_f64();
+            painter.paint(
+                &device,
+                &queue,
+                &target,
+                (width, height),
+                &view,
+                animated.then_some(t),
+            );
+            paint_times.push(began.elapsed());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            frame_times.push(began.elapsed());
+        }
+        let wall = start.elapsed();
+        let cpu = (b.cpu)()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
+        BenchReport::new(&frame_times, &paint_times, wall, cpu)
+    });
     Ok(Picture {
         width,
         height,
         rgba,
         backend,
         adapter: info.name,
+        bench,
     })
 }
 
@@ -191,6 +324,29 @@ fn device_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bench_report_gives_the_mean_the_99th_percentile_and_the_cpu() {
+        let times: Vec<Duration> = (1..=100).map(Duration::from_millis).collect();
+        let paints: Vec<Duration> = (1..=100).map(|_| Duration::from_micros(500)).collect();
+        let r = BenchReport::new(
+            &times,
+            &paints,
+            Duration::from_secs(10),
+            Some(Duration::from_millis(250)),
+        );
+        assert_eq!(r.frames, 100);
+        assert!((r.mean_ms - 50.5).abs() < 1e-9);
+        assert_eq!((r.p99_ms, r.max_ms), (99.0, 100.0));
+        assert!((r.cpu_percent().unwrap() - 2.5).abs() < 1e-9);
+        assert!(r.line().contains("2.5% of one core"));
+        assert!((r.paint_ms - 0.5).abs() < 1e-9);
+        let none = BenchReport::new(&[], &[], Duration::ZERO, None);
+        assert_eq!(
+            (none.frames, none.mean_ms, none.cpu_percent()),
+            (0, 0.0, None)
+        );
+    }
 
     #[test]
     fn each_row_is_padded_to_256_bytes_and_unpadded_back() {

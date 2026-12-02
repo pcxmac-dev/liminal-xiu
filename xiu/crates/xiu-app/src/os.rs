@@ -100,3 +100,41 @@ pub fn is_maximised(window: &Window) -> bool {
 pub fn is_maximised(window: &Window) -> bool {
     window.is_maximized()
 }
+
+/// The CPU time this process has used so far, in user and kernel mode, all its threads (for
+/// `--bench`): GetProcessTimes.
+#[cfg(windows)]
+pub fn process_cpu_time() -> Option<std::time::Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let zero = || FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+    // SAFETY: the current process's pseudo handle, and four FILETIMEs valid for writes.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // FILETIMEs count 100 ns
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(std::time::Duration::from_nanos(
+        (ticks(kernel) + ticks(user)) * 100,
+    ))
+}
+
+/// Not asked elsewhere yet: a bench there gives frame times only.
+#[cfg(not(windows))]
+pub fn process_cpu_time() -> Option<std::time::Duration> {
+    None
+}

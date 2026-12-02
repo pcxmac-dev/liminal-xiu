@@ -7,6 +7,9 @@
 //! Behind the text the animation moves (`xiu_core::mystify`): while it runs each presented frame
 //! asks for the next through winit's redraw, which is the browser's requestAnimationFrame.
 //!
+//! Typed text, pastes and an input method's composition come through a textarea of Xiu's own
+//! beside the canvas (`web_input.rs`), which holds the keyboard's focus.
+//!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
 
@@ -15,7 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use wasm_bindgen::JsCast;
-use web_sys::HtmlCanvasElement;
+use web_sys::{HtmlCanvasElement, HtmlTextAreaElement};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -25,12 +28,14 @@ use winit::window::{Window, WindowId};
 use xiu_core::RenderBackend;
 use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
+use xiu_core::grid::cell_origin;
 use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
 
 use crate::input::{Wheel, ime, shell_key};
+use crate::web_input::{self, Queue};
 
 /// The id of the page's canvas (index.html).
 pub const CANVAS_ID: &str = "xiu";
@@ -88,6 +93,11 @@ struct WebXiu {
     started: f64,
     /// Whether the browser says the canvas cannot be seen.
     occluded: bool,
+    /// What Xiu's textarea brought since the last frame.
+    queue: Queue,
+    /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
+    input: Option<HtmlTextAreaElement>,
+    placed: Option<(i64, i64, i64)>,
 }
 
 impl WebXiu {
@@ -106,6 +116,9 @@ impl WebXiu {
             animation,
             started: now_ms(),
             occluded: false,
+            queue: Rc::new(RefCell::new(Vec::new())),
+            input: None,
+            placed: None,
         }
     }
 
@@ -127,8 +140,12 @@ impl WebXiu {
                 return;
             }
         };
-        // typed text goes to the canvas from the start
-        let _ = canvas.focus();
+        // typed text, pastes and compositions go to Xiu's textarea from the start
+        self.input = web_input::attach(&canvas, &self.queue, &window);
+        if self.input.is_none() {
+            log::warn!("no textarea for typing could be made: keys go to the canvas");
+            let _ = canvas.focus();
+        }
         let scale = window.scale_factor();
         let size = window.inner_size();
         let size = if size.width > 0 && size.height > 0 {
@@ -204,10 +221,23 @@ impl WebXiu {
         renderer.resize((size.width, size.height));
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
+        web_input::take(&self.queue, shell);
+        let view = shell.view();
+        // the textarea beside the cursor, for an input method's candidates
+        if let (Some(input), Some(cursor)) = (&self.input, view.cursor) {
+            let (cell, scale) = (renderer.cell(), window.scale_factor().max(0.1));
+            let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margin());
+            let css = |px: u32| (f64::from(px) / scale).round() as i64;
+            let at = (css(x), css(y), css(cell.height));
+            if self.placed != Some(at) {
+                web_input::place(input, at.0 as f64, at.1 as f64, at.2 as f64);
+                self.placed = Some(at);
+            }
+        }
         let animation = shell
             .animation()
             .then(|| (now_ms() - self.started).max(0.0) / 1000.0);
-        let outcome = renderer.render(&shell.view(), animation);
+        let outcome = renderer.render(&view, animation);
         log::debug!("a frame at {}x{}: {outcome:?}", size.width, size.height);
         if !self.presented && outcome == FrameOutcome::Presented {
             self.presented = true;

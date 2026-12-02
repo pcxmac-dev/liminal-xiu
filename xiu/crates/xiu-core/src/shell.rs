@@ -249,6 +249,30 @@ impl Shell {
         }
     }
 
+    /// Types text that came all at once (a paste, a browser's insertText, an input method's
+    /// commit): each complete line is typed and entered, as if Enter followed it, and the last
+    /// line, not ended, is left typed at the prompt. Line ends are `\n`, `\r\n` or `\r`. An
+    /// `exit` among the lines ends it there (the native window closes; the rest is not typed).
+    pub fn paste(&mut self, text: &str) -> Effect {
+        let mut effect = Effect::None;
+        let mut lines = split_lines(text).peekable();
+        while let Some(line) = lines.next() {
+            let ended = lines.peek().is_some();
+            let typed = self.key(Key::Text(line.to_string()));
+            if typed != Effect::None {
+                effect = Effect::Redraw;
+            }
+            if ended {
+                match self.key(Key::Enter) {
+                    Effect::Exit => return Effect::Exit,
+                    Effect::Redraw => effect = Effect::Redraw,
+                    Effect::None => {}
+                }
+            }
+        }
+        effect
+    }
+
     /// Sets the text an input method is composing (empty: none), shown underlined at the cursor.
     pub fn set_preedit(&mut self, text: &str) -> Effect {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -465,6 +489,26 @@ impl Shell {
     }
 }
 
+/// `text` cut at its line ends (`\r\n`, `\n` or `\r`): a text ending in one gives an empty
+/// last line, so every line before it counts as ended.
+pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        match text.find(['\r', '\n']) {
+            Some(i) => {
+                let skip = if text[i..].starts_with("\r\n") { 2 } else { 1 };
+                rest = Some(&text[i + skip..]);
+                Some(&text[..i])
+            }
+            None => {
+                rest = None;
+                Some(text)
+            }
+        }
+    })
+}
+
 /// The first line: "Liminal 修 0.22.0 · Vulkan".
 pub fn banner(info: &ShellInfo) -> String {
     format!("{APP_TITLE} {} · {}", info.version, info.renderer)
@@ -628,6 +672,46 @@ mod tests {
             (typed.placed[2].col, typed.placed[2].start),
             (2, PROMPT.len())
         );
+    }
+
+    #[test]
+    fn a_paste_enters_each_complete_line_and_keeps_the_last_one_typed() {
+        let mut s = shell();
+        assert_eq!(s.paste("echo one\r\necho 修\nech"), Effect::Redraw);
+        assert_eq!(outputs(&s)[1..], ["one", "修"]);
+        assert_eq!(s.input(), ("ech", 3));
+        // at the cursor, with what was typed before it
+        s.key(Key::Home);
+        s.paste("> ");
+        assert_eq!(s.input().0, "> ech");
+        // a paste ending in a line end leaves nothing typed
+        let mut s = shell();
+        s.paste("echo a\recho b\n");
+        assert_eq!(outputs(&s)[1..], ["a", "b"]);
+        assert_eq!(s.input(), ("", 0));
+        // nothing, or control characters alone, change nothing
+        assert_eq!(shell().paste(""), Effect::None);
+        assert_eq!(shell().paste("\t"), Effect::None);
+    }
+
+    #[test]
+    fn exit_in_a_paste_stops_it_natively() {
+        let mut s = shell();
+        assert_eq!(s.paste("echo first\nexit\necho never\n"), Effect::Exit);
+        assert!(s.lines().all(|l| !l.text.contains("never")));
+    }
+
+    #[test]
+    fn lines_are_cut_at_every_kind_of_line_end() {
+        fn cut(t: &str) -> Vec<&str> {
+            split_lines(t).collect()
+        }
+        assert_eq!(cut("a"), ["a"]);
+        assert_eq!(cut(""), [""]);
+        assert_eq!(cut("a\r\nb\rc\nd"), ["a", "b", "c", "d"]);
+        assert_eq!(cut("a\n"), ["a", ""]);
+        assert_eq!(cut("\n\n"), ["", "", ""]);
+        assert_eq!(cut("a\r\n"), ["a", ""]);
     }
 
     #[test]

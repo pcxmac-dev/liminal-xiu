@@ -36,6 +36,9 @@ pub struct Snapshot {
     pub animation: bool,
     /// The animation's time drawn, in seconds (`--time`): the same picture each time.
     pub time: f64,
+    /// `--bench SECONDS`: after the picture, frames drawn for this long at 60 a second, and
+    /// what they cost printed.
+    pub bench: Option<f64>,
 }
 
 /// The line `--version` prints.
@@ -59,6 +62,8 @@ Usage:
                              and write it to FILE.png ({w}x{h} at scale 1 unless said); each --type
                              is typed at the prompt and Enter pressed after it; the animation
                              behind the text as it is T seconds in ({t} unless said)
+  ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
+                             does while the animation runs, and print what they cost (CPU, times)
 
 The shell's commands: help, clear, echo, backend, version, whoami, mystify, exit.
 
@@ -99,6 +104,7 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut typed = Vec::new();
     let mut animation = true;
     let mut time = SNAPSHOT_TIME;
+    let mut bench = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -118,11 +124,13 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
             "--scale" => scale = parse_scale(&value()?)?,
             "--type" => typed.push(value()?),
             "--time" => time = parse_time(&value()?)?,
+            "--bench" => bench = Some(parse_bench(&value()?)?),
             other => return Err(format!("unknown argument {other:?} (--help lists them)")),
         }
         i += 2;
     }
-    let path = path.ok_or("--size, --scale, --time and --type go with --snapshot FILE.png")?;
+    let path =
+        path.ok_or("--size, --scale, --time, --bench and --type go with --snapshot FILE.png")?;
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
     }
@@ -133,7 +141,16 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         typed,
         animation,
         time,
+        bench,
     })
+}
+
+fn parse_bench(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && (0.1..=600.0).contains(s))
+        .ok_or_else(|| format!("--bench {text:?} is not a number of seconds from 0.1 to 600"))
 }
 
 fn parse_time(text: &str) -> Result<f64, String> {
@@ -225,6 +242,7 @@ mod tests {
                 typed: vec!["echo 修 mixed".into(), "whoami".into()],
                 animation: true,
                 time: SNAPSHOT_TIME,
+                bench: None,
             }))
         );
         let c = parse(["--snapshot", "a b.png"]);
@@ -237,6 +255,7 @@ mod tests {
                 typed: vec![],
                 animation: true,
                 time: SNAPSHOT_TIME,
+                bench: None,
             }))
         );
         let c = parse(["--no-animation", "--snapshot", "b.png", "--time", "7.25"]);
@@ -248,6 +267,16 @@ mod tests {
             panic!()
         };
         assert_eq!((s.animation, s.time), (true, 0.0));
+        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "d.png", "--bench", "10"]) else {
+            panic!()
+        };
+        assert_eq!(s.bench, Some(10.0));
+        for bad in ["0", "-1", "601", "x", "NaN"] {
+            assert!(
+                parse(["--snapshot", "a.png", "--bench", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
