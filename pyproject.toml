@@ -7,7 +7,12 @@ build-backend = "setuptools.build_meta"
 # and the task keep their names until T26. Dependents name liminal-xiu (pip refuses a direct reference by the old name)
 name = "liminal-xiu"
 version = "0.21.0"  # the login app's own release (CHANGELOG.md)
-description = "Liminal Xiu (修), the Liminal login app on its way to 1.0: one instance per app (charts, integrator), its users signing up by a code mailed to them, each with a store of key-vector pairs (API keys, account names, passwords) encrypted from their password, which only this app opens; its page with the one user icon; what every other app and plugin asks for a key."
+description = """\
+    Liminal Xiu (修), the Liminal login app on its way to 1.0: one instance per app (charts, integrator), its users \
+    signing up by a code mailed to them, each with a store of key-vector pairs (API keys, account names, \
+    passwords) encrypted from their password, which only this app opens; its page with the one user icon; what \
+    every other app and plugin asks for a key.\
+"""
 readme = "README.md"
 requires-python = ">=3.10"
 # the apps' frame and the login client (liminal_libs.apps), outgoing mail (liminal_libs.mail), its plugins' kind (1.92.0:

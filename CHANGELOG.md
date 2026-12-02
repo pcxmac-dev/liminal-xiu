@@ -3,6 +3,10 @@
 ## 0.21.0 (2026-12-02)
 
 The login app is renamed Liminal Xiu, and Xiu's own program starts: its first window (D10, O3·T5, O12).
+- **The re-review's last points**: the first frame is tried again only once its retry time has come (other wakes while
+  the window opens no longer use up the tries); a resize or the window being seen again starts the redraw retries
+  over; the give-up message counts the tries as made; pyproject's description is split under 120 characters; the
+  README's install lines say to uninstall liminal-login first in a venv that still has it.
 - **The distribution is liminal-xiu** (pyproject.toml; it was liminal-login): the GitHub repository was renamed
   pcxmac-dev/liminal-xiu on 2026-12-01 and its package follows. The Python module `liminal_login`, the `liminal-login`
   command, the LiminalLogin task and port 8795 keep their names until T26, so nothing that starts or asks the login

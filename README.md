@@ -44,6 +44,7 @@ infrastructure").
 ## Run
 
 ```
+pip uninstall liminal-login            # once, in a venv that still holds the old name (0.21.0 renamed it)
 pip install -e .
 liminal-login                      # the page at http://127.0.0.1:8795/ (LIMINAL_LOGIN_PORT)
 liminal-login serve --no-browser --port 8795

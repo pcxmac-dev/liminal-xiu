@@ -21,7 +21,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
-use xiu_core::frame::{FirstFrame, FirstStep, MAX_MISSES_IN_A_ROW, Misses, Next};
+use xiu_core::frame::{
+    ATTEMPTS, FIRST_FRAME_TRIES, FirstFrame, FirstStep, MAX_MISSES_IN_A_ROW, Misses, Next,
+    retry_due,
+};
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -49,6 +52,8 @@ struct Xiu {
     /// Whether the window is on the screen (its first frame presented).
     revealed: bool,
     first: FirstFrame,
+    /// When the first frame is tried again (none: at the next wake).
+    first_retry_at: Option<Instant>,
     misses: Misses,
     exit_code: i32,
 }
@@ -65,6 +70,7 @@ impl Xiu {
             cloaked: false,
             revealed: false,
             first: FirstFrame::new(),
+            first_retry_at: None,
             misses: Misses::new(),
             exit_code: 0,
         }
@@ -201,12 +207,13 @@ impl Xiu {
             }
             FirstStep::TryAgain => {
                 log::debug!("the first frame was not presented ({outcome:?}): trying again");
-                event_loop
-                    .set_control_flow(ControlFlow::WaitUntil(Instant::now() + FIRST_FRAME_RETRY));
+                let at = Instant::now() + FIRST_FRAME_RETRY;
+                self.first_retry_at = Some(at);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             }
             FirstStep::GiveUp => {
                 let text = format!(
-                    "{APP_TITLE} could not draw its first frame ({MAX_MISSES_IN_A_ROW} attempts)."
+                    "{APP_TITLE} could not draw its first frame ({FIRST_FRAME_TRIES} tries, each                      asking the surface up to {ATTEMPTS} times)."
                 );
                 self.fail(event_loop, EXIT_NO_RENDERER, &text);
             }
@@ -280,7 +287,11 @@ impl ApplicationHandler for Xiu {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() && !self.revealed && self.exit_code == 0 {
+        if self.window.is_some()
+            && !self.revealed
+            && self.exit_code == 0
+            && retry_due(Instant::now(), self.first_retry_at)
+        {
             self.try_first_frame(event_loop);
         }
     }
@@ -299,6 +310,7 @@ impl ApplicationHandler for Xiu {
                     renderer.resize((now.width, now.height));
                 }
                 self.observe();
+                self.misses.rearm();
                 if self.revealed {
                     // drawn at once, at the new size: the old frame is never stretched to fit
                     self.draw();
@@ -319,6 +331,7 @@ impl ApplicationHandler for Xiu {
             WindowEvent::Occluded(occluded) => {
                 log::debug!("occluded: {occluded}");
                 if !occluded && let Some(window) = &self.window {
+                    self.misses.rearm();
                     window.request_redraw();
                 }
             }

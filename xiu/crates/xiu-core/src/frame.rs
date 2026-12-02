@@ -123,6 +123,11 @@ impl Misses {
         self.0
     }
 
+    /// The window changed (resized, or can be seen again): the retries start over.
+    pub fn rearm(&mut self) {
+        self.0 = 0;
+    }
+
     /// What follows a frame's outcome.
     pub fn after(&mut self, outcome: FrameOutcome) -> Next {
         match outcome {
@@ -161,6 +166,15 @@ pub enum FirstStep {
     GiveUp,
 }
 
+/// How many times the first frame is tried before giving up: the count [`FirstFrame`] ends at.
+pub const FIRST_FRAME_TRIES: u32 = MAX_MISSES_IN_A_ROW + 1;
+
+/// Whether a retry set for `next` is due at `now` (none set: due). Other wakes of the event loop
+/// before it (moves, resizes, focus while the window opens) do not use up the tries.
+pub fn retry_due(now: std::time::Instant, next: Option<std::time::Instant>) -> bool {
+    next.is_none_or(|at| now >= at)
+}
+
 impl FirstFrame {
     pub fn new() -> Self {
         Self::default()
@@ -180,6 +194,38 @@ impl FirstFrame {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_change_after_giving_up_asks_for_frames_again() {
+        let mut m = Misses::new();
+        for _ in 0..FIRST_FRAME_TRIES {
+            m.after(FrameOutcome::Missed(Retry::Now));
+        }
+        assert_eq!(m.after(FrameOutcome::Missed(Retry::Now)), Next::GiveUp);
+        m.rearm();
+        assert_eq!(m.after(FrameOutcome::Missed(Retry::Now)), Next::Redraw);
+    }
+
+    #[test]
+    fn a_wake_before_the_retry_time_does_not_try_again() {
+        let now = std::time::Instant::now();
+        let later = now + std::time::Duration::from_millis(16);
+        assert!(!retry_due(now, Some(later)));
+        assert!(retry_due(later, Some(later)));
+        assert!(retry_due(now, None));
+    }
+
+    #[test]
+    fn the_first_frame_gives_up_on_the_counted_try() {
+        let mut f = FirstFrame::new();
+        for _ in 1..FIRST_FRAME_TRIES {
+            assert_eq!(
+                f.after(FrameOutcome::Missed(Retry::Now)),
+                FirstStep::TryAgain
+            );
+        }
+        assert_eq!(f.after(FrameOutcome::Missed(Retry::Now)), FirstStep::GiveUp);
+    }
 
     /// A surface that answers from a list, and notes what was done with it.
     #[derive(Default)]
