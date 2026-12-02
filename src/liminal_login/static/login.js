@@ -45,6 +45,7 @@
   if (embedded) document.body.classList.add('embedded');
   $('railUser').innerHTML = icon('lambda', 30);  // Liminal's sign, the login's master icon (0.13.1; the user icon until then)
   let signup = null;  // a sign-up under way: { email, token }
+  let signedOut = false;  // 0.20.4: the sign-in drawn here last (the login said no one is signed in)
   let forTitle = 'Liminal';
   let mail = {};  // how codes go out (the status's signup: the host, the sender, the last send's receipt)
 
@@ -171,6 +172,7 @@
     titled('sign in');
     if (signup || !st.signedIn) { flat(); view = 'account'; }  // whoever signs in next opens on their account
     if (signup) return signup.token ? detailsForm() : codeForm();
+    signedOut = !st.signedIn;
     if (!st.signedIn) { tell(false); return entryForm(st); }
     const me = await api('GET', 'api/me');
     titled(me.name);
@@ -682,6 +684,25 @@
     e.preventDefault();
     next.focus({ preventScroll: true });  // touch.js brings it into view above the keyboard
   });
+
+  // 0.20.4 (Monday list item 11: a tab left at the sign-in card stayed there after you signed in on another tab): while
+  // the sign-in is drawn here and the tab is shown, the page asks the login whether you are signed in now: as the tab
+  // is shown again, as it gets the focus, and every 30 s while it stays shown; a hidden tab asks nothing. Signed in:
+  // the page is drawn again (held in an app's page, that page is told and opens the app). Still signed out: nothing
+  // is drawn again, so what you typed stays. A sign-up under way is left as it is.
+  const SIGNED_OUT_EVERY_S = 30;
+  let checking = false;
+  async function signedInElsewhere() {
+    if (!signedOut || signup || document.hidden || checking) return;
+    checking = true;
+    let st = null;
+    try { st = await api('GET', 'api/status'); } catch (e) { st = null; }
+    checking = false;
+    if (st && st.signedIn === true && signedOut && !signup) render();
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) signedInElsewhere(); });
+  window.addEventListener('focus', signedInElsewhere);
+  setInterval(signedInElsewhere, SIGNED_OUT_EVERY_S * 1000);
 
   render();
 })();

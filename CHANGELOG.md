@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.20.4 (2026-12-01)
+
+A tab left at the sign-in card moves on once you sign in on another tab (Monday list item 11, a gap the live checks of
+2026-11-26 found). The page drew the sign-in once, from the login's status as it opened, and asked nothing after: a
+second tab, of the login or of an app that inherits it (its sign-in holds this page in a frame), stayed on the card
+after a sign-in in the first, until reloaded.
+
+- While the sign-in is drawn and the tab is shown, the page asks the login's status (`GET api/status`) as the tab is
+  shown again, as it gets the focus, and every 30 s; a hidden tab asks nothing. Signed in: the page is drawn again,
+  and an app's page holding it is told, as after a sign-in in it, and opens the app. Still signed out: nothing is
+  drawn again, so what you typed stays. A sign-up under way is left as it is.
+- Tests: tests/test_signed_in_elsewhere.py (the script's text: what it asks and when, the sign-in drawn as what it
+  watches for). The script ran on stand-ins in headless Edge (a stand-in login answering signed out, then signed in).
+
 ## 0.20.3 (2026-11-27)
 
 A password change is no longer an unthrottled password oracle (item 14's review, A6; a security fix). Someone holding a
