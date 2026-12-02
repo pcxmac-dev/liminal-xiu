@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.21.0 (2026-12-02)
+
+The login app is renamed Liminal Xiu, and Xiu's own program starts: its first window (D10, O3·T5, O12).
+- **The distribution is liminal-xiu** (pyproject.toml; it was liminal-login): the GitHub repository was renamed
+  pcxmac-dev/liminal-xiu on 2026-12-01 and its package follows. The Python module `liminal_login`, the `liminal-login`
+  command, the LiminalLogin task and port 8795 keep their names until T26, so nothing that starts or asks the login
+  changes. The README opens as Liminal Xiu's.
+- **A Rust workspace in xiu/**, beside the Python app in src/ (which Xiu replaces in time): `xiu-core` (the window's
+  logic, without a window), `xiu-render` (wgpu 30, built with its Vulkan and OpenGL backends only) and `xiu-app` (the
+  executable `liminal-xiu`, winit 0.30). Double-clicked on Windows, it opens "Liminal 修", a black surface that fills
+  the window and is redrawn at each resize, per-monitor DPI aware (v2). It draws with Vulkan, or OpenGL when no Vulkan
+  adapter or surface works, and names which, with the adapter, in its title; with neither, a message box says so and
+  it exits non-zero. Keyboard, pointer, wheel, resize, focus and close go through winit (logged at debug); closing
+  ends it cleanly.
+- **Where it opens:** where it was last left, maximised or not, while that is still at least half on a connected
+  monitor's work area; otherwise 2/3 of the work area of the monitor it opens on (the taskbar excluded), centred,
+  never under 640x400 at that monitor's scale. The place is kept per OS account: `HKCU\Software\Liminal\Xiu` on
+  Windows, the XDG state folder on Linux, or the folder `LIMINAL_XIU_STATE` names (for checks).
+- **CI:** a `xiu` job on Windows and Ubuntu runs cargo fmt --check, clippy (-D warnings), build and test; the Python
+  jobs are unchanged. The Rust tests open no window and start no process: the place is kept through a trait with an
+  in-memory stand-in, and in a temporary folder through `LIMINAL_XIU_STATE`.
+- Linux's window (Wayland, X11) and the message box there come next week; liminal-net joins when Xiu first talks to
+  another node.
+
 ## 0.20.5 (2026-12-01)
 
 No test asks this PC's running apps anything, nor keeps anything in the user's environment (Monday list item 12:

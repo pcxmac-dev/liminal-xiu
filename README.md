@@ -1,4 +1,36 @@
-# liminal-login
+# Liminal Xiu (修)
+
+Liminal Xiu is the Liminal login app on its way to 1.0 (D4, D7): the same app, run as a local window, as a headless
+service, or both, entered by its executable or a browser URL. The repository and its distribution are named
+liminal-xiu since 0.21.0 (D10); the Python module `liminal_login`, the `liminal-login` command, the LiminalLogin task
+and port 8795 keep their names until T26. Xiu's own program is the Rust workspace in `xiu/` (below), beside the
+Python app in `src/`, which it replaces in time.
+
+## Xiu's window (xiu/, T5)
+
+`xiu/` is a Cargo workspace: `xiu-core` (where the window opens, where its place is kept, the renderer order, the
+title, tested without a window), `xiu-render` (the drawing surface: wgpu on Vulkan, wgpu's OpenGL as the fallback;
+no DirectX or Metal is compiled in) and `xiu-app` (the executable, `liminal-xiu`).
+
+```
+cd xiu
+cargo test --workspace             # no window and no process: geometry, the kept place, the order, the title
+cargo build --release              # target/release/liminal-xiu(.exe), a GUI program: no console window
+```
+
+Double-clicked, `liminal-xiu` opens "Liminal 修" with a black surface, drawn with Vulkan, or OpenGL when no Vulkan
+adapter or surface works; the title names the renderer and the adapter ("Liminal 修 · Vulkan · <adapter>"). With
+neither, a message box says so and it exits with code 2. The first time it takes 2/3 of the work area of the monitor
+it opens on (the taskbar excluded), centred; after that it reopens where it was left, maximised or not, while that
+place is still at least half on a connected monitor's work area. The place is this OS account's: on Windows in
+`HKCU\Software\Liminal\Xiu` (x, y, w, h, maximised), on Linux in `$XDG_STATE_HOME/liminal-xiu/window.toml`
+(`~/.local/state/...`). For checks:
+
+- `LIMINAL_XIU_STATE=<folder>` keeps the place in `<folder>/window.toml` instead (on either OS);
+- `LIMINAL_XIU_BACKEND=vulkan` or `gl` tries that renderer only;
+- `RUST_LOG=debug` logs every input event (keys, pointer, wheel, resize, focus, close) to standard error.
+
+## The login app (src/)
 
 The Liminal login app: the users, each with a store of key-vector pairs (API keys, account names,
 passwords) that only this app opens, with a key derived from the user's password; its page at its

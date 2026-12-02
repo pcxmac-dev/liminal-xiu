@@ -1,0 +1,22 @@
+[package]
+name = "xiu-app"
+description = "Liminal Xiu, the executable: its local window (T5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "liminal-xiu"
+path = "src/main.rs"
+
+[dependencies]
+xiu-core.workspace = true
+xiu-render.workspace = true
+log.workspace = true
+env_logger.workspace = true
+winit.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
