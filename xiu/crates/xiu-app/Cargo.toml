@@ -43,6 +43,7 @@ web-sys = { workspace = true, features = [
     "HtmlElement",
     "Location",
     "Node",
+    "Performance",
     "Window",
     "console",
 ] }

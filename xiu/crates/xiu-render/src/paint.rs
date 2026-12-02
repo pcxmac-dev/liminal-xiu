@@ -1,6 +1,8 @@
 //! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
-//! snapshot's texture off-screen): a black background, the cursor and the underlines as solid
-//! boxes, and every grapheme in its cells, through glyphon's atlas and pipeline.
+//! snapshot's texture off-screen): a black background, the moving lines behind the text when the
+//! animation runs (its own pass, first: [`crate::backdrop`]), then in the text's pass the cursor
+//! and the underlines as solid boxes and every grapheme in its cells, through glyphon's atlas and
+//! pipeline.
 
 use glyphon::{
     Buffer, Cache, Color, ColorMode, ContentType, CustomGlyph, FontSystem, Metrics,
@@ -8,9 +10,11 @@ use glyphon::{
     Viewport, fontdb,
 };
 use xiu_core::grid::{CellSize, cell_origin, grid_size, margin_px};
+use xiu_core::mystify::{LINE_PX, Mystify, SEED};
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
 
+use crate::backdrop::Backdrop;
 use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
 
 /// A colour as sRGB bytes.
@@ -143,6 +147,8 @@ pub struct Painter {
     empty: Buffer,
     scale: f64,
     drawn: Vec<CustomGlyph>,
+    mystify: Mystify,
+    backdrop: Backdrop,
 }
 
 impl Painter {
@@ -169,6 +175,8 @@ impl Painter {
             empty: Buffer::new_empty(Metrics::new(1.0, 1.0)),
             scale,
             drawn: Vec::new(),
+            mystify: Mystify::new(SEED),
+            backdrop: Backdrop::new(device, format),
         }
     }
 
@@ -200,7 +208,8 @@ impl Painter {
         self.text = Text::new(device, queue, &self.cache, self.format);
     }
 
-    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it.
+    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
+    /// behind it the animation as it is `animation` seconds in, or none.
     pub fn paint(
         &mut self,
         device: &wgpu::Device,
@@ -208,7 +217,14 @@ impl Painter {
         target: &wgpu::TextureView,
         size: (u32, u32),
         view: &View,
+        animation: Option<f64>,
     ) {
+        let lines = match animation {
+            Some(t) => self.mystify.frame(t, size),
+            None => Vec::new(),
+        };
+        let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
+        self.backdrop.prepare(device, queue, &lines, width, size);
         self.drawn = lay_out(view, self.cell(), self.margin(), self.scale, &mut self.ids);
         self.viewport.update(
             queue,
@@ -265,9 +281,10 @@ impl Painter {
             label: Some("liminal-xiu frame"),
         });
         {
+            // the background pass: cleared, and the moving lines on it
             let (r, g, b) = BACKGROUND;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("the shell"),
+                label: Some("the background"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
@@ -279,6 +296,23 @@ impl Painter {
                             b: f64::from(b) / 255.0,
                             a: 1.0,
                         }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            self.backdrop.draw(&mut pass);
+        }
+        {
+            // the text's pass, over what the background pass left
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("the shell"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],

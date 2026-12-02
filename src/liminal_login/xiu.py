@@ -8,8 +8,9 @@ character, no other case of a name (Windows would find the same file), never a f
 path reaches the folder through the frame's own static files (/Xiu/..., /./xiu/...: 404). Each is sent
 with its own type (application/wasm for the app: a browser compiles it as it arrives only so; text/javascript for the
 loader, which the frame's nosniff would otherwise refuse to run) and the frame's headers (no caching, no sniffing), and
-with a Content-Security-Policy of its own: scripts from this origin only, never inline, and WebAssembly compiled
-('wasm-unsafe-eval'), which no other path of the login is given.
+with a strict Content-Security-Policy: scripts from this origin only, never inline, and WebAssembly compiled
+('wasm-unsafe-eval'). These are the only paths of the login that carry a Content-Security-Policy: its other pages
+send none (one for the whole site is a separate change).
 
 The frame (liminal_libs.apps.app.make_handler) answers every other path as before. Its handler is extended here by a
 subclass (`with_xiu`), put in place on the server as the login starts (LoginApp.start) and for the login an app holds

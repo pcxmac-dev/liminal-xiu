@@ -4,7 +4,8 @@ api tab, and an internal api tab"; 2026-11-17: "all plugins all apps").
 
 ROUTES is one row for each route LoginApp._api answers (app.py), then one for each of the frame's routes it narrows
 to who may ask them: the code base (0.17.6) and its own two views (0.20.1), to one of its own users signed in to a
-local login; then Xiu's page (0.22.0, xiu.py). The frame's other routes follow them in its Internal API, as the library lists them (FRAME_ROUTES).
+local login; then Xiu's page (0.22.0, xiu.py). The frame's other routes follow them in its Internal API, as the
+library lists them (FRAME_ROUTES).
 Held by an app, the login answers the same routes under that app's /login/, at that app's port.
 
 Each row is (method, path, what it is, its class, who asks it), as liminal_libs.internal.FRAME_ROUTES: `{...}` is a
@@ -64,6 +65,7 @@ ROUTES = (
                              "answers them), for anyone signed in", "read", "page"),
     # Liminal Xiu in a browser (0.22.0, xiu.py): public, as the sign-in page is
     ("GET", "/xiu/{file}", "Liminal Xiu in a browser: its page at /xiu/ (a canvas), wasm-bindgen's loader and the app "
-                           "(built by xiu/build_web.py), for anyone; WebAssembly allowed on these paths alone", "read",
+                           "(built by xiu/build_web.py), for anyone; the only paths of the login that carry a "
+                           "Content-Security-Policy (strict, WebAssembly allowed); its other pages send none", "read",
      "page"),
 )

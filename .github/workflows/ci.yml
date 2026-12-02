@@ -78,8 +78,30 @@ jobs:
       - run: cargo clippy -p xiu-core -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       - run: python xiu/build_web.py
+      # each check its own command under set -e (a `test` inside an && list that is not the last command fails nothing)
       - name: the page, its loader (which starts Xiu) and the app are there
         run: |
+          set -euo pipefail
           d=src/liminal_login/static/xiu
-          test -s $d/index.html && test -s $d/liminal_xiu_bg.wasm
-          tail -n 1 $d/liminal_xiu.js | grep -qx "__wbg_init();"
+          test -s "$d/index.html"
+          test -s "$d/xiu.css"
+          test -s "$d/liminal_xiu_bg.wasm"
+          test -s "$d/liminal_xiu.js"
+          tail -n 1 "$d/liminal_xiu.js" | grep -qx "__wbg_init();"
+
+  # the oldest Rust the workspace names (rust-version in xiu/Cargo.toml: the newest floor of its locked graph, 1.89
+  # for cosmic-text 0.19) builds it: read from Cargo.toml, so the two never disagree
+  xiu-msrv:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: xiu
+    steps:
+      - uses: actions/checkout@v4
+      - name: the workspace checked with the Rust its rust-version names
+        run: |
+          set -euo pipefail
+          v=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$v"
+          rustup toolchain install "$v" --profile minimal
+          cargo +"$v" check --workspace --all-targets --locked

@@ -15,6 +15,7 @@ use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
 use xiu_core::grid::{CellSize, fit_surface};
 use xiu_core::shell::View;
 
+pub mod backdrop;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
@@ -361,20 +362,22 @@ impl Renderer {
     /// is reconfigured and asked once more, a timeout asked once more
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
-    pub fn render(&mut self, view: &View) -> FrameOutcome {
+    /// Behind the text, the animation as it is `animation` seconds in, or none.
+    pub fn render(&mut self, view: &View, animation: Option<f64>) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
             view,
+            animation,
         })
     }
 
-    fn draw(&mut self, frame: wgpu::SurfaceTexture, view: &View) {
+    fn draw(&mut self, frame: wgpu::SurfaceTexture, view: &View, animation: Option<f64>) {
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let size = self.size();
         self.painter
-            .paint(&self.device, &self.queue, &target, size, view);
+            .paint(&self.device, &self.queue, &target, size, view, animation);
         self.queue.present(frame);
     }
 }
@@ -383,6 +386,7 @@ impl Renderer {
 struct WgpuSurface<'a> {
     renderer: &'a mut Renderer,
     view: &'a View,
+    animation: Option<f64>,
 }
 
 impl FrameSurface for WgpuSurface<'_> {
@@ -406,7 +410,7 @@ impl FrameSurface for WgpuSurface<'_> {
     }
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
-        self.renderer.draw(texture, self.view);
+        self.renderer.draw(texture, self.view, self.animation);
     }
 }
 

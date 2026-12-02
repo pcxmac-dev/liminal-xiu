@@ -5,54 +5,73 @@
 Liminal Xiu is a text shell, run from a terminal or opened in a browser (the user, 2026-12-02: "I should be able to run
 xiu in terminal or browser when I check later").
 - **The shell** (xiu-core's `shell`, `line`, `text`, `grid`; pure Rust, tested without a window): the first line is
-  "Liminal 修 <version> · <renderer>" (Vulkan, OpenGL, WebGPU or WebGL), then the prompt `λ `. Typed text (UTF-8;
-  an input method's composition shown underlined at the cursor, then typed), Backspace and Delete by grapheme (修, an
+  "Liminal 修 <version> · <renderer>" (Vulkan, OpenGL, WebGPU or WebGL), then the prompt `λ `. Typed text (UTF-8; an
+  input method's composition shown underlined at the cursor, then typed), Backspace and Delete by grapheme (修, an
   accented letter, a flag: never half of one), Left/Right, Home/End, Enter; Up/Down through the lines entered (1000
   kept, the line being typed given back); a scrollback of 5000 lines that the wheel and PageUp/PageDown scroll; a
-  visible block cursor. Wide characters take two columns, wrapping never splits a grapheme, and one that does not fit
-  at a row's end starts the next. Commands: `help`, `clear`, `echo`, `backend`, `version`, `whoami` (the OS account:
-  GetUserNameW on Windows; `browser` in a browser), `exit` (closes the window cleanly, its place kept; in a browser it
-  closes the session and the page stays); anything else gets one line.
-- **Its text on the surface** (xiu-render's `paint`, `glyphs`, `fonts`, `canvas`): glyphon 0.12 (made for wgpu 30)
-  draws every cell as a custom glyph, a box of one or two cells in which the grapheme is drawn centred on the baseline,
-  so each character lands on the grid whatever font it came from. Natively the glyphs come from the system's fonts
-  through cosmic-text: Cascadia Mono or Consolas (DejaVu Sans Mono, Noto Sans Mono or Liberation Mono on Linux), and
-  for what they lack cosmic-text's fallback (Microsoft YaHei UI or Yu Gothic for CJK on Windows, Noto Sans CJK on
-  Linux); a character no font has is a hollow box. In a browser the browser draws each glyph with its own fonts on an
-  OffscreenCanvas kept in memory (`willReadFrequently`: read back from the GPU, the first frame never came while
-  WebGPU held it, in headless Edge), called from Rust through web-sys. The text is 16 px at scale 1, scaled to the monitor's DPI (the
-  browser's devicePixelRatio) and drawn again when it changes. The surface takes a non-sRGB 8-bit format where it is
-  offered (the text blended as a terminal blends it) and stays within the device's largest texture.
-- **From a terminal:** `liminal-xiu` opens the window; `--version` and `--help` print and end with 0, a release build
-  on Windows attaching to the console of the terminal it was started from when its output goes nowhere
-  (AttachConsole(ATTACH_PARENT_PROCESS)); a command line it cannot read is said and ends with 64.
-  `--snapshot FILE.png [--size WxH] [--scale S] [--type TEXT]...` draws the shell off-screen with the same renderers
-  in the same order and the same painter, each `--type` typed and entered, and writes a PNG: no window, nothing kept.
-  `cargo install --path xiu/crates/xiu-app --locked` installs it to `~/.cargo/bin`.
+  visible block cursor. Wide characters take two columns, wrapping never splits a grapheme, and one that does not fit at
+  a row's end starts the next. Commands: `help`, `clear`, `echo`, `backend`, `version`, `whoami` (the OS account:
+  GetUserNameW on Windows; `browser` in a browser), `mystify` (below), `exit` (closes the window cleanly, its place
+  kept; in a browser it closes the session and the page stays); anything else gets one line.
+- **Its text on the surface** (xiu-render's `paint`, `glyphs`, `fonts`, `canvas`): glyphon 0.12 (made for wgpu 30) draws
+  every cell as a custom glyph, a box of one or two cells in which the grapheme is drawn centred on the baseline, so
+  each character lands on the grid whatever font it came from. Natively the glyphs come from the system's fonts through
+  cosmic-text: Cascadia Mono or Consolas (DejaVu Sans Mono, Noto Sans Mono or Liberation Mono on Linux), and for what
+  they lack cosmic-text's fallback (Microsoft YaHei UI or Yu Gothic for CJK on Windows, Noto Sans CJK on Linux); a
+  character no font has is a hollow box. In a browser the browser draws each glyph with its own fonts on an
+  OffscreenCanvas kept in memory (`willReadFrequently`: read back from the GPU, the first frame never came while WebGPU
+  held it, in headless Edge), called from Rust through web-sys. The text is 16 px at scale 1, scaled to the monitor's
+  DPI (the browser's devicePixelRatio) and drawn again when it changes, a change while the browser's renderer was still
+  starting included. The surface takes a non-sRGB 8-bit format where it is offered (the text blended as a terminal
+  blends it) and stays within the device's largest texture.
+- **The animation behind the text** (xiu-core's `mystify`, xiu-render's `backdrop`; the user, 2026-12-02: "a animation
+  like the windows screensaver mystify running in the background of a terminal"): Xiu's own take on that style, nothing
+  of Windows' copied. Three closed polygons of four corners, each corner with its own velocity, bounce off the surface's
+  edges; each trails six fading copies; each one's colour turns through the hues in 24 s. The motion is a closed form of
+  the time and a fixed seed (a bounce is a triangle wave), so its speed is the same at any frame rate and a frame can be
+  drawn for any time. Thin quads built on the CPU, drawn by a pipeline of its own in a background pass before the text's
+  pass, with brightness and alpha capped so the text stays easy to read. The same natively (Vulkan, OpenGL) and in a
+  browser (WebGPU, WebGL). While it runs each presented frame asks for the next, paced by vsync (in a browser winit's
+  redraw, requestAnimationFrame); minimised, occluded or failing, nothing more is drawn, as before. On by default:
+  `mystify` (on, off, or alone to switch) in the shell, `--no-animation` on the command line, `?animation=off` in a
+  browser; a snapshot draws it as it is `--time SECONDS` in (2 unless said).
+- **From a terminal:** `liminal-xiu` opens the window; `--version` and `--help` print and end with 0, a release build on
+  Windows attaching to the console of the terminal it was started from when its output goes nowhere
+  (AttachConsole(ATTACH_PARENT_PROCESS)); a command line it cannot read is said and ends with 64. `--snapshot FILE.png
+  [--size WxH] [--scale S] [--type TEXT]...` draws the shell off-screen with the same renderers in the same order and
+  the same painter, each `--type` typed and entered, and writes a PNG: no window, nothing kept. `cargo install --path
+  xiu/crates/xiu-app --locked` installs it to `~/.cargo/bin`.
 - **In a browser:** the same app for wasm32-unknown-unknown (winit's web backend; wgpu's `webgpu` and `webgl` features
   on that target only, Vulkan and OpenGL natively), WebGPU first and WebGL when the browser gives no WebGPU adapter
   (asked before any surface is made, so the canvas is still free for WebGL); `?backend=webgl|webgpu` narrows it for
-  checks, and `?log=debug` logs each frame to the browser's console. `xiu/build_web.py` (Python; no npm) builds it, checks that the wasm-bindgen CLI is the version Cargo.lock
-  holds, binds it and writes the loader and the app beside the committed page in `src/liminal_login/static/xiu/`
-  (both built files ignored by git). The page is a full-window canvas with no script of its own: the loader is the
-  only JavaScript, and build_web.py appends the one call that starts Xiu to it.
-- **The login serves it at GET /xiu/** (xiu.py; a row in its route table, so its Internal API lists it), public as
-  the sign-in page is, at this machine only as every path: the page, the loader, the app and the stylesheet, by their
-  exact names as the folder holds them (no path, no encoded character, no other case of a name, no other kind of file:
-  404), each with its own type (application/wasm, text/javascript) and the frame's headers, and a
-  Content-Security-Policy allowing scripts from the page's origin and WebAssembly (`'wasm-unsafe-eval'`), on these
-  paths alone; no other path reaches the folder through the frame's static files (`/Xiu/...` on Windows,
-  `/./xiu/...`: 404, the review's find). `/xiu` is sent to `/xiu/`. Held by an app, the login answers it at that app's `/login/xiu/`. The
-  frame's handler is extended by a subclass the login puts on its server as it starts (and on the handler made for it
-  when an app holds it): a request for /xiu/ in the first instant after the server starts is answered by the frame
-  (404).
-- **CI:** an `xiu-web` job builds the wasm target (clippy -D warnings for wasm32), installs the locked wasm-bindgen
-  CLI and runs build_web.py, beside the Windows and Ubuntu `xiu` jobs.
-- **Fixed on the way:** the message after 30 first frames not drawn held a run of spaces (a line break in its text);
-  the package's `__version__` still said 0.20.5 (a test now holds it, pyproject's and the Cargo workspace's to one
-  number).
-- Not in this release: an input method in a browser (winit 0.30's web backend gives none); pasting; Linux's window
-  (next week, as planned).
+  checks, and `?log=debug` logs each frame to the browser's console. `xiu/build_web.py` (Python; no npm) builds it,
+  checks that the wasm-bindgen CLI is the version Cargo.lock holds (refusing another before anything is built), binds it
+  and writes the loader and the app beside the committed page in `src/liminal_login/static/xiu/` (both built files
+  ignored by git). The page is a full-window canvas with no script of its own: the loader is the only JavaScript, and
+  build_web.py appends the one call that starts Xiu to it.
+- **The login serves it at GET /xiu/** (xiu.py; a row in its route table, so its Internal API lists it), public as the
+  sign-in page is, at this machine only as every path: the page, the loader, the app and the stylesheet, by their exact
+  names as the folder holds them (no path, no encoded character, no other case of a name, no other kind of file: 404),
+  each with its own type (application/wasm, text/javascript) and the frame's headers, and a strict
+  Content-Security-Policy: scripts from the page's origin only, never inline, and WebAssembly (`'wasm-unsafe-eval'`).
+  These paths are the only ones that carry a Content-Security-Policy: the login's other pages send none (one for the
+  whole site is a separate change). No other path reaches the folder through the frame's static files (`/Xiu/...` on
+  Windows, `/./xiu/...`: 404, the review's find). `/xiu` is sent to `/xiu/`. Held by an app, the login answers it at
+  that app's `/login/xiu/`. The frame's handler is extended by a subclass the login puts on its server as it starts (and
+  on the handler made for it when an app holds it): a request for /xiu/ in the first instant after the server starts is
+  answered by the frame (404).
+- **CI:** an `xiu-web` job builds the wasm target (clippy -D warnings for wasm32), installs the locked wasm-bindgen CLI,
+  runs build_web.py and fails unless the page, the loader (with its start) and the app are there, beside the Windows and
+  Ubuntu `xiu` jobs; an `xiu-msrv` job checks the workspace with the Rust its `rust-version` names.
+- **Rust 1.89 or newer** (the workspace's `rust-version`, raised from 1.88): cosmic-text 0.19, which glyphon 0.12
+  brings, needs 1.89, the newest floor of any crate in the locked graph.
+- **The review's fixes:** a combining mark typed first (it joins the prompt's trailing space) no longer sends the cursor
+  to the line's end: it is drawn where the next insert lands; a devicePixelRatio change while the browser's renderer was
+  starting is no longer lost; the CI step that checks the built page fails when a file is missing.
+- **Fixed on the way:** the message after 30 first frames not drawn held a run of spaces (a line break in its text); the
+  package's `__version__` still said 0.20.5 (a test now holds it, pyproject's and the Cargo workspace's to one number).
+- Not in this release: an input method in a browser (winit 0.30's web backend gives none); pasting; Linux's window (next
+  week, as planned).
 
 ## 0.21.0 (2026-12-02)
 

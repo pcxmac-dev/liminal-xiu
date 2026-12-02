@@ -39,7 +39,7 @@ fn main() {
 
     let version = env!("CARGO_PKG_VERSION");
     let command = parse(std::env::args().skip(1));
-    if !matches!(command, Ok(Command::Window)) {
+    if !matches!(command, Ok(Command::Window { .. })) {
         // what is printed reaches the terminal Xiu was started from
         console::attach_to_terminal();
     }
@@ -57,9 +57,9 @@ fn main() {
             init_log("warn,wgpu_hal::vulkan::instance=error");
             snapshot::run(&args)
         }
-        Ok(Command::Window) => {
+        Ok(Command::Window { animation }) => {
             init_log("info");
-            window::run()
+            window::run(animation)
         }
         Err(why) => {
             console::complain(&format!("liminal-xiu: {why}"));

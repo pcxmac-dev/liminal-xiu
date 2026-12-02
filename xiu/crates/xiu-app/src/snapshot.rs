@@ -1,5 +1,7 @@
 //! `liminal-xiu --snapshot FILE.png`: the shell drawn off-screen with the window's own renderer
-//! and painter, each `--type` typed and Enter pressed after it, written as a PNG. No window is
+//! and painter, each `--type` typed and Enter pressed after it, the animation behind it as it is
+//! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), written as a PNG. No
+//! window is
 //! opened, nothing is kept (the window's place is not read or written), and nothing is shown but
 //! a line on the terminal.
 
@@ -19,9 +21,16 @@ use crate::console::{complain, say};
 /// The exit code when the PNG could not be written.
 pub const EXIT_NOT_WRITTEN: i32 = 1;
 
-/// The shell with each line of `typed` typed and entered, at a grid of `grid`.
-pub fn typed_shell(info: ShellInfo, typed: &[String], grid: (usize, usize)) -> Shell {
+/// The shell with each line of `typed` typed and entered, at a grid of `grid`, its animation on
+/// or off as `animation` says until a typed `mystify` changes it.
+pub fn typed_shell(
+    info: ShellInfo,
+    typed: &[String],
+    grid: (usize, usize),
+    animation: bool,
+) -> Shell {
     let mut shell = Shell::new(info);
+    shell.set_animation(animation);
     shell.resize(grid.0, grid.1);
     for line in typed {
         shell.key(Key::Text(line.clone()));
@@ -41,6 +50,7 @@ pub fn run(args: &Snapshot) -> i32 {
         &order,
         args.size,
         args.scale,
+        args.time,
         glyphs,
         |backend, adapter, grid| {
             let info = ShellInfo {
@@ -50,7 +60,8 @@ pub fn run(args: &Snapshot) -> i32 {
                 account: account::os_account(),
                 platform: Platform::Native,
             };
-            typed_shell(info, &args.typed, grid).view()
+            let shell = typed_shell(info, &args.typed, grid, args.animation);
+            (shell.view(), shell.animation())
         },
     );
     let picture = match drawn {
@@ -119,7 +130,7 @@ mod tests {
     #[test]
     fn each_typed_line_is_entered_and_the_prompt_follows() {
         let typed = vec!["echo 修 mixed".to_string(), "whoami".to_string()];
-        let view = typed_shell(info(), &typed, (80, 24)).view();
+        let view = typed_shell(info(), &typed, (80, 24), true).view();
         let rows: Vec<&str> = view.rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             rows,
@@ -138,8 +149,18 @@ mod tests {
     #[test]
     fn exit_in_a_snapshot_stops_the_typing() {
         let typed = vec!["exit".to_string(), "echo never".to_string()];
-        let shell = typed_shell(info(), &typed, (80, 24));
+        let shell = typed_shell(info(), &typed, (80, 24), true);
         assert!(shell.lines().all(|l| !l.text.contains("never")));
+    }
+
+    #[test]
+    fn the_animation_is_as_the_command_line_says_until_mystify_is_typed() {
+        assert!(typed_shell(info(), &[], (80, 24), true).animation());
+        assert!(!typed_shell(info(), &[], (80, 24), false).animation());
+        let off = vec!["mystify off".to_string()];
+        assert!(!typed_shell(info(), &off, (80, 24), true).animation());
+        let on = vec!["mystify on".to_string()];
+        assert!(typed_shell(info(), &on, (80, 24), false).animation());
     }
 
     #[test]

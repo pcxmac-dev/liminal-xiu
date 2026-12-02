@@ -26,27 +26,39 @@ Then, from any terminal:
 
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
+liminal-xiu --no-animation         # the same, without the lines moving behind the text
 liminal-xiu --version              # liminal-xiu 0.22.0
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
 ```
 
-The window's first line names Xiu and its renderer ("Liminal 修 0.22.0 · Vulkan", or OpenGL), then the prompt `λ`.
-Type at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete,
-Left/Right, Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and
-PageUp/PageDown scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter),
-`version`, `whoami` (the OS account), `exit` (closes the window, as its close button does); anything else is answered
-in one line. The text is the system's (Cascadia Mono or Consolas on Windows, with Microsoft YaHei or Yu Gothic for
-CJK; DejaVu Sans Mono or Noto on Linux; a character no font has is a hollow box), at the monitor's DPI.
+The window's first line names Xiu and its renderer ("Liminal 修 0.22.0 · Vulkan", or OpenGL), then the prompt `λ`. Type
+at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
+Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
+scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
+(the OS account), `mystify` (the animation, below: `mystify on`, `mystify off`, or alone to switch it), `exit` (closes
+the window, as its close button does); anything else is answered in one line. The text is the system's (Cascadia Mono or
+Consolas on Windows, with Microsoft YaHei or Yu Gothic for CJK; DejaVu Sans Mono or Noto on Linux; a character no font
+has is a hollow box), at the monitor's DPI.
+
+Behind the text an animation moves, Xiu's own take on the old "Mystify" screensaver's style (nothing of Windows'
+copied): three closed polygons of four corners, each corner bouncing off the edges at its own speed, each polygon
+trailing six fading copies of itself, its colour turning slowly through the hues. It is drawn in a pass of its own
+before the text's, dim (brightness and alpha capped) so the text stays easy to read; its motion is a function of the
+time and a fixed seed, so it moves at the same speed at any frame rate. While it runs every frame presented asks for the
+next, paced to the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
+unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, each `--type`
-typed and Enter pressed after it (`--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale): how its
+typed and Enter pressed after it (`--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
+as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`): how its
 drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
 `--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
 (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,
 they go there).
 
-Building from the checkout, for checks:
+Building from the checkout, for checks (Rust 1.89 or newer, the workspace's `rust-version`: cosmic-text 0.19, which
+glyphon brings, needs it):
 
 ```
 cd xiu
@@ -72,9 +84,10 @@ maximised if it was left so. The place is this OS account's, kept whole: on Wind
 The same app, compiled for `wasm32-unknown-unknown` and bound with wasm-bindgen, runs in a page the login app serves at
 http://127.0.0.1:8795/xiu/ (public, as the sign-in is; where an app holds the login, at that app's `/login/xiu/`). It
 draws with WebGPU, or WebGL when the browser gives no WebGPU adapter (`?backend=webgl` or `?backend=webgpu` tries one
-only; `?log=debug` logs each frame to the browser's console), and the browser draws its glyphs with its own fonts: no font file is shipped. `whoami` says `browser`, and
-`exit` closes the session (the page stays; reload it for a new one). Build it once, and after each change, as the user
-(nothing system-wide):
+only; `?log=debug` logs each frame to the browser's console; `?animation=off` starts without the animation), and the
+browser draws its glyphs with its own fonts: no font file is shipped. `whoami` says `browser`, and `exit` closes the
+session (the page stays; reload it for a new one). Build it once, and after each change, as the user (nothing
+system-wide):
 
 ```
 rustup target add wasm32-unknown-unknown
@@ -84,12 +97,13 @@ python xiu/build_web.py                                       # writes src/limin
 
 `build_web.py` (no npm or other JavaScript tooling) builds the release for wasm32, binds it, and writes
 `liminal_xiu_bg.wasm` and `liminal_xiu.js`, wasm-bindgen's loader, beside the committed `index.html` (a full-window
-canvas) and `xiu.css`; the two built files are not committed. The loader is the page's only JavaScript; the page has
-no script of its own, so one call that starts Xiu is appended to it. The login serves the folder's files only, by
-their exact names, with their own types (application/wasm for the app) and a Content-Security-Policy that allows
-WebAssembly (`'wasm-unsafe-eval'`) on these paths alone. Open http://127.0.0.1:8795/xiu/ once the login runs (its
-files are read at each request: a new build needs no restart). Not wired yet in a browser: an input method (winit's
-web backend gives none), so CJK is shown and echoed there but typed only natively.
+canvas) and `xiu.css`; the two built files are not committed. The loader is the page's only JavaScript; the page has no
+script of its own, so one call that starts Xiu is appended to it. The login serves the folder's files only, by their
+exact names, with their own types (application/wasm for the app) and a strict Content-Security-Policy (scripts from the
+login's origin only, never inline, and WebAssembly: `'wasm-unsafe-eval'`). These paths are the only ones that carry a
+Content-Security-Policy; the login's other pages send none. Open http://127.0.0.1:8795/xiu/ once the login runs (its
+files are read at each request: a new build needs no restart). Not wired yet in a browser: an input method (winit's web
+backend gives none), so CJK is shown and echoed there but typed only natively.
 
 ## The login app (src/)
 

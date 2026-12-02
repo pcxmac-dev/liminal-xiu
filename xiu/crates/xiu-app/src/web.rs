@@ -4,7 +4,11 @@
 //! scale (devicePixelRatio) as natively. The only JavaScript is wasm-bindgen's generated loader
 //! that starts this module; everything the page does is Rust calling the browser through web-sys.
 //!
-//! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks.
+//! Behind the text the animation moves (`xiu_core::mystify`): while it runs each presented frame
+//! asks for the next through winit's redraw, which is the browser's requestAnimationFrame.
+//!
+//! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
+//! `?animation=off` starts without the animation.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -21,6 +25,7 @@ use winit::window::{Window, WindowId};
 use xiu_core::RenderBackend;
 use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
+use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
@@ -58,7 +63,8 @@ pub fn start() {
         "{APP_TITLE} {} starting in the browser; renderers tried: {order:?}",
         env!("CARGO_PKG_VERSION")
     );
-    event_loop.spawn_app(WebXiu::new(order));
+    let animation = animation_from_query(page_query(ANIMATION_QUERY).as_deref());
+    event_loop.spawn_app(WebXiu::new(order, animation));
 }
 
 /// A renderer starting (the browser answers its adapter and device later), and what came of it.
@@ -76,10 +82,16 @@ struct WebXiu {
     failed: bool,
     /// Whether a frame was presented yet (logged once).
     presented: bool,
+    /// Whether the animation starts on (`?animation=off`: not); the shell's `mystify` after.
+    animation: bool,
+    /// The page's clock (performance.now(), in milliseconds) when Xiu started.
+    started: f64,
+    /// Whether the browser says the canvas cannot be seen.
+    occluded: bool,
 }
 
 impl WebXiu {
-    fn new(order: Vec<RenderBackend>) -> Self {
+    fn new(order: Vec<RenderBackend>, animation: bool) -> Self {
         WebXiu {
             order,
             window: None,
@@ -91,6 +103,9 @@ impl WebXiu {
             modifiers: ModifiersState::empty(),
             failed: false,
             presented: false,
+            animation,
+            started: now_ms(),
+            occluded: false,
         }
     }
 
@@ -147,13 +162,21 @@ impl WebXiu {
                     renderer.backend(),
                     renderer.adapter_name()
                 );
-                self.shell = Some(Shell::new(ShellInfo {
+                let mut shell = Shell::new(ShellInfo {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     renderer: renderer.backend().to_string(),
                     adapter: renderer.adapter_name().to_string(),
                     account: BROWSER_ACCOUNT.to_string(),
                     platform: Platform::Browser,
-                }));
+                });
+                shell.set_animation(self.animation);
+                self.shell = Some(shell);
+                // the page's scale may have changed while the renderer was starting (a
+                // ScaleFactorChanged then found no renderer): the text at the scale it is now
+                let mut renderer = renderer;
+                if let Some(window) = &self.window {
+                    renderer.set_scale(window.scale_factor());
+                }
                 self.renderer = Some(renderer);
             }
             Err(e) => self.fail(&no_renderer_message(&e.failures)),
@@ -181,7 +204,10 @@ impl WebXiu {
         renderer.resize((size.width, size.height));
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
-        let outcome = renderer.render(&shell.view());
+        let animation = shell
+            .animation()
+            .then(|| (now_ms() - self.started).max(0.0) / 1000.0);
+        let outcome = renderer.render(&shell.view(), animation);
         log::debug!("a frame at {}x{}: {outcome:?}", size.width, size.height);
         if !self.presented && outcome == FrameOutcome::Presented {
             self.presented = true;
@@ -192,7 +218,14 @@ impl WebXiu {
             );
         }
         match self.misses.after(outcome) {
-            Next::Nothing | Next::WaitUntilVisible | Next::GiveUp => {}
+            Next::Nothing => {
+                // the animation's next frame, at the browser's next animation frame
+                let presented = outcome == FrameOutcome::Presented;
+                if keeps_drawing(animation.is_some(), presented, !self.occluded) {
+                    window.request_redraw();
+                }
+            }
+            Next::WaitUntilVisible | Next::GiveUp => {}
             Next::Redraw => window.request_redraw(),
         }
     }
@@ -256,6 +289,12 @@ impl ApplicationHandler for WebXiu {
                 }
             }
             WindowEvent::Focused(true) => self.after(Effect::Redraw),
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    self.after(Effect::Redraw);
+                }
+            }
             _ => {}
         }
     }
@@ -268,6 +307,13 @@ fn page_canvas() -> Option<HtmlCanvasElement> {
         .get_element_by_id(CANVAS_ID)?
         .dyn_into::<HtmlCanvasElement>()
         .ok()
+}
+
+/// The page's clock, in milliseconds (0 when the page gives none).
+fn now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.now())
 }
 
 /// One parameter of the page's address.

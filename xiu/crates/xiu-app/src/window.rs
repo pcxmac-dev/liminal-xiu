@@ -2,7 +2,9 @@
 //! left (or 2/3 of the work area, centred), drawn with Vulkan or else OpenGL; its surface shows
 //! the text shell, typed at with the keyboard and an input method, scrolled with the wheel and
 //! PageUp/PageDown; it follows resizes and the monitor's scale, and keeps its place for the next
-//! run when closed (by its close button or `exit`).
+//! run when closed (by its close button or `exit`). Behind the text the animation moves
+//! (`xiu_core::mystify`): while it runs each presented frame asks for the next, paced to the
+//! display by the surface's vsync; minimised or occluded, nothing is drawn.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,11 +18,12 @@ use winit::window::{Window, WindowId};
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
 use xiu_core::frame::{
-    ATTEMPTS, FIRST_FRAME_TRIES, FirstFrame, FirstStep, MAX_MISSES_IN_A_ROW, Misses, Next,
-    retry_due,
+    ATTEMPTS, FIRST_FRAME_TRIES, FirstFrame, FirstStep, FrameOutcome, MAX_MISSES_IN_A_ROW, Misses,
+    Next, retry_due,
 };
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
+use xiu_core::mystify::keeps_drawing;
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -60,10 +63,16 @@ struct Xiu {
     wheel: Wheel,
     modifiers: ModifiersState,
     exit_code: i32,
+    /// Whether the animation starts on (`--no-animation`: off); the shell's `mystify` after.
+    animation: bool,
+    /// The animation's time is counted from here.
+    started: Instant,
+    /// Whether the OS says the window cannot be seen (covered, or on another desktop).
+    occluded: bool,
 }
 
 impl Xiu {
-    fn new(store: Box<dyn PlaceStore>, order: Vec<RenderBackend>) -> Self {
+    fn new(store: Box<dyn PlaceStore>, order: Vec<RenderBackend>, animation: bool) -> Self {
         Xiu {
             store,
             order,
@@ -80,6 +89,9 @@ impl Xiu {
             wheel: Wheel::default(),
             modifiers: ModifiersState::empty(),
             exit_code: 0,
+            animation,
+            started: Instant::now(),
+            occluded: false,
         }
     }
 
@@ -170,13 +182,15 @@ impl Xiu {
                     renderer.backend(),
                     renderer.adapter_name(),
                 ))));
-                self.shell = Some(Shell::new(ShellInfo {
+                let mut shell = Shell::new(ShellInfo {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     renderer: renderer.backend().to_string(),
                     adapter: renderer.adapter_name().to_string(),
                     account: account::os_account(),
                     platform: Platform::Native,
-                }));
+                });
+                shell.set_animation(self.animation);
+                self.shell = Some(shell);
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
                     size.width,
@@ -207,6 +221,12 @@ impl Xiu {
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
         Some(shell.view())
+    }
+
+    /// The animation's time now, in seconds, while the shell has it on.
+    fn animation_time(&self) -> Option<f64> {
+        let on = self.shell.as_ref().is_some_and(Shell::animation);
+        on.then(|| self.started.elapsed().as_secs_f64())
     }
 
     /// Tells the input method where the cursor is, so its candidates open beside it.
@@ -245,10 +265,11 @@ impl Xiu {
     /// frame was presented, else tries again shortly (or, after too many, says so and ends).
     fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(view) = self.view() else { return };
+        let animation = self.animation_time();
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        let outcome = renderer.render(&view);
+        let outcome = renderer.render(&view, animation);
         match self.first.after(outcome) {
             FirstStep::Reveal => {
                 let size = window.inner_size();
@@ -265,6 +286,9 @@ impl Xiu {
                 }
                 self.revealed = true;
                 event_loop.set_control_flow(ControlFlow::Wait);
+                if animation.is_some() {
+                    window.request_redraw();
+                }
             }
             FirstStep::TryAgain => {
                 log::debug!("the first frame was not presented ({outcome:?}): trying again");
@@ -297,12 +321,19 @@ impl Xiu {
         renderer.resize((size.width, size.height));
         let Some(view) = self.view() else { return };
         self.place_ime(&view);
+        let animation = self.animation_time();
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        let outcome = renderer.render(&view);
+        let outcome = renderer.render(&view, animation);
         match self.misses.after(outcome) {
-            Next::Nothing => {}
+            Next::Nothing => {
+                // the animation's next frame: presenting waits for the display (vsync)
+                let presented = outcome == FrameOutcome::Presented;
+                if keeps_drawing(animation.is_some(), presented, !self.occluded) {
+                    window.request_redraw();
+                }
+            }
             Next::Redraw => window.request_redraw(),
             Next::WaitUntilVisible => log::debug!("the window cannot be seen: drawn when it can"),
             Next::GiveUp => {
@@ -404,6 +435,7 @@ impl ApplicationHandler for Xiu {
             }
             WindowEvent::Occluded(occluded) => {
                 log::debug!("occluded: {occluded}");
+                self.occluded = occluded;
                 if !occluded && let Some(window) = &self.window {
                     self.misses.rearm();
                     window.request_redraw();
@@ -461,15 +493,16 @@ impl ApplicationHandler for Xiu {
     }
 }
 
-/// Opens the window and runs until it is closed; the process's exit code.
-pub fn run() -> i32 {
+/// Opens the window, the animation behind the text on or off, and runs until it is closed; the
+/// process's exit code.
+pub fn run(animation: bool) -> i32 {
     let location = state_location(|k| std::env::var_os(k));
     log::info!(
         "{APP_TITLE} {} starting; window place kept in {location:?}",
         env!("CARGO_PKG_VERSION")
     );
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
-    let mut xiu = Xiu::new(open_store(location), order);
+    let mut xiu = Xiu::new(open_store(location), order, animation);
 
     let event_loop = match EventLoop::new() {
         Ok(l) => l,

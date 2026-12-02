@@ -135,6 +135,8 @@ pub struct Shell {
     grid: (usize, usize),
     /// Whether the session is closed (`exit` in a browser): no prompt, nothing typed.
     closed: bool,
+    /// Whether the moving lines behind the text are drawn (`mystify`; on unless turned off).
+    animation: bool,
 }
 
 impl Shell {
@@ -148,6 +150,7 @@ impl Shell {
             scroll: 0,
             grid: (80, 24),
             closed: false,
+            animation: true,
             info,
         };
         shell.push(banner(&shell.info), LineKind::Banner);
@@ -169,6 +172,16 @@ impl Shell {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Whether the animation behind the text runs ([`crate::mystify`]).
+    pub fn animation(&self) -> bool {
+        self.animation
+    }
+
+    /// Turns the animation on or off (`--no-animation`, `?animation=off`, the `mystify` command).
+    pub fn set_animation(&mut self, on: bool) {
+        self.animation = on;
     }
 
     pub fn scrolled(&self) -> usize {
@@ -319,6 +332,25 @@ impl Shell {
                 LineKind::Output,
             ),
             "whoami" => self.push(self.info.account.clone(), LineKind::Output),
+            "mystify" => {
+                let on = match rest.trim() {
+                    "" => Some(!self.animation),
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                };
+                match on {
+                    Some(on) => {
+                        self.animation = on;
+                        let state = if on { "on" } else { "off" };
+                        self.push(format!("mystify: {state}"), LineKind::Output);
+                    }
+                    None => self.push(
+                        "mystify: say on, off, or nothing to switch it".into(),
+                        LineKind::Error,
+                    ),
+                }
+            }
             "exit" => match self.info.platform {
                 Platform::Native => return Effect::Exit,
                 Platform::Browser => {
@@ -381,17 +413,23 @@ impl Shell {
                 });
             }
         }
+        // on the grapheme the cursor stands at; else (at the line's end, or where no grapheme
+        // starts: a combining mark typed first joins the prompt's trailing space) where the
+        // text before the cursor ends, which is where the next insert is drawn
         let cursor = match wrapped.placed.iter().find(|p| p.start == cursor_at) {
             Some(p) => Cursor {
                 row: first + p.row,
                 col: p.col,
                 width: p.width,
             },
-            None => Cursor {
-                row: first + wrapped.end.0,
-                col: wrapped.end.1,
-                width: 1,
-            },
+            None => {
+                let (row, col) = wrap(&shown[..cursor_at], cols).end;
+                Cursor {
+                    row: first + row,
+                    col,
+                    width: 1,
+                }
+            }
         };
         let input_rows = wrapped.rows.len().max(wrapped.end.0 + 1);
         let mut texts = wrapped.rows.into_iter();
@@ -433,7 +471,7 @@ pub fn banner(info: &ShellInfo) -> String {
 }
 
 /// The built-in commands and what each does, as `help` lists them.
-pub fn commands(platform: Platform) -> [(&'static str, &'static str); 7] {
+pub fn commands(platform: Platform) -> [(&'static str, &'static str); 8] {
     let (whoami, exit) = match platform {
         Platform::Native => (
             "the account Xiu runs as on this computer",
@@ -454,6 +492,10 @@ pub fn commands(platform: Platform) -> [(&'static str, &'static str); 7] {
         ),
         ("version", "Xiu's version"),
         ("whoami", whoami),
+        (
+            "mystify",
+            "the moving lines behind the text: on, off, or switched",
+        ),
         ("exit", exit),
     ]
 }
@@ -565,6 +607,61 @@ mod tests {
     }
 
     #[test]
+    fn a_combining_mark_typed_first_keeps_the_cursor_where_the_next_insert_lands() {
+        // the mark joins the prompt's trailing space ("λ" then " \u{301}" then "x"): no grapheme
+        // of the shown line starts where the typed line starts
+        let mut s = shell();
+        s.key(Key::Text("\u{301}x".into()));
+        s.key(Key::Home);
+        assert_eq!(s.input(), ("\u{301}x", 0));
+        let at_start = Some(Cursor {
+            row: 1,
+            col: 2,
+            width: 1,
+        });
+        assert_eq!(s.view().cursor, at_start);
+        // and a letter typed there is drawn at that cell
+        s.key(Key::Text("a".into()));
+        assert_eq!(s.view().rows[1].text, "λ a\u{301}x");
+        let typed = wrap(&s.view().rows[1].text, 40);
+        assert_eq!(
+            (typed.placed[2].col, typed.placed[2].start),
+            (2, PROMPT.len())
+        );
+    }
+
+    #[test]
+    fn mystify_is_on_unless_turned_off_and_switches_with_on_off_or_nothing() {
+        let mut s = shell();
+        assert!(s.animation());
+        assert_eq!(type_line(&mut s, "mystify"), Effect::Redraw);
+        assert!(!s.animation());
+        type_line(&mut s, "mystify");
+        assert!(s.animation());
+        type_line(&mut s, "mystify off");
+        assert!(!s.animation());
+        type_line(&mut s, "mystify off");
+        assert!(!s.animation());
+        type_line(&mut s, "mystify on");
+        assert!(s.animation());
+        type_line(&mut s, "mystify sideways");
+        assert!(s.animation());
+        assert_eq!(
+            outputs(&s)[1..],
+            [
+                "mystify: off",
+                "mystify: on",
+                "mystify: off",
+                "mystify: off",
+                "mystify: on",
+                "mystify: say on, off, or nothing to switch it"
+            ]
+        );
+        s.set_animation(false);
+        assert!(!s.animation());
+    }
+
+    #[test]
     fn echo_prints_what_follows_it_cjk_and_mixed() {
         let mut s = shell();
         assert_eq!(
@@ -611,7 +708,7 @@ mod tests {
         type_line(&mut s, "help");
         let listed = outputs(&s);
         for name in [
-            "help", "clear", "echo", "backend", "version", "whoami", "exit",
+            "help", "clear", "echo", "backend", "version", "whoami", "mystify", "exit",
         ] {
             assert!(
                 listed.iter().any(|l| l.starts_with(name)),

@@ -8,12 +8,18 @@ use std::path::PathBuf;
 pub const SNAPSHOT_SIZE: (u32, u32) = (960, 540);
 /// The largest side a snapshot may have.
 pub const SNAPSHOT_MAX_SIDE: u32 = 8192;
+/// The animation's time a snapshot draws when `--time` is not given, in seconds.
+pub const SNAPSHOT_TIME: f64 = 2.0;
+/// The latest `--time` taken, in seconds (a day).
+pub const SNAPSHOT_MAX_TIME: f64 = 86_400.0;
 
 /// What the command line asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// Open the window (no argument).
-    Window,
+    /// Open the window (no argument, or `--no-animation`).
+    Window {
+        animation: bool,
+    },
     Version,
     Help,
     Snapshot(Snapshot),
@@ -26,6 +32,10 @@ pub struct Snapshot {
     pub size: (u32, u32),
     pub scale: f64,
     pub typed: Vec<String>,
+    /// Whether the animation is drawn behind the text (`--no-animation`: not).
+    pub animation: bool,
+    /// The animation's time drawn, in seconds (`--time`): the same picture each time.
+    pub time: f64,
 }
 
 /// The line `--version` prints.
@@ -40,14 +50,17 @@ pub fn help_text(version: &str) -> String {
 
 Usage:
   liminal-xiu                open the window
+  liminal-xiu --no-animation open it without the lines moving behind the text
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
-  liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--type TEXT]...
+  liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
+                            [--type TEXT]...
                              draw the shell off-screen, without a window, with the same renderer,
                              and write it to FILE.png ({w}x{h} at scale 1 unless said); each --type
-                             is typed at the prompt and Enter pressed after it
+                             is typed at the prompt and Enter pressed after it; the animation
+                             behind the text as it is T seconds in ({t} unless said)
 
-The shell's commands: help, clear, echo, backend, version, whoami, exit.
+The shell's commands: help, clear, echo, backend, version, whoami, mystify, exit.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -55,7 +68,8 @@ Environment:
   RUST_LOG=debug                  log every input event to standard error
 ",
         w = SNAPSHOT_SIZE.0,
-        h = SNAPSHOT_SIZE.1
+        h = SNAPSHOT_SIZE.1,
+        t = SNAPSHOT_TIME
     )
 }
 
@@ -67,9 +81,10 @@ where
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
     let Some(first) = args.first() else {
-        return Ok(Command::Window);
+        return Ok(Command::Window { animation: true });
     };
     match first.as_str() {
+        "--no-animation" if args.len() == 1 => Ok(Command::Window { animation: false }),
         "--version" | "-V" if args.len() == 1 => Ok(Command::Version),
         "--help" | "-h" if args.len() == 1 => Ok(Command::Help),
         "--version" | "-V" | "--help" | "-h" => Err(format!("{first} takes no other argument")),
@@ -82,9 +97,16 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut size = SNAPSHOT_SIZE;
     let mut scale = 1.0;
     let mut typed = Vec::new();
+    let mut animation = true;
+    let mut time = SNAPSHOT_TIME;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        if flag == "--no-animation" {
+            animation = false;
+            i += 1;
+            continue;
+        }
         let value = || {
             args.get(i + 1)
                 .cloned()
@@ -95,11 +117,12 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
             "--size" => size = parse_size(&value()?)?,
             "--scale" => scale = parse_scale(&value()?)?,
             "--type" => typed.push(value()?),
+            "--time" => time = parse_time(&value()?)?,
             other => return Err(format!("unknown argument {other:?} (--help lists them)")),
         }
         i += 2;
     }
-    let path = path.ok_or("--size, --scale and --type go with --snapshot FILE.png")?;
+    let path = path.ok_or("--size, --scale, --time and --type go with --snapshot FILE.png")?;
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
     }
@@ -108,7 +131,19 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         size,
         scale,
         typed,
+        animation,
+        time,
     })
+}
+
+fn parse_time(text: &str) -> Result<f64, String> {
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite() && (0.0..=SNAPSHOT_MAX_TIME).contains(t))
+        .ok_or_else(|| {
+            format!("--time {text:?} is not a number of seconds from 0 to {SNAPSHOT_MAX_TIME}")
+        })
 }
 
 /// "WxH", each side 1 to [`SNAPSHOT_MAX_SIDE`].
@@ -142,7 +177,14 @@ mod tests {
 
     #[test]
     fn no_argument_opens_the_window() {
-        assert_eq!(parse(Vec::<String>::new()), Ok(Command::Window));
+        assert_eq!(
+            parse(Vec::<String>::new()),
+            Ok(Command::Window { animation: true })
+        );
+        assert_eq!(
+            parse(["--no-animation"]),
+            Ok(Command::Window { animation: false })
+        );
     }
 
     #[test]
@@ -156,6 +198,8 @@ mod tests {
         let help = help_text("0.22.0");
         assert!(help.starts_with("liminal-xiu 0.22.0"));
         assert!(help.contains("--snapshot FILE.png [--size WxH]"));
+        assert!(help.contains("--no-animation") && help.contains("--time T"));
+        assert!(help.contains("mystify"));
     }
 
     #[test]
@@ -179,6 +223,8 @@ mod tests {
                 size: (1280, 720),
                 scale: 1.5,
                 typed: vec!["echo 修 mixed".into(), "whoami".into()],
+                animation: true,
+                time: SNAPSHOT_TIME,
             }))
         );
         let c = parse(["--snapshot", "a b.png"]);
@@ -189,8 +235,19 @@ mod tests {
                 size: SNAPSHOT_SIZE,
                 scale: 1.0,
                 typed: vec![],
+                animation: true,
+                time: SNAPSHOT_TIME,
             }))
         );
+        let c = parse(["--no-animation", "--snapshot", "b.png", "--time", "7.25"]);
+        let Ok(Command::Snapshot(s)) = c else {
+            panic!("{c:?}")
+        };
+        assert_eq!((s.animation, s.time), (false, 7.25));
+        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "c.png", "--time", "0"]) else {
+            panic!()
+        };
+        assert_eq!((s.animation, s.time), (true, 0.0));
     }
 
     #[test]
@@ -209,6 +266,14 @@ mod tests {
         assert!(parse(["--snapshot", ""]).is_err());
         assert!(parse(["--snapshot", "a.png", "--scale", "9"]).is_err());
         assert!(parse(["--snapshot", "a.png", "--scale", "NaN"]).is_err());
+        for bad in ["-1", "NaN", "inf", "x", "86401"] {
+            assert!(
+                parse(["--snapshot", "a.png", "--time", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(["--snapshot", "a.png", "--time"]).is_err());
+        assert!(parse(["--no-animation", "--version"]).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 """Liminal Xiu in a browser at /xiu/ (0.22.0, xiu.py): its page, wasm-bindgen's loader and the app served with their own
-types and a policy that lets WebAssembly compile on those paths alone, to anyone (as the sign-in page is), and nothing
+types and a strict policy that lets WebAssembly compile (the only paths of the login with a Content-Security-Policy:
+its other pages send none), to anyone (as the sign-in page is), and nothing
 else of the folder or outside it; the page's only script the loader; and xiu/build_web.py's own steps, read without
 building anything. The login runs in this process on a free port (the `served` fixture); no process is started."""
 from __future__ import annotations
@@ -115,11 +116,16 @@ def test_a_name_is_served_only_as_the_folder_holds_it(built):
     assert xiu.xiu_file("/xiu/", built / "gone") is None
 
 
-def test_webassembly_is_allowed_on_xius_paths_alone(served, built):
+def test_only_xius_paths_carry_a_content_security_policy(served, built):
+    """The truth, not a claim: Xiu's paths carry the strict policy, and the login's other pages send none at all (a
+    policy for the whole site is a separate change)."""
     _app, port, _lines = served
-    for path in ("/", "/login.js", "/api/status"):
+    for path in ("/", "/login.js", "/login.css", "/api/status", "/missing"):
         _status, _body, r = _get(port, path)
-        assert "wasm-unsafe-eval" not in (r.getheader("Content-Security-Policy") or ""), path
+        assert r.getheader("Content-Security-Policy") is None, path
+    for path in ("/xiu/", "/xiu/liminal_xiu.js", "/xiu/liminal_xiu_bg.wasm", "/xiu/xiu.css", "/xiu/missing.js"):
+        _status, _body, r = _get(port, path)
+        assert r.getheader("Content-Security-Policy") == xiu.CSP, path
 
 
 def test_the_page_is_for_this_machine_only_as_every_other(served, built):
@@ -207,6 +213,27 @@ def test_build_web_holds_the_cli_to_the_locked_wasm_bindgen():
     assert bw.BUILT == ("liminal_xiu.js", "liminal_xiu_bg.wasm")
 
 
+def test_build_web_refuses_a_cli_of_another_version_before_building(monkeypatch, tmp_path):
+    """build() asks the wasm-bindgen CLI its version and refuses one that is not the locked version, before cargo
+    builds anything. The process calls are stand-ins: nothing is run."""
+    bw = _build_web()
+    locked = bw.locked_version((ROOT / "xiu" / "Cargo.lock").read_text(encoding="utf-8"))
+    asked = []
+
+    def stand_in(command, **_kwargs):
+        asked.append(command)
+        if command[1:] == ["--version"]:
+            return bw.subprocess.CompletedProcess(command, 0, "wasm-bindgen 0.2.1\n", "")
+        raise AssertionError(f"build() went on to run {command}")
+
+    monkeypatch.setattr(bw.shutil, "which", lambda name: "wasm-bindgen-stand-in")
+    monkeypatch.setattr(bw.subprocess, "run", stand_in)
+    with pytest.raises(bw.BuildError, match=rf"wasm-bindgen 0\.2\.1 is installed .* built with {re.escape(locked)}"):
+        bw.build(tmp_path / "out")
+    assert asked == [["wasm-bindgen-stand-in", "--version"]]
+    assert not (tmp_path / "out").exists()
+
+
 def test_build_web_makes_the_loader_start_xiu_and_refuses_another_loader():
     bw = _build_web()
     loader = "async function __wbg_init(module_or_path) {}\nexport { initSync, __wbg_init as default };\n"
@@ -223,6 +250,13 @@ def test_the_versions_agree():
     cargo = tomllib.loads((ROOT / "xiu" / "Cargo.toml").read_text(encoding="utf-8"))
     assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.22.0"
     assert "static/xiu/*" in project["tool"]["setuptools"]["package-data"]["liminal_login"]
+    # the oldest Rust the workspace names is the one the README gives and the one CI's xiu-msrv job installs (read
+    # from Cargo.toml there); cosmic-text 0.19, locked through glyphon 0.12, needs 1.89
+    rust = cargo["workspace"]["package"]["rust-version"]
+    assert tuple(int(p) for p in rust.split(".")) >= (1, 89)
+    assert f"Rust {rust} or newer" in (ROOT / "README.md").read_text(encoding="utf-8")
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "xiu-msrv:" in ci and 'cargo +"$v" check' in ci
 
 
 def test_xius_route_has_its_row_in_the_logins_table(folder):
