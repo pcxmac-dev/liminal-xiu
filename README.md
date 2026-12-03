@@ -50,9 +50,10 @@ compiled in from plug-ins (plugin-xiu-demos first, through `xiu-scheme`: no Java
 one drawn. The first and the default, `mystify`, is Xiu's own take on the old "Mystify" screensaver's style (nothing of
 Windows' copied: three closed polygons of four corners bouncing off the edges, each trailing six fading copies of
 itself, their colours turning slowly through the hues, dim so the text stays easy to read), as Xiu drew it itself from
-0.22.0 to 0.22.3; behind the window, a box whose front face is the window itself, its edges faint lines in
-perspective, with a stitched leather soccer ball bouncing about inside it and a slight grid rippling out on each face it
-hits. Its motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves it on
+0.22.0 to 0.22.3; behind the window, an invisible cube whose front face is the window itself, with a padded soccer
+ball bouncing about inside it (real geometry: pillowed panels, seams in grooves, an outline gently scalloped), and on
+each face it hits the cube's grid of lines lights up in waves running out from the contact point, as a drop of water
+lights a pond, gone in about 1.5 s. While the text is shown the ball is dimmed as Mystify's lines are. Its motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves it on
 by more than 0.1 s, so it waits while nothing is drawn. While it runs every frame presented asks for the next, paced to
 the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.

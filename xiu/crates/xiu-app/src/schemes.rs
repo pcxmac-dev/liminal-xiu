@@ -3,7 +3,8 @@
 //! selectable"). Each plug-in's `register` adds its own schemes to xiu-scheme's registry, in the
 //! order below; the first is drawn until the shell's `scheme set` chooses another, for the
 //! session. plugin-xiu-demos brings `mystify`: Mystify's lines, as Xiu drew them itself before,
-//! and a stitched soccer ball bouncing in a box behind the window.
+//! and a padded soccer ball bouncing in an invisible cube behind the window that ripples where it
+//! hits.
 
 use xiu_scheme::Registry;
 

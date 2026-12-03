@@ -25,6 +25,18 @@ interface first (`xiu-scheme`, which plugin-xiu-demos 0.1.0 builds against), the
   touch, and a ring rippling a fine grid on each face hit, drawn back to front with no depth buffer, within WebGL2's
   limits. At 3840x2160 a frame of it takes 0.13 ms against 0.065 ms for one that only clears (Vulkan, an RTX 5090
   Laptop GPU).
+- **plugin-xiu-demos 0.1.0, round two** (a third commit: `rev` moved to the plug-in's one squashed commit, its history
+  never pushed; the user, with a reference picture: "it should show the padding on the ball, so when it renders its
+  not perfectly round, its padded, look for the divots around the stitching", "yes please use real geometry, not just a
+  texture", and "the cube that the ball is in is invisible, except on impact the lines that build up the cube are
+  brightened, and the brightness is equivalent to the shape a drop of water makes as it impacts"): the ball is
+  ray-marched real geometry (pillowed panels, seams in grooves with the stitches in them, a scalloped outline, glossy),
+  bouncing at its padded outer radius; the cube draws no edges, its faces' grid of lines (a quarter of the ball's
+  diameter apart) lights up only in water-drop waves running out three or four ball diameters from each hit, gone in
+  about 1.5 s; the ball is dimmed to 0.55 while text is shown over it (`xiu_demos::set_text_shown`, which an Xiu with
+  the overlay calls; this one always shows its text); a GPU that refuses the scheme's pipelines leaves it drawing
+  nothing; the plug-in is 0BSD. At 3840x2160 the scheme costs about 0.2 ms a frame more than a clear with Vulkan,
+  0.9 ms with OpenGL.
 - **Xiu draws through it**: the painter holds the host (xiu-render's `backdrop.rs` is gone, `xiu_core::mystify` keeps
   only the animation's switches); `xiu-app`'s `src/schemes.rs` names the plug-ins; the window and the page hand the
   registry to the renderer (`Renderer::set_schemes`) and its names to the shell, and draw the scheme the shell has
