@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 use xiu_core::RenderBackend;
 use xiu_core::grid::fit_surface;
 use xiu_core::shell::View;
-use xiu_scheme::Registry;
 
 use crate::glyphs::GlyphSource;
-use crate::paint::{Painter, TextShown};
+use crate::paint::{Painter, Schemes};
 use crate::{StartError, device_descriptor, wgpu_backends};
 
 /// The texture a snapshot is drawn on: 8-bit RGBA, not sRGB, as the window's surface is given
@@ -161,10 +160,9 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
 /// animation runs behind it (then drawn as it is `time` seconds in: the same picture each time)
 /// and whether the shell's text is shown (the overlay's circle red when shown, grey when hidden;
-/// `text_listeners` told it, as every frame tells them, 0.22.6).
+/// the schemes' listeners told it, as every frame tells them, 0.22.6).
 pub fn snapshot(
-    schemes: Registry,
-    text_listeners: &[TextShown],
+    schemes: Schemes,
     chosen: impl FnOnce() -> Option<String>,
     order: &[RenderBackend],
     size: (u32, u32),
@@ -203,7 +201,6 @@ pub fn snapshot(
     // behind the text (0.22.5): the schemes' first, or the one `chosen` names now that the view
     // is made (a typed `scheme set`)
     painter.set_schemes(&device, &queue, schemes);
-    painter.set_text_listeners(text_listeners);
     if let Some(name) = chosen() {
         painter.set_scheme(&device, &queue, &name);
     }

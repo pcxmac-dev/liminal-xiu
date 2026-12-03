@@ -79,8 +79,7 @@ pub fn run(args: &Snapshot) -> i32 {
     // the shell, kept for a bench's frames: each asks it again, as the window does
     let kept: std::cell::RefCell<Option<Shell>> = std::cell::RefCell::new(None);
     let drawn = snapshot(
-        crate::schemes::registry(),
-        crate::schemes::TEXT_LISTENERS,
+        crate::schemes::compiled(),
         || {
             let kept = kept.borrow();
             kept.as_ref().and_then(|s| s.scheme().map(str::to_string))

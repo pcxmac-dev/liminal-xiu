@@ -3,32 +3,44 @@
 ## 0.22.6 (2026-12-03)
 
 xiu-demos merged into the overlay's main (a merge commit: plugin-xiu-demos names its xiu-scheme by 7519b3e, so that
-branch is never rebased), and the scheme told whether the shell's text is shown over it.
+branch is never rebased), then main's licence (D21) merged in, and the scheme told whether the shell's text is shown
+over it.
 - **The merge**: the scheme drawn first in the background pass, then the overlay's circle (still at 10,14, hidden at
-  start), then the text; `help` lists scheme, mystify and overlay; a snapshot has the schemes and `--overlay`.
+  start), then the text; `help` lists scheme, mystify and overlay (and its test asks for all three); a snapshot has the
+  schemes and `--overlay`.
+- **The licence** (main's 201cdad and 18fefca, merged, not rebased): every crate of the workspace, xiu-scheme with
+  them, is 0BSD; LICENSE.md names the four crates and plugin-xiu-demos as a dependency (0BSD, by git), and counts the
+  lock file's 314 entries, 5 of them ours and the same 309 third-party crates.
 - **The text over the scheme**: before every frame the painter tells the plug-ins whether the shell's text is shown
-  (`xiu_render::paint::TextShown`, `Renderer::set_text_listeners`, `xiu_app::schemes::TEXT_LISTENERS`:
-  `xiu_demos::set_text_shown`), natively, in a browser and in snapshots. Not a field of xiu-scheme's frame: the
-  plug-in builds against xiu-scheme at 7519b3e and could read a new field only by naming a newer liminal-xiu commit,
-  which would tie the two repositories' pushes to each other; its own function needs no interface change.
-- **plugin-xiu-demos 0.1.1** (rev 5f2d6b3): under the text the ball is drawn at 0.4 of its brightness (was 0.55: 2.4
+  (`xiu_render::paint::TextShown`; `xiu_demos::set_text_shown`), natively, in a browser and in snapshots. The schemes
+  and their listeners are handed over together (`paint::Schemes`, from `xiu_app::schemes::compiled`), so no window,
+  page or snapshot gets the one without the other, and a frame runs the scheme only through `paint::run_scheme`,
+  which tells the listeners first and gives the scheme the target's physical size; a test there fails if either is
+  undone. Not a field of xiu-scheme's frame: the plug-in builds against xiu-scheme at 7519b3e and could read a new
+  field only by naming a newer liminal-xiu commit, which would tie the two repositories' pushes to each other; its own
+  function needs no interface change.
+- **plugin-xiu-demos 0.1.1** (rev f9003c3): under the text the ball is drawn at 0.4 of its brightness (was 0.55: 2.4
   to 2.9:1 for the text against it) and the cube's ripples are dimmed the same way; with the text hidden, as Xiu
-  starts, both are at full brightness.
+  starts, both are at full brightness. What a frame writes is made on the CPU (`Scene::written`) and tested after
+  resizes and after `set_text_shown`.
 - **The lines and the edges** (the user, watching Xiu in a browser at device scale 1.25, 1164x1038 CSS px: "where the
-  lines are bouncing, they don't reach the limit of the blackness"): looked for and not found in the code. Mystify's
-  polygons bounce in the size of the surface they are drawn on, in physical pixels, given to the scheme before its
-  first frame and at every resize, and the lines are drawn on that same size; Xiu's own Mystify
-  (`xiu_core::mystify`'s lines, `xiu_render::backdrop`'s) is gone since this merge, the plug-in's the only one. In
-  headless Edge at a real device scale of 1.25 and 1164x1038 CSS px (the canvas 1455x1298), the lines' pixels came
-  within 0 px of all four edges over 60 s with this build, after a resize from 900x600, and with the 0.22.5 build the
-  login serves (WebGPU and WebGL alike; also at 0.859, and under a viewport emulated as a pane does). The "86%" was
-  read from one still frame of the pane, where no corner happened to be at the right edge. plugin-xiu-demos 0.1.1
-  adds the tests that hold the edges (at scales 0.859 to 2, after resizes, in clip space, the cube's front face and
-  the ball's pixel); each fails with the bound made wrong on purpose.
-- Checked: cargo fmt, clippy -D warnings natively and for wasm32, 228 tests (and the plug-in's 57); the login's
+  lines are bouncing, they don't reach the limit of the blackness"): no bound was wrong. Mystify's polygons bounce in
+  the size of the surface they are drawn on, in physical pixels, given to the scheme before its first frame and at
+  every resize, and the lines are drawn on that same size; Xiu's own Mystify (`xiu_core::mystify`'s lines,
+  `xiu_render::backdrop`'s) is gone since this merge, the plug-in's the only one. What was seen is the start: Mystify
+  is seeded, so every page load starts from the same layout, and in it no line comes within about 13 to 15% of the
+  right edge for the first 1.3 s or so; the pane's picture behind the "86%" was taken 0.35 s after the page was
+  opened (its corners match the seeded Mystify at about 0.5 s, right extent 0.873), and a line first reaches the right
+  edge at 1.62 s. Running, each edge has a corner within 1% of it only about 11% of the time, with gaps of up to about
+  11 s, which also reads as "not reaching". In headless Edge at a real device scale of 1.25 and 1164x1038 CSS px (the
+  canvas 1455x1298) the lines' pixels came within 0 px of all four edges over time with this build, after a resize
+  from 900x600, and with the 0.22.5 build the login serves. Still open, for the user: the canvas fills the page, but
+  the black surface has no visible edge of its own.
+- Checked: cargo fmt, clippy -D warnings natively and for wasm32, Xiu's tests and the plug-in's; the login's
   port-free pytest selection; the web build in headless Edge with no port at 1.25 (the lines' box over time, the grey
-  dot at 10,14, a click showing the text with the ball and the ripples dimmed); native snapshots at 1280x720, scales 1
-  and 2, hidden and shown.
+  dot at 10,14, a click showing the text with the ball dimmed: the Edge measure reads the ball's grey; the ripples'
+  dimming is held by the plug-in's tests and seen in the pictures); native snapshots at 1280x720, scales 1 and 2,
+  hidden and shown.
 
 ## 0.22.5 (2026-12-03)
 

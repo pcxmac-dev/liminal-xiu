@@ -206,8 +206,8 @@ impl WebXiu {
                 });
                 shell.set_animation(self.animation);
                 // the schemes compiled in (crate::schemes): the first drawn until `scheme set`
-                let schemes = crate::schemes::registry();
-                shell.set_schemes(&schemes.names(), schemes.default_name());
+                let schemes = crate::schemes::compiled();
+                shell.set_schemes(&schemes.registry.names(), schemes.registry.default_name());
                 self.shell = Some(shell);
                 // the page's scale may have changed while the renderer was starting (a
                 // ScaleFactorChanged then found no renderer): the text at the scale it is now
@@ -216,7 +216,6 @@ impl WebXiu {
                     renderer.set_scale(window.scale_factor());
                 }
                 renderer.set_schemes(schemes);
-                renderer.set_text_listeners(crate::schemes::TEXT_LISTENERS);
                 self.renderer = Some(renderer);
             }
             Err(e) => self.fail(&no_renderer_message(&e.failures)),

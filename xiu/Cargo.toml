@@ -16,7 +16,7 @@ xiu-render = { path = "crates/xiu-render" }
 xiu-scheme = { path = "crates/xiu-scheme" }
 # The background schemes compiled in (0.22.5): plugin-xiu-demos at a commit of its own, 0.1.1 since 0.22.6 (xiu-app's
 # src/schemes.rs adds them to the registry). It implements crates/xiu-scheme as liminal-xiu has it: the [patch] below.
-xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev = "5f2d6b3296909460245553ffa667c8fedcfd4285" }
+xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev = "f9003c3f48b761ed696b5b883ed8662570a8cfe5" }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 pollster = "0.4"

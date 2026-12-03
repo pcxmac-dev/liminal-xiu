@@ -1372,7 +1372,8 @@ mod tests {
         type_line(&mut s, "help");
         let listed = outputs(&s);
         for name in [
-            "help", "clear", "echo", "backend", "version", "whoami", "mystify", "overlay", "exit",
+            "help", "clear", "echo", "backend", "version", "whoami", "scheme", "mystify",
+            "overlay", "exit",
         ] {
             assert!(
                 listed.iter().any(|l| l.starts_with(name)),

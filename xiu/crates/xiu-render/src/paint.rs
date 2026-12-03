@@ -26,9 +26,32 @@ pub type Rgb = (u8, u8, u8);
 /// A plug-in's own way of hearing whether the shell's text is shown over its schemes (0.22.6):
 /// xiu-scheme's interface has no word for it at the commit the plug-ins build against (7519b3e),
 /// so each plug-in that cares has a function of its own (`xiu_demos::set_text_shown`), which the
-/// app hands the painter ([`Painter::set_text_listeners`]) and the painter calls before every
-/// frame it draws.
+/// app hands the painter with its schemes ([`Schemes`]) and the painter calls before every frame
+/// it draws ([`run_scheme`]).
 pub type TextShown = fn(bool);
+
+/// The schemes to draw behind the text and the plug-ins' functions to tell, before every frame,
+/// whether the shell's text is shown over them: handed to the painter together
+/// ([`Painter::set_schemes`]), so the schemes never come without their listeners.
+pub struct Schemes {
+    pub registry: Registry,
+    pub text_listeners: Vec<TextShown>,
+}
+
+/// A frame of the scheme, the painter's only way to run it: tells `listeners` whether the shell's
+/// text is shown (`overlay`) first, then hands `frame` the surface the scheme moves and draws on,
+/// `size` in the target's physical pixels at `scale` (the size its lines bounce in and are
+/// mapped on, so they reach every edge of what is shown).
+pub fn run_scheme(
+    listeners: &[TextShown],
+    overlay: bool,
+    size: (u32, u32),
+    scale: f64,
+    frame: impl FnOnce(xiu_scheme::Viewport),
+) {
+    tell_text_shown(listeners, overlay);
+    frame(xiu_scheme::Viewport { size, scale });
+}
 
 /// Tells each of `listeners` whether the shell's text is shown (`shown`), as every frame does
 /// before the scheme is moved on and prepared.
@@ -230,7 +253,7 @@ pub struct Painter {
     /// Xiu's own shapes over the scheme: the overlay's circle.
     backdrop: Backdrop,
     /// Told before every frame whether the shell's text is shown (0.22.6): none until the app
-    /// hands them over ([`Painter::set_text_listeners`]).
+    /// hands them over with its schemes ([`Painter::set_schemes`]).
     text_listeners: Vec<TextShown>,
     prepared: PrepareCache,
 }
@@ -305,20 +328,16 @@ impl Painter {
     }
 
     /// The schemes to draw behind the text (0.22.5): the registry's first is drawn from the next
-    /// frame on, made with Xiu's seed in its colours ([`theme`]).
-    pub fn set_schemes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, schemes: Registry) {
+    /// frame on, made with Xiu's seed in its colours ([`theme`]); and their plug-ins' functions,
+    /// told before every frame whether the shell's text is shown over them (0.22.6: the overlay).
+    pub fn set_schemes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, schemes: Schemes) {
         let gpu = Gpu {
             device,
             queue,
             format: self.format,
         };
-        self.host = Host::new(&gpu, schemes, SEED, theme());
-    }
-
-    /// The plug-ins' functions to tell, before every frame, whether the shell's text is shown over
-    /// their schemes (0.22.6: the overlay; [`TextShown`]).
-    pub fn set_text_listeners(&mut self, listeners: &[TextShown]) {
-        self.text_listeners = listeners.to_vec();
+        self.host = Host::new(&gpu, schemes.registry, SEED, theme());
+        self.text_listeners = schemes.text_listeners;
     }
 
     /// Draws the scheme called `name` from the next frame on; whether there is one by that name.
@@ -414,14 +433,13 @@ impl Painter {
             queue,
             format: self.format,
         };
-        let surface = xiu_scheme::Viewport {
-            size,
-            scale: self.scale,
-        };
         // the plug-ins hear whether the text is shown over their schemes before they move on and
-        // write their buffers (the ball and its ripples dimmed under the text)
-        tell_text_shown(&self.text_listeners, overlay);
-        self.host.frame(&gpu, surface, animation);
+        // write their buffers (the ball and its ripples dimmed under the text); the scheme is given
+        // the target's own size, in physical pixels
+        let host = &mut self.host;
+        run_scheme(&self.text_listeners, overlay, size, self.scale, |surface| {
+            host.frame(&gpu, surface, animation)
+        });
         // the overlay's circle, drawn over the scheme in the same pass
         let circle = toggle::triangles(
             overlay::circle(self.scale),
@@ -669,6 +687,35 @@ mod tests {
             (1, 1)
         );
         tell_text_shown(&[], true);
+    }
+
+    #[test]
+    fn a_scheme_frame_tells_the_listeners_first_then_gives_the_scheme_the_physical_size() {
+        // what Painter::paint does every frame: removing the telling, telling after the scheme
+        // has moved on, or giving it another size (the logical one) each fails here
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static HEARD: AtomicU8 = AtomicU8::new(0);
+        let listeners: [TextShown; 1] =
+            [|shown| HEARD.store(1 + u8::from(shown), Ordering::Relaxed)];
+        for (overlay, size, scale) in [
+            (true, (1455, 1298), 1.25),
+            (false, (1455, 1298), 1.25),
+            (true, (2560, 1440), 2.0),
+            (false, (1280, 720), 1.0),
+        ] {
+            HEARD.store(0, Ordering::Relaxed);
+            let mut ran = None;
+            run_scheme(&listeners, overlay, size, scale, |surface| {
+                ran = Some((surface, HEARD.load(Ordering::Relaxed)));
+            });
+            let (surface, heard) = ran.expect("the scheme runs every frame");
+            assert_eq!(
+                heard,
+                1 + u8::from(overlay),
+                "told before the scheme moved on"
+            );
+            assert_eq!(surface, xiu_scheme::Viewport { size, scale });
+        }
     }
 
     #[test]

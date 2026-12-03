@@ -45,9 +45,9 @@ unchanged it only needs its notice kept, a changed copy of its files would have 
 Direct dependencies: winit 0.30.13 (Apache-2.0), wgpu 30.0.2 (MIT OR Apache-2.0), glyphon 0.12.0 (MIT OR Apache-2.0
 OR Zlib), log, env_logger, unicode-width, unicode-segmentation, png, arboard, windows-sys, wasm-bindgen, wasm-bindgen-
 futures and web-sys (all MIT OR Apache-2.0), pollster (Apache-2.0/MIT), and Liminal's own **plugin-xiu-demos**
-(pcxmac-dev/plugin-xiu-demos: the crate xiu-demos 0.1.1, fetched by git at commit 5f2d6b3, 0BSD; the background
-schemes compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no
-third-party crate of its own beyond log and wgpu, already listed.
+(pcxmac-dev/plugin-xiu-demos: the crate xiu-demos 0.1.1, fetched by git at commit f9003c3, 0BSD; the background schemes
+compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no third-party crate
+of its own beyond log and wgpu, already listed.
 
 The lock file holds 314 entries: 5 are ours (xiu-core, xiu-scheme, xiu-render and xiu-app in this repository, xiu-demos
 from plugin-xiu-demos) and 309 third-party crates (the same 309 as before plugin-xiu-demos came in). Their licence

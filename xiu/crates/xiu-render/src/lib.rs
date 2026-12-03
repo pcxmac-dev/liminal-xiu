@@ -349,16 +349,11 @@ impl Renderer {
         self.painter.set_scale(&self.device, &self.queue, scale);
     }
 
-    /// The schemes to draw behind the text (0.22.5: the app's registry): its first is drawn from
-    /// the next frame on, until another is chosen.
-    pub fn set_schemes(&mut self, schemes: xiu_scheme::Registry) {
+    /// The schemes to draw behind the text (0.22.5: the app's registry): its first is drawn from the
+    /// next frame on, until another is chosen; with their plug-ins' functions told before every
+    /// frame whether the shell's text is shown over them (0.22.6: [`paint::Schemes`]).
+    pub fn set_schemes(&mut self, schemes: paint::Schemes) {
         self.painter.set_schemes(&self.device, &self.queue, schemes);
-    }
-
-    /// The plug-ins' functions to tell, before every frame, whether the shell's text is shown over
-    /// their schemes (0.22.6: [`paint::TextShown`]).
-    pub fn set_text_listeners(&mut self, listeners: &[paint::TextShown]) {
-        self.painter.set_text_listeners(listeners);
     }
 
     /// Draws the scheme called `name` from the next frame on (the shell's `scheme set`); whether

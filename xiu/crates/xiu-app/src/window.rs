@@ -201,10 +201,9 @@ impl Xiu {
                 });
                 shell.set_animation(self.animation);
                 // the schemes compiled in (crate::schemes): the first drawn until `scheme set`
-                let schemes = crate::schemes::registry();
-                shell.set_schemes(&schemes.names(), schemes.default_name());
+                let schemes = crate::schemes::compiled();
+                shell.set_schemes(&schemes.registry.names(), schemes.registry.default_name());
                 renderer.set_schemes(schemes);
-                renderer.set_text_listeners(crate::schemes::TEXT_LISTENERS);
                 self.shell = Some(shell);
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
