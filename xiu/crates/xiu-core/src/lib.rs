@@ -4,8 +4,8 @@
 //! renderers are tried and in what order ([`backend`]), the window's title ([`title`]), what
 //! follows a frame that was not presented ([`frame`]), and the text shell the window shows
 //! ([`shell`]: its line editing and history in [`line`], UTF-8 widths and wrapping in [`text`],
-//! the grid in pixels in [`grid`]), the lines moving behind it ([`mystify`]), with the
-//! executable's command line ([`cli`]).
+//! the grid in pixels in [`grid`]), the lines moving behind it ([`mystify`]), the circle that shows or hides
+//! the shell's text ([`overlay`]), with the executable's command line ([`cli`]).
 //!
 //! Every size and position here is in physical pixels, as the OS gives them to a
 //! per-monitor-DPI-aware (v2) process; a monitor's scale factor is carried beside them.
@@ -18,6 +18,7 @@ pub mod geometry;
 pub mod grid;
 pub mod line;
 pub mod mystify;
+pub mod overlay;
 pub mod shell;
 pub mod state;
 pub mod text;

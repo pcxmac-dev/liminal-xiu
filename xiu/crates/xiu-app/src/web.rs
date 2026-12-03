@@ -10,6 +10,11 @@
 //! Typed text, pastes and an input method's composition come through a textarea of Xiu's own
 //! beside the canvas (`web_input.rs`), which holds the keyboard's focus.
 //!
+//! In the upper-left corner a circle shows or hides the shell's text (`xiu_core::overlay`,
+//! 0.22.4): clicked, tapped, or by Ctrl+Shift+`. While the text is hidden nothing typed reaches
+//! the shell, and the textarea is read-only, so it holds no text and no on-screen keyboard opens
+//! for it; the page's state is not kept (a reload shows the text again).
+//!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
 
@@ -30,11 +35,12 @@ use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
+use xiu_core::overlay::Toggle;
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
 
-use crate::input::{Wheel, ime, shell_key};
+use crate::input::{Wheel, ime, is_overlay_shortcut, pointer, shell_key, show_hover};
 use crate::web_input::{self, Queue};
 
 /// The id of the page's canvas (index.html).
@@ -98,6 +104,10 @@ struct WebXiu {
     /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
     input: Option<HtmlTextAreaElement>,
     placed: Option<(i64, i64, i64)>,
+    /// The overlay's circle: the pointer over it, a press or a touch that began on it.
+    toggle: Toggle,
+    /// Whether the textarea was last made read-only (the shell's text hidden).
+    read_only: bool,
 }
 
 impl WebXiu {
@@ -119,6 +129,8 @@ impl WebXiu {
             queue: Rc::new(RefCell::new(Vec::new())),
             input: None,
             placed: None,
+            toggle: Toggle::new(1.0),
+            read_only: false,
         }
     }
 
@@ -147,6 +159,7 @@ impl WebXiu {
             let _ = canvas.focus();
         }
         let scale = window.scale_factor();
+        self.toggle.set_scale(scale);
         let size = window.inner_size();
         let size = if size.width > 0 && size.height > 0 {
             (size.width, size.height)
@@ -227,11 +240,22 @@ impl WebXiu {
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
         web_input::take(&self.queue, shell);
+        let overlay = shell.overlay();
+        // read-only while the text is hidden: nothing gets into the textarea (keys still come,
+        // for the shortcut), and a phone's on-screen keyboard closes
+        if let Some(input) = &self.input
+            && self.read_only == overlay
+        {
+            input.set_read_only(!overlay);
+            self.read_only = !overlay;
+        }
         let view = shell.view();
+        #[cfg(feature = "probe")]
+        web_input::probe_drawn(overlay, view.rows.len(), view.cursor.is_some());
         // the textarea beside the cursor, for an input method's candidates
         if let (Some(input), Some(cursor)) = (&self.input, view.cursor) {
             let (cell, scale) = (renderer.cell(), window.scale_factor().max(0.1));
-            let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margin());
+            let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margins());
             let css = |px: u32| (f64::from(px) / scale).round() as i64;
             let at = (css(x), css(y), css(cell.height));
             if self.placed != Some(at) {
@@ -242,7 +266,7 @@ impl WebXiu {
         let animation = shell
             .animation()
             .then(|| (now_ms() - self.started).max(0.0) / 1000.0);
-        let outcome = renderer.render(&view, animation);
+        let outcome = renderer.render(&view, animation, overlay);
         log::debug!("a frame at {}x{}: {outcome:?}", size.width, size.height);
         if !self.presented && outcome == FrameOutcome::Presented {
             self.presented = true;
@@ -262,6 +286,17 @@ impl WebXiu {
             }
             Next::WaitUntilVisible | Next::GiveUp => {}
             Next::Redraw => window.request_redraw(),
+        }
+    }
+
+    /// Shows or hides the shell's text (the circle; the shortcut comes through the textarea's
+    /// queue, or here when the canvas has the keys).
+    fn toggle_overlay(&mut self) {
+        if let Some(shell) = &mut self.shell {
+            let effect = shell.toggle_overlay();
+            let shown = if shell.overlay() { "shown" } else { "hidden" };
+            log::info!("the overlay is {shown}");
+            self.after(effect);
         }
     }
 
@@ -296,10 +331,31 @@ impl ApplicationHandler for WebXiu {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);
                 }
+                self.toggle.set_scale(scale_factor);
                 self.after(Effect::Redraw);
+            }
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Touch(_) => {
+                let Some(outcome) = pointer(&mut self.toggle, &event) else {
+                    return;
+                };
+                if let Some(window) = &self.window {
+                    show_hover(window, outcome);
+                }
+                if outcome.toggle {
+                    self.toggle_overlay();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    return;
+                }
+                if is_overlay_shortcut(event.physical_key, self.modifiers) {
+                    if !event.repeat {
+                        self.toggle_overlay();
+                    }
                     return;
                 }
                 let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);

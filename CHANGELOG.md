@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.22.4 (2026-12-03)
+
+The user's ask: "in the upper left hand corner of xiu, have a circle that can be clicked, that enables and disables the
+terminal overlay". Natively and in a browser alike:
+- **The circle** (`xiu_core::overlay`, drawn by `xiu_render::toggle`): 28 logical px across, 6 px from the top and left
+  edges (lined up with the text's margin), scaled by the monitor's scale or the page's devicePixelRatio, always drawn,
+  in the banner's blue: a filled disc while the shell's text is shown, a ring (2 px) while it is hidden. It is tessellated
+  on the CPU into the backdrop's own vertex buffer and pass (after the moving lines), its edges anti-aliased by a band
+  one pixel wide whose alpha falls to 0. The text's first row now starts below it (`xiu_core::grid::margins`: the top
+  margin is 40 px at scale 1 instead of 6), so no text is ever drawn under it, scrolled or not.
+- **Clicked or tapped, it shows or hides the terminal overlay**: the banner, the prompt, the scrollback and the cursor
+  (`Shell::view` is empty while it is hidden); the animation behind stays. A click toggles when the main button is pressed
+  and released on the circle (a press that slides off does nothing; another button is not the circle's); a tap likewise
+  for one finger, with 6 px more room past its edge. A click elsewhere is not the circle's: the shell keeps its focus as
+  before. Over the circle the pointer is a hand (winit's cursor natively; in a browser winit sets the canvas's CSS
+  cursor from Rust).
+- **From the keyboard**: Ctrl+Shift+` (by the physical key left of 1, `KeyboardEvent.code` "Backquote", so on any
+  layout; a key held does not flicker it), and the shell's `overlay` command: `overlay on`, `overlay off`,
+  `overlay toggle`, or alone to switch it (`help` lists it). Nothing at the prompt uses Ctrl+Shift, and no browser
+  takes the shortcut. In a browser it comes through Xiu's textarea (`Typed::ToggleOverlay`, in its place among what was
+  typed).
+- **Nothing typed while hidden**: the shell takes no key, text, paste, composition or wheel while its text is hidden
+  (`Shell::key`, `paste`, `set_preedit`, `scroll_by` do nothing); natively the input method is turned off, and in a
+  browser the textarea is read-only, so it holds no text and a phone's on-screen keyboard closes. Shown again, the
+  shell is exactly as it was: the line being typed and its cursor, the scroll, the history. A composition in progress
+  when it is hidden is dropped (as Enter drops one), so its underline is not left behind.
+- The state is the window's (or the page's) own and is not kept: the next start, or a reload, shows the text.
+- `liminal-xiu --snapshot` draws the circle too, and a typed `overlay off` draws the ring and no text.
+- Tested natively: the circle's place and the text's top at scales 1 to 3, hits inside and outside it, clicks, slides,
+  taps, a second finger, a cancelled touch, the hover, the shortcut (natively and from the textarea's keydown), keys,
+  pastes, a composition and the wheel while hidden, and the shell restored; the circle's triangles (opaque inside, clear
+  past the edge, the ring's hole clear). The wasm build was checked in headless Edge with no port (the circle's pixels,
+  a click hiding the text, typing while hidden changing nothing, a second click restoring the line, the shortcut).
+
 ## 0.22.3 (2026-12-02)
 
 Text that reaches Xiu's textarea in a browser without a `beforeinput` Xiu could take is typed once (the failed-tasks

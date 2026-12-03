@@ -1,8 +1,10 @@
-//! The keyboard, an input method and the wheel, as the shell takes them: the same natively and
-//! in a browser (winit gives both the same events).
+//! The keyboard, an input method, the wheel and the pointer, as the shell and the overlay's circle
+//! take them: the same natively and in a browser (winit gives both the same events).
 
-use winit::event::{Ime, MouseScrollDelta};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::window::{CursorIcon, Window};
+use xiu_core::overlay::{self, Outcome, Toggle};
 use xiu_core::shell::{Effect, Key, Shell};
 
 /// How many rows one notch of the wheel scrolls.
@@ -60,6 +62,63 @@ pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersS
     };
     (v && only(ModifiersState::CONTROL))
         || (matches!(logical, WinitKey::Named(NamedKey::Insert)) && only(ModifiersState::SHIFT))
+}
+
+/// Whether a key pressed is the overlay's shortcut, Ctrl+Shift+` (0.22.4): by its physical key,
+/// the key left of 1 whatever the layout puts there ([`overlay::is_shortcut`]).
+pub fn is_overlay_shortcut(physical: PhysicalKey, modifiers: ModifiersState) -> bool {
+    let code = match physical {
+        PhysicalKey::Code(KeyCode::Backquote) => overlay::SHORTCUT_CODE,
+        _ => "",
+    };
+    overlay::is_shortcut(
+        code,
+        modifiers.control_key(),
+        modifiers.shift_key(),
+        modifiers.alt_key(),
+        modifiers.super_key(),
+    )
+}
+
+/// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the
+/// overlay's circle; none for an event that is not the pointer's. Positions are in physical
+/// pixels, natively and in a browser.
+pub fn pointer(toggle: &mut Toggle, event: &WindowEvent) -> Option<Outcome> {
+    let outcome = match event {
+        WindowEvent::CursorMoved { position, .. } => toggle.moved(position.x, position.y),
+        WindowEvent::CursorLeft { .. } => toggle.left(),
+        WindowEvent::MouseInput {
+            state,
+            button: MouseButton::Left,
+            ..
+        } => match state {
+            ElementState::Pressed => toggle.pressed(),
+            ElementState::Released => toggle.released(),
+        },
+        WindowEvent::Touch(t) => {
+            let (x, y) = (t.location.x, t.location.y);
+            match t.phase {
+                TouchPhase::Started => toggle.touch_started(t.id, x, y),
+                TouchPhase::Ended => toggle.touch_ended(t.id, x, y),
+                TouchPhase::Cancelled => toggle.touch_cancelled(t.id),
+                TouchPhase::Moved => Outcome::default(),
+            }
+        }
+        _ => return None,
+    };
+    Some(outcome)
+}
+
+/// The pointer's look over the circle: the hand while over it, the default elsewhere (natively
+/// winit's cursor; in a browser winit sets the canvas's CSS cursor).
+pub fn show_hover(window: &Window, outcome: Outcome) {
+    if let Some(over) = outcome.hover {
+        window.set_cursor(if over {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        });
+    }
 }
 
 /// What an input method's event does to the shell: text composed is shown underlined until it
@@ -144,7 +203,114 @@ mod tests {
         assert!(is_paste(&v, PhysicalKey::Code(KeyCode::Period), ctrl));
     }
     use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, Force, Touch};
     use xiu_core::shell::{Platform, ShellInfo};
+
+    #[test]
+    fn ctrl_shift_and_the_key_left_of_1_is_the_overlay_s_shortcut_on_any_layout() {
+        let both = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        let backquote = PhysicalKey::Code(KeyCode::Backquote);
+        assert!(is_overlay_shortcut(backquote, both));
+        assert!(!is_overlay_shortcut(backquote, ModifiersState::CONTROL));
+        assert!(!is_overlay_shortcut(backquote, ModifiersState::SHIFT));
+        assert!(!is_overlay_shortcut(backquote, both | ModifiersState::ALT));
+        assert!(!is_overlay_shortcut(
+            backquote,
+            both | ModifiersState::SUPER
+        ));
+        assert!(!is_overlay_shortcut(PhysicalKey::Code(KeyCode::KeyO), both));
+        // and the shortcut types nothing at the prompt
+        assert_eq!(
+            shell_key(&WinitKey::Character("~".into()), Some("~"), both),
+            None
+        );
+    }
+
+    fn device() -> DeviceId {
+        // a placeholder id for events made in a test
+        DeviceId::dummy()
+    }
+
+    fn moved(x: f64, y: f64) -> WindowEvent {
+        WindowEvent::CursorMoved {
+            device_id: device(),
+            position: PhysicalPosition::new(x, y),
+        }
+    }
+
+    fn button(state: ElementState, button: MouseButton) -> WindowEvent {
+        WindowEvent::MouseInput {
+            device_id: device(),
+            state,
+            button,
+        }
+    }
+
+    fn touch(phase: TouchPhase, id: u64, x: f64, y: f64) -> WindowEvent {
+        WindowEvent::Touch(Touch {
+            device_id: device(),
+            phase,
+            location: PhysicalPosition::new(x, y),
+            force: None::<Force>,
+            id,
+        })
+    }
+
+    #[test]
+    fn a_left_click_on_the_circle_toggles_the_overlay_and_a_click_elsewhere_does_not() {
+        for scale in [1.0, 1.5, 2.0] {
+            let c = overlay::circle(scale);
+            let mut s = shell();
+            let mut t = Toggle::new(scale);
+            let click = |s: &mut Shell, t: &mut Toggle, x: f64, y: f64, b: MouseButton| {
+                pointer(t, &moved(x, y));
+                pointer(t, &button(ElementState::Pressed, b));
+                // a button other than the main one is not the circle's at all
+                let up = pointer(t, &button(ElementState::Released, b));
+                assert_eq!(up.is_some(), b == MouseButton::Left);
+                if up.is_some_and(|o| o.toggle) {
+                    s.toggle_overlay();
+                }
+            };
+            click(&mut s, &mut t, c.x, c.y, MouseButton::Left);
+            assert!(!s.overlay(), "{scale}");
+            // the right button, and the left one on the text, do nothing to it
+            click(&mut s, &mut t, c.x, c.y, MouseButton::Right);
+            click(
+                &mut s,
+                &mut t,
+                300.0 * scale,
+                200.0 * scale,
+                MouseButton::Left,
+            );
+            assert!(!s.overlay(), "{scale}");
+            click(&mut s, &mut t, c.x + c.r * 0.5, c.y, MouseButton::Left);
+            assert!(s.overlay(), "{scale}");
+        }
+    }
+
+    #[test]
+    fn a_tap_on_the_circle_toggles_it_and_the_hover_is_reported_once() {
+        let mut t = Toggle::new(2.0);
+        let c = t.circle();
+        assert_eq!(
+            pointer(&mut t, &touch(TouchPhase::Started, 4, c.x, c.y)).map(|o| o.taken),
+            Some(true)
+        );
+        pointer(&mut t, &touch(TouchPhase::Moved, 4, c.x + 2.0, c.y));
+        assert!(
+            pointer(&mut t, &touch(TouchPhase::Ended, 4, c.x + 2.0, c.y))
+                .unwrap()
+                .toggle
+        );
+        assert_eq!(pointer(&mut t, &moved(c.x, c.y)).unwrap().hover, Some(true));
+        assert_eq!(pointer(&mut t, &moved(c.x, c.y + 1.0)).unwrap().hover, None);
+        let left = WindowEvent::CursorLeft {
+            device_id: device(),
+        };
+        assert_eq!(pointer(&mut t, &left).unwrap().hover, Some(false));
+        assert_eq!(pointer(&mut t, &WindowEvent::Focused(true)), None);
+    }
 
     fn shell() -> Shell {
         Shell::new(ShellInfo {

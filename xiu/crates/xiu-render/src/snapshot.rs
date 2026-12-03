@@ -157,14 +157,15 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// Draws a snapshot of `size` (within the device's largest texture) at `scale`: the first
 /// renderer of `order` that gives an adapter and a device draws the view that `view_for` makes,
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
-/// animation runs behind it: then drawn as it is `time` seconds in (the same picture each time).
+/// animation runs behind it (then drawn as it is `time` seconds in: the same picture each time)
+/// and whether the shell's text is shown (the overlay's circle filled, else a ring).
 pub fn snapshot(
     order: &[RenderBackend],
     size: (u32, u32),
     scale: f64,
     time: f64,
     glyphs: Box<dyn GlyphSource>,
-    view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool),
+    view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, bool),
     bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
 ) -> Result<Picture, StartError> {
     let mut failures = Vec::new();
@@ -191,7 +192,7 @@ pub fn snapshot(
         info.name
     );
     let mut painter = Painter::new(&device, &queue, FORMAT, glyphs, scale);
-    let (view, animated) = view_for(backend, &info.name, painter.grid((width, height)));
+    let (view, animated, overlay) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("liminal-xiu snapshot"),
@@ -208,7 +209,15 @@ pub fn snapshot(
         view_formats: &[],
     });
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    painter.paint(&device, &queue, &target, (width, height), &view, animation);
+    painter.paint(
+        &device,
+        &queue,
+        &target,
+        (width, height),
+        &view,
+        animation,
+        overlay,
+    );
 
     let padded = padded_row(width);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -288,6 +297,7 @@ pub fn snapshot(
                 (width, height),
                 &view,
                 animated.then_some(t),
+                overlay,
             ) {
                 prepared += 1;
             }

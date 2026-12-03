@@ -4,7 +4,10 @@
 //! PageUp/PageDown; it follows resizes and the monitor's scale, and keeps its place for the next
 //! run when closed (by its close button or `exit`). Behind the text the animation moves
 //! (`xiu_core::mystify`): while it runs each presented frame asks for the next, paced to the
-//! display by the surface's vsync; minimised or occluded, nothing is drawn.
+//! display by the surface's vsync; minimised or occluded, nothing is drawn. In the upper-left
+//! corner a circle shows or hides the shell's text (`xiu_core::overlay`, 0.22.4): clicked, tapped,
+//! or by Ctrl+Shift+`; while the text is hidden nothing typed reaches the shell and the input
+//! method is off.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,6 +27,7 @@ use xiu_core::frame::{
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
+use xiu_core::overlay::Toggle;
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -31,7 +35,7 @@ use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
 use xiu_render::fonts::SystemGlyphs;
 
-use crate::input::{Wheel, ime, is_paste, shell_key};
+use crate::input::{Wheel, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_hover};
 use crate::{account, monitors, notice, os};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
@@ -69,6 +73,10 @@ struct Xiu {
     started: Instant,
     /// Whether the OS says the window cannot be seen (covered, or on another desktop).
     occluded: bool,
+    /// The overlay's circle: the pointer over it, a press or a touch that began on it.
+    toggle: Toggle,
+    /// Whether the input method was last allowed (off while the shell's text is hidden).
+    ime_allowed: bool,
 }
 
 impl Xiu {
@@ -92,6 +100,8 @@ impl Xiu {
             animation,
             started: Instant::now(),
             occluded: false,
+            toggle: Toggle::new(1.0),
+            ime_allowed: true,
         }
     }
 
@@ -211,6 +221,7 @@ impl Xiu {
         }
         // typed text through the OS's input method too (CJK); its candidates shown at the cursor
         window.set_ime_allowed(true);
+        self.toggle.set_scale(window.scale_factor());
         self.window = Some(window);
         self.try_first_frame(event_loop);
     }
@@ -237,11 +248,34 @@ impl Xiu {
             return;
         };
         let cell = renderer.cell();
-        let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margin());
+        let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margins());
         window.set_ime_cursor_area(
             PhysicalPosition::new(x, y),
             PhysicalSize::new(cell.width * cursor.width as u32, cell.height),
         );
+    }
+
+    /// Shows or hides the shell's text (the circle, its shortcut; the `overlay` command does it
+    /// in the shell).
+    fn toggle_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(shell) = &mut self.shell else { return };
+        let effect = shell.toggle_overlay();
+        let shown = if shell.overlay() { "shown" } else { "hidden" };
+        log::info!("the overlay is {shown}");
+        self.after(event_loop, effect);
+    }
+
+    /// The input method follows the shell's text: off while it is hidden, so nothing is composed
+    /// for a shell that takes nothing (however it was hidden: the circle, its shortcut, the
+    /// `overlay` command).
+    fn follow_overlay(&mut self) {
+        let shown = self.shell.as_ref().is_none_or(Shell::overlay);
+        if let Some(window) = &self.window
+            && shown != self.ime_allowed
+        {
+            window.set_ime_allowed(shown);
+            self.ime_allowed = shown;
+        }
     }
 
     /// Acts on what a key, the input method or the wheel did to the shell.
@@ -269,7 +303,8 @@ impl Xiu {
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        let outcome = renderer.render(&view, animation);
+        let overlay = self.shell.as_ref().is_none_or(Shell::overlay);
+        let outcome = renderer.render(&view, animation, overlay);
         match self.first.after(outcome) {
             FirstStep::Reveal => {
                 let size = window.inner_size();
@@ -320,12 +355,14 @@ impl Xiu {
         }
         renderer.resize((size.width, size.height));
         let Some(view) = self.view() else { return };
+        self.follow_overlay();
         self.place_ime(&view);
         let animation = self.animation_time();
+        let overlay = self.shell.as_ref().is_none_or(Shell::overlay);
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        let outcome = renderer.render(&view, animation);
+        let outcome = renderer.render(&view, animation, overlay);
         match self.misses.after(outcome) {
             Next::Nothing => {
                 // the animation's next frame: presenting waits for the display (vsync)
@@ -429,6 +466,7 @@ impl ApplicationHandler for Xiu {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);
                 }
+                self.toggle.set_scale(scale_factor);
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -451,6 +489,13 @@ impl ApplicationHandler for Xiu {
                     if event.repeat { " (repeat)" } else { "" }
                 );
                 if event.state != ElementState::Pressed {
+                    return;
+                }
+                if is_overlay_shortcut(event.physical_key, self.modifiers) {
+                    // held down, it does not flicker: a repeat does nothing
+                    if !event.repeat {
+                        self.toggle_overlay(event_loop);
+                    }
                     return;
                 }
                 if is_paste(&event.logical_key, event.physical_key, self.modifiers) {
@@ -478,14 +523,22 @@ impl ApplicationHandler for Xiu {
                     self.after(event_loop, effect);
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                log::debug!("pointer at {:.0},{:.0}", position.x, position.y)
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::Touch(_) => {
+                log::debug!("pointer {event:?}");
+                let Some(outcome) = pointer(&mut self.toggle, &event) else {
+                    return;
+                };
+                if let Some(window) = &self.window {
+                    show_hover(window, outcome);
+                }
+                if outcome.toggle {
+                    self.toggle_overlay(event_loop);
+                }
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
-            WindowEvent::CursorLeft { .. } => log::debug!("pointer left"),
-            WindowEvent::MouseInput { state, button, .. } => {
-                log::debug!("button {button:?} {state:?}")
-            }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 log::debug!("wheel {delta:?} {phase:?}");
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
@@ -495,7 +548,6 @@ impl ApplicationHandler for Xiu {
                     self.after(event_loop, effect);
                 }
             }
-            WindowEvent::Touch(t) => log::debug!("touch {:?} at {:?}", t.phase, t.location),
             _ => {}
         }
     }

@@ -1,6 +1,7 @@
 //! The lines behind the text ([`xiu_core::mystify`]): each one a thin quad (two triangles) built
 //! here on the CPU, in clip space, and drawn by a pipeline of its own in a pass before the text's,
-//! blended over the background. A few hundred vertices a frame, one buffer written and one draw.
+//! blended over the background. A few hundred vertices a frame, one buffer written and one draw;
+//! the overlay's circle ([`crate::toggle`]) is drawn in the same buffer, after the lines.
 
 use wgpu::util::DeviceExt;
 use xiu_core::mystify::Segment;
@@ -68,7 +69,7 @@ pub fn triangles(segments: &[Segment], width: f32, size: (u32, u32), srgb: bool)
 }
 
 /// An sRGB-encoded channel in linear light.
-fn linear(c: f32) -> f32 {
+pub(crate) fn linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -143,7 +144,13 @@ impl Backdrop {
         })
     }
 
-    /// Puts `segments`' triangles in the buffer (a larger one made when they outgrow it).
+    /// Whether the target is sRGB (its colours are then given in linear light).
+    pub fn srgb(&self) -> bool {
+        self.srgb
+    }
+
+    /// Puts `segments`' triangles in the buffer, then `after` (more triangles in the same vertex
+    /// format: the overlay's circle), a larger buffer made when they outgrow it.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -151,8 +158,10 @@ impl Backdrop {
         segments: &[Segment],
         width: f32,
         size: (u32, u32),
+        after: &[f32],
     ) {
-        let floats = triangles(segments, width, size, self.srgb);
+        let mut floats = triangles(segments, width, size, self.srgb);
+        floats.extend_from_slice(after);
         self.vertices = (floats.len() / VERTEX_FLOATS) as u32;
         if floats.is_empty() {
             return;

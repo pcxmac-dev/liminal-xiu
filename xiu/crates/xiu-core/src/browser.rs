@@ -136,6 +136,9 @@ pub enum Typed {
     Text(String),
     /// An input method's composition so far (empty: none).
     Preedit(String),
+    /// The overlay's shortcut (0.22.4, [`crate::overlay::is_shortcut`]): the shell's text shown
+    /// or hidden, in its place among what was typed (what came before it is typed first).
+    ToggleOverlay,
 }
 
 /// One of the textarea's events as plain values (0.22.3): the page's event read in xiu-app's
@@ -143,13 +146,17 @@ pub enum Typed {
 /// here (`Textarea::on`) and tested without a browser.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextareaEvent<'a> {
-    /// A `keydown`: KeyboardEvent.key, keyCode, isComposing and the modifiers; `value` is what the
-    /// textarea holds.
+    /// A `keydown`: KeyboardEvent.key, its code (the physical key, for the overlay's shortcut),
+    /// keyCode, isComposing, whether it repeats (a key held) and the modifiers; `value` is what
+    /// the textarea holds.
     Keydown {
         key: &'a str,
+        code: &'a str,
         key_code: u32,
         is_composing: bool,
+        repeat: bool,
         ctrl: bool,
+        shift: bool,
         alt: bool,
         meta: bool,
         value: &'a str,
@@ -410,9 +417,12 @@ impl Textarea {
         match event {
             TextareaEvent::Keydown {
                 key,
+                code,
                 key_code,
                 is_composing,
+                repeat,
                 ctrl,
+                shift,
                 alt,
                 meta,
                 value,
@@ -426,6 +436,17 @@ impl Textarea {
                     // holds comes before the key
                     self.let_go(value, taken.as_ref())
                 };
+                if !an_input_methods_key
+                    && crate::overlay::is_shortcut(code, ctrl, shift, alt, meta)
+                {
+                    // the overlay's shortcut: nothing of it is typed, and the browser does nothing;
+                    // held down, it does not flicker (a repeat does nothing)
+                    reaction.prevent_default = true;
+                    if !repeat {
+                        reaction.typed.push(Typed::ToggleOverlay);
+                    }
+                    return reaction;
+                }
                 match keydown(key, key_code, is_composing, ctrl, alt, meta) {
                     Some(Keydown::Key(key)) => {
                         reaction.prevent_default = true;
@@ -835,13 +856,67 @@ mod tests {
     ) -> TextareaEvent<'a> {
         TextareaEvent::Keydown {
             key,
+            code: "",
             key_code,
             is_composing,
+            repeat: false,
             ctrl: false,
+            shift: false,
             alt: false,
             meta: false,
             value,
         }
+    }
+
+    fn shortcut(is_composing: bool, value: &str) -> TextareaEvent<'_> {
+        TextareaEvent::Keydown {
+            key: "~",
+            code: "Backquote",
+            key_code: 192,
+            is_composing,
+            repeat: false,
+            ctrl: true,
+            shift: true,
+            alt: false,
+            meta: false,
+            value,
+        }
+    }
+
+    #[test]
+    fn the_overlay_s_shortcut_toggles_it_and_types_nothing() {
+        let mut area = Textarea::default();
+        let r = area.on(shortcut(false, ""));
+        assert_eq!(r.typed, vec![Typed::ToggleOverlay]);
+        assert!(r.prevent_default);
+        // text left in the textarea is typed first, so it reaches the shell while it is shown
+        let r = area.on(shortcut(false, "ls"));
+        assert_eq!(
+            r.typed,
+            vec![Typed::Text("ls".into()), Typed::ToggleOverlay]
+        );
+        assert!(r.clear);
+        // an input method's key is its own, whatever its modifiers
+        let r = area.on(shortcut(true, ""));
+        assert_eq!(r, Reaction::default());
+        // the same key without Shift, or with Alt, is no shortcut
+        let mut plain = shortcut(false, "");
+        if let TextareaEvent::Keydown { shift, .. } = &mut plain {
+            *shift = false;
+        }
+        assert!(!area.on(plain).typed.contains(&Typed::ToggleOverlay));
+        let mut alt = shortcut(false, "");
+        if let TextareaEvent::Keydown { alt, .. } = &mut alt {
+            *alt = true;
+        }
+        assert!(!area.on(alt).typed.contains(&Typed::ToggleOverlay));
+        // held down: the repeats do nothing, and the browser gets none of them
+        let mut held = shortcut(false, "");
+        if let TextareaEvent::Keydown { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        let r = area.on(held);
+        assert!(r.typed.is_empty() && r.prevent_default);
     }
 
     fn insert_text(data: &str, cancelable: bool) -> TextareaEvent<'_> {

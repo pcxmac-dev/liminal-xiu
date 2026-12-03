@@ -46,7 +46,8 @@ const EVENTS: [&str; 9] = [
 /// What came, oldest first, until the next frame takes it.
 pub type Queue = Rc<RefCell<Vec<Typed>>>;
 
-/// Gives the shell what came; whether anything changed what it shows.
+/// Gives the shell what came, in order (the overlay's shortcut among it: what came after it while
+/// the text is hidden reaches nothing); whether anything changed what it shows.
 pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
     let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
     let mut changed = false;
@@ -57,6 +58,7 @@ pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
             Typed::Key(key) => shell.key(key),
             Typed::Text(text) => shell.paste(&text),
             Typed::Preedit(text) => shell.set_preedit(&text),
+            Typed::ToggleOverlay => shell.toggle_overlay(),
         };
         changed |= effect != Effect::None;
     }
@@ -126,12 +128,15 @@ fn read(
     let reaction = match name {
         "keydown" => {
             let event = event.dyn_ref::<KeyboardEvent>()?;
-            let (key, value) = (event.key(), area.value());
+            let (key, code, value) = (event.key(), event.code(), area.value());
             state.on(TextareaEvent::Keydown {
                 key: &key,
+                code: &code,
                 key_code: event.key_code(),
                 is_composing: event.is_composing(),
+                repeat: event.repeat(),
                 ctrl: event.ctrl_key(),
+                shift: event.shift_key(),
                 alt: event.alt_key(),
                 meta: event.meta_key(),
                 value: &value,
@@ -257,6 +262,13 @@ mod probe {
         static GIVEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static QUEUED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         static LINE: RefCell<String> = const { RefCell::new(String::new()) };
+        static DRAWN: RefCell<(bool, usize, bool)> = const { RefCell::new((true, 0, false)) };
+    }
+
+    /// What the last frame drew: whether the overlay is shown, how many rows of text, whether a
+    /// cursor.
+    pub fn drawn(overlay: bool, rows: usize, cursor: bool) {
+        DRAWN.with(|d| *d.borrow_mut() = (overlay, rows, cursor));
     }
 
     fn quote(text: &str) -> String {
@@ -304,6 +316,7 @@ mod probe {
             Typed::Key(key) => ("key", format!("{key:?}")),
             Typed::Text(text) => ("text", text.clone()),
             Typed::Preedit(text) => ("preedit", text.clone()),
+            Typed::ToggleOverlay => ("overlay", String::new()),
         };
         format!("[{},{}]", quote(kind), quote(&text))
     }
@@ -328,8 +341,9 @@ mod probe {
         let given = GIVEN.with(|g| g.borrow().join(","));
         let queued = QUEUED.with(|q| q.borrow().join(","));
         let line = LINE.with(|l| quote(&l.borrow()));
+        let (overlay, rows, cursor) = DRAWN.with(|d| *d.borrow());
         format!(
-            "{{\"events\":[{events}],\"queued\":[{queued}],\"given\":[{given}],\"line\":{line}}}"
+            "{{\"events\":[{events}],\"queued\":[{queued}],\"given\":[{given}],\"line\":{line},             \"overlay\":{overlay},\"rows\":{rows},\"cursor\":{cursor}}}"
         )
     }
 
@@ -339,6 +353,12 @@ mod probe {
         GIVEN.with(|g| g.borrow_mut().clear());
         QUEUED.with(|q| q.borrow_mut().clear());
     }
+}
+
+/// What a frame drew, for a check's probe (`--features probe` only).
+#[cfg(feature = "probe")]
+pub fn probe_drawn(overlay: bool, rows: usize, cursor: bool) {
+    probe::drawn(overlay, rows, cursor);
 }
 
 /// Puts the textarea at the cursor (CSS pixels), so an input method's candidates open beside it.

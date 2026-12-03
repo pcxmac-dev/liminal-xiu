@@ -1,21 +1,23 @@
 //! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
 //! snapshot's texture off-screen): a black background, the moving lines behind the text when the
-//! animation runs (its own pass, first: [`crate::backdrop`]), then in the text's pass the cursor
-//! and the underlines as solid boxes and every grapheme in its cells, through glyphon's atlas and
-//! pipeline.
+//! animation runs and the overlay's circle in the upper-left corner (their own pass, first:
+//! [`crate::backdrop`], [`crate::toggle`]), then in the text's pass the cursor and the underlines
+//! as solid boxes and every grapheme in its cells, through glyphon's atlas and pipeline.
 
 use glyphon::{
     Buffer, Cache, Color, ColorMode, ContentType, CustomGlyph, FontSystem, Metrics,
     RasterizedCustomGlyph, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport, fontdb,
 };
-use xiu_core::grid::{CellSize, cell_origin, grid_size, margin_px};
+use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::mystify::{LINE_PX, Mystify, SEED};
+use xiu_core::overlay;
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
 
 use crate::backdrop::Backdrop;
 use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
+use crate::toggle;
 
 /// A colour as sRGB bytes.
 pub type Rgb = (u8, u8, u8);
@@ -39,19 +41,19 @@ fn colour((r, g, b): Rgb) -> Color {
     Color::rgb(r, g, b)
 }
 
-/// The boxes to draw for `view` on a grid of `cell`s inside `margin`: the cursor and the
+/// The boxes to draw for `view` on a grid of `cell`s inside `margins`: the cursor and the
 /// underlines first (solid boxes), then each character in its cells, the one under the cursor
 /// in the background's colour. A space draws nothing.
 pub fn lay_out(
     view: &View,
     cell: CellSize,
-    margin: u32,
+    margins: Margins,
     scale: f64,
     ids: &mut GlyphIds,
 ) -> Vec<CustomGlyph> {
     let mut drawn = Vec::new();
     let boxed = |row: usize, col: usize, cols: usize, top: u32, height: u32, rgb: Rgb| {
-        let (x, y) = cell_origin(row, col, cell, margin);
+        let (x, y) = cell_origin(row, col, cell, margins);
         CustomGlyph {
             id: SOLID,
             left: x as f32,
@@ -91,7 +93,7 @@ pub fn lay_out(
             } else {
                 line_colour(row.kind)
             };
-            let (x, y) = cell_origin(r, col, cell, margin);
+            let (x, y) = cell_origin(r, col, cell, margins);
             drawn.push(CustomGlyph {
                 id: ids.id(grapheme),
                 left: x as f32,
@@ -234,8 +236,8 @@ impl Painter {
         self.glyphs.cell()
     }
 
-    pub fn margin(&self) -> u32 {
-        margin_px(self.scale)
+    pub fn margins(&self) -> Margins {
+        margins(self.scale)
     }
 
     pub fn scale(&self) -> f64 {
@@ -244,7 +246,7 @@ impl Painter {
 
     /// The grid's columns and rows on a texture of `size`.
     pub fn grid(&self, size: (u32, u32)) -> (usize, usize) {
-        grid_size(size, self.cell(), self.margin())
+        grid_size(size, self.cell(), self.margins())
     }
 
     /// The text at a new scale: measured again, and the glyphs drawn before forgotten.
@@ -267,7 +269,7 @@ impl Painter {
         size: (u32, u32),
         view: &View,
     ) -> Result<(), glyphon::PrepareError> {
-        self.drawn = lay_out(view, self.cell(), self.margin(), self.scale, &mut self.ids);
+        self.drawn = lay_out(view, self.cell(), self.margins(), self.scale, &mut self.ids);
         self.viewport.update(
             queue,
             Resolution {
@@ -321,8 +323,10 @@ impl Painter {
     }
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
-    /// behind it the animation as it is `animation` seconds in, or none. Whether the text was
+    /// behind it the animation as it is `animation` seconds in, or none, and the overlay's circle
+    /// (filled when `overlay`, the shell's text shown; else a ring). Whether the text was
     /// prepared for it (false: the text prepared before was drawn again).
+    #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
         device: &wgpu::Device,
@@ -331,13 +335,22 @@ impl Painter {
         size: (u32, u32),
         view: &View,
         animation: Option<f64>,
+        overlay: bool,
     ) -> bool {
         let lines = match animation {
             Some(t) => self.mystify.frame(t, size),
             None => Vec::new(),
         };
         let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
-        self.backdrop.prepare(device, queue, &lines, width, size);
+        let circle = toggle::triangles(
+            overlay::circle(self.scale),
+            overlay,
+            self.scale,
+            size,
+            self.backdrop.srgb(),
+        );
+        self.backdrop
+            .prepare(device, queue, &lines, width, size, &circle);
         let mut cache = std::mem::take(&mut self.prepared);
         let changed = cache.frame(view, size, self.scale, || {
             self.prepare(device, queue, size, view)
@@ -431,7 +444,7 @@ mod tests {
             cursor: None,
             underlines: vec![],
         };
-        let drawn = lay_out(&view, CELL, 5, 1.0, &mut ids);
+        let drawn = lay_out(&view, CELL, Margins::even(5), 1.0, &mut ids);
         // the space draws nothing: a, 修, b
         let boxes: Vec<(f32, f32, f32, f32, Option<&str>)> = drawn
             .iter()
@@ -460,7 +473,7 @@ mod tests {
             }),
             underlines: vec![],
         };
-        let drawn = lay_out(&view, CELL, 0, 1.0, &mut ids);
+        let drawn = lay_out(&view, CELL, Margins::even(0), 1.0, &mut ids);
         // the cursor's box comes first, so the character is drawn over it
         assert_eq!(drawn[0].id, SOLID);
         assert_eq!((drawn[0].left, drawn[0].top), (20.0, 20.0));
@@ -484,7 +497,7 @@ mod tests {
                 width: 2,
             }],
         };
-        let drawn = lay_out(&view, CELL, 0, 2.0, &mut ids);
+        let drawn = lay_out(&view, CELL, Margins::even(0), 2.0, &mut ids);
         assert_eq!(drawn[0].id, SOLID);
         assert_eq!((drawn[0].left, drawn[0].top), (20.0, 18.0));
         assert_eq!((drawn[0].width, drawn[0].height), (20.0, 2.0));

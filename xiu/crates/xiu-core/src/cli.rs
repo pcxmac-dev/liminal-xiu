@@ -66,7 +66,9 @@ Usage:
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second), and print what they cost
 
-The shell's commands: help, clear, echo, backend, version, whoami, mystify, exit.
+The shell's commands: help, clear, echo, backend, version, whoami, mystify, overlay, exit.
+The circle in the upper-left corner shows or hides the shell's text (click or tap it, or press
+Ctrl+Shift+`); while the text is hidden, nothing typed reaches the shell.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)

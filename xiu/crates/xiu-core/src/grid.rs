@@ -1,6 +1,6 @@
 //! The shell's grid on the surface, in physical pixels: the text's size at the monitor's scale,
-//! how many columns and rows fit, where a cell is, and the surface's size within what the
-//! graphics device can hold.
+//! its margins (the top one below the overlay's circle), how many columns and rows fit, where a
+//! cell is, and the surface's size within what the graphics device can hold.
 
 /// The text's size at scale 1 (a 96 DPI monitor), in pixels; it is multiplied by the monitor's
 /// scale factor (2 at 192 DPI, a browser's devicePixelRatio).
@@ -38,21 +38,56 @@ pub struct CellSize {
     pub height: u32,
 }
 
-/// How many columns and rows fit on a surface of `size` with `margin` on each side: never fewer
-/// than one of each.
-pub fn grid_size(size: (u32, u32), cell: CellSize, margin: u32) -> (usize, usize) {
-    let fit = |space: u32, cell: u32| {
-        let room = space.saturating_sub(margin.saturating_mul(2));
+/// The space around the grid on each side, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Margins {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl Margins {
+    /// The same margin on every side.
+    pub fn even(margin: u32) -> Self {
+        Margins {
+            left: margin,
+            top: margin,
+            right: margin,
+            bottom: margin,
+        }
+    }
+}
+
+/// The grid's margins at `scale` (0.22.4): [`margin_px`] on the left, right and bottom, and on
+/// top the band the overlay's circle sits in ([`crate::overlay::text_top_px`]), so no text is
+/// drawn under the circle.
+pub fn margins(scale: f64) -> Margins {
+    let margin = margin_px(scale);
+    Margins {
+        top: crate::overlay::text_top_px(scale).max(margin),
+        ..Margins::even(margin)
+    }
+}
+
+/// How many columns and rows fit on a surface of `size` inside `margins`: never fewer than one
+/// of each.
+pub fn grid_size(size: (u32, u32), cell: CellSize, margins: Margins) -> (usize, usize) {
+    let fit = |space: u32, before: u32, after: u32, cell: u32| {
+        let room = space.saturating_sub(before.saturating_add(after));
         (room / cell.max(1)).max(1) as usize
     };
-    (fit(size.0, cell.width), fit(size.1, cell.height))
+    (
+        fit(size.0, margins.left, margins.right, cell.width),
+        fit(size.1, margins.top, margins.bottom, cell.height),
+    )
 }
 
 /// The top-left pixel of the cell at `row` and `col`.
-pub fn cell_origin(row: usize, col: usize, cell: CellSize, margin: u32) -> (u32, u32) {
+pub fn cell_origin(row: usize, col: usize, cell: CellSize, margins: Margins) -> (u32, u32) {
     (
-        margin + col as u32 * cell.width,
-        margin + row as u32 * cell.height,
+        margins.left + col as u32 * cell.width,
+        margins.top + row as u32 * cell.height,
     )
 }
 
@@ -86,9 +121,45 @@ mod tests {
             height: 21,
         };
         // 960 - 12 = 948 → 105 columns; 540 - 12 = 528 → 25 rows
-        assert_eq!(grid_size((960, 540), cell, 6), (105, 25));
-        assert_eq!(cell_origin(0, 0, cell, 6), (6, 6));
-        assert_eq!(cell_origin(2, 3, cell, 6), (6 + 27, 6 + 42));
+        let six = Margins::even(6);
+        assert_eq!(grid_size((960, 540), cell, six), (105, 25));
+        assert_eq!(cell_origin(0, 0, cell, six), (6, 6));
+        assert_eq!(cell_origin(2, 3, cell, six), (6 + 27, 6 + 42));
+    }
+
+    #[test]
+    fn the_text_starts_below_the_overlay_s_circle() {
+        let cell = CellSize {
+            width: 9,
+            height: 21,
+        };
+        let m = margins(1.0);
+        assert_eq!(
+            m,
+            Margins {
+                left: 6,
+                top: 40,
+                right: 6,
+                bottom: 6
+            }
+        );
+        // 540 - 40 - 6 = 494 → 23 rows; the columns as before
+        assert_eq!(grid_size((960, 540), cell, m), (105, 23));
+        assert_eq!(cell_origin(0, 0, cell, m), (6, 40));
+        assert_eq!(
+            margins(2.0),
+            Margins {
+                left: 12,
+                top: 80,
+                right: 12,
+                bottom: 12
+            }
+        );
+        // the first row is below the circle at every scale
+        for s in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let c = crate::overlay::circle(s);
+            assert!(f64::from(margins(s).top) > c.y + c.r, "{s}");
+        }
     }
 
     #[test]
@@ -97,7 +168,8 @@ mod tests {
             width: 9,
             height: 21,
         };
-        assert_eq!(grid_size((0, 0), cell, 6), (1, 1));
+        assert_eq!(grid_size((0, 0), cell, Margins::even(6)), (1, 1));
+        assert_eq!(grid_size((0, 0), cell, margins(1.0)), (1, 1));
         assert_eq!(
             grid_size(
                 (5, 5),
@@ -105,7 +177,7 @@ mod tests {
                     width: 0,
                     height: 0
                 },
-                0
+                Margins::even(0)
             ),
             (5, 5)
         );

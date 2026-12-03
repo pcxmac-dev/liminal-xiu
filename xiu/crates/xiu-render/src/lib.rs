@@ -12,7 +12,7 @@ use std::fmt;
 
 use xiu_core::RenderBackend;
 use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
-use xiu_core::grid::{CellSize, fit_surface};
+use xiu_core::grid::{CellSize, Margins, fit_surface};
 use xiu_core::shell::View;
 
 pub mod backdrop;
@@ -24,6 +24,7 @@ pub mod glyphs;
 pub mod paint;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
+pub mod toggle;
 
 use paint::Painter;
 
@@ -328,9 +329,9 @@ impl Renderer {
         self.painter.cell()
     }
 
-    /// The margin around the grid, in physical pixels.
-    pub fn margin(&self) -> u32 {
-        self.painter.margin()
+    /// The margins around the grid, in physical pixels (the top one below the overlay's circle).
+    pub fn margins(&self) -> Margins {
+        self.painter.margins()
     }
 
     /// The grid's columns and rows on the surface as it is now.
@@ -362,22 +363,37 @@ impl Renderer {
     /// is reconfigured and asked once more, a timeout asked once more
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
-    /// Behind the text, the animation as it is `animation` seconds in, or none.
-    pub fn render(&mut self, view: &View, animation: Option<f64>) -> FrameOutcome {
+    /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
+    /// corner the overlay's circle, filled when `overlay` (the shell's text shown), else a ring.
+    pub fn render(&mut self, view: &View, animation: Option<f64>, overlay: bool) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
             view,
             animation,
+            overlay,
         })
     }
 
-    fn draw(&mut self, frame: wgpu::SurfaceTexture, view: &View, animation: Option<f64>) {
+    fn draw(
+        &mut self,
+        frame: wgpu::SurfaceTexture,
+        view: &View,
+        animation: Option<f64>,
+        overlay: bool,
+    ) {
         let target = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let size = self.size();
-        self.painter
-            .paint(&self.device, &self.queue, &target, size, view, animation);
+        self.painter.paint(
+            &self.device,
+            &self.queue,
+            &target,
+            size,
+            view,
+            animation,
+            overlay,
+        );
         self.queue.present(frame);
     }
 }
@@ -387,6 +403,7 @@ struct WgpuSurface<'a> {
     renderer: &'a mut Renderer,
     view: &'a View,
     animation: Option<f64>,
+    overlay: bool,
 }
 
 impl FrameSurface for WgpuSurface<'_> {
@@ -410,7 +427,8 @@ impl FrameSurface for WgpuSurface<'_> {
     }
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
-        self.renderer.draw(texture, self.view, self.animation);
+        self.renderer
+            .draw(texture, self.view, self.animation, self.overlay);
     }
 }
 

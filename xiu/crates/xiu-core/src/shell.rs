@@ -151,6 +151,10 @@ pub struct Shell {
     closed: bool,
     /// Whether the moving lines behind the text are drawn (`mystify`; on unless turned off).
     animation: bool,
+    /// Whether the shell's text is shown (0.22.4: the overlay; the circle, its shortcut or the
+    /// `overlay` command switch it). While it is hidden nothing reaches the shell: no key, no
+    /// text, no composition, no scroll; shown again it is as it was.
+    overlay: bool,
     /// Counts each change to the scrollback, and to the prompt's line (its text, cursor,
     /// composition, or the session closing): the rows wrapped for each are kept until it moves.
     scrollback_changes: u64,
@@ -186,6 +190,7 @@ impl Shell {
             grid: (80, 24),
             closed: false,
             animation: true,
+            overlay: true,
             scrollback_changes: 0,
             input_changes: 0,
             full_said: false,
@@ -223,6 +228,31 @@ impl Shell {
         self.animation = on;
     }
 
+    /// Whether the shell's text is shown ([`crate::overlay`]).
+    pub fn overlay(&self) -> bool {
+        self.overlay
+    }
+
+    /// Shows or hides the shell's text; Redraw when that changed. Hiding drops what an input
+    /// method was composing (as Enter does): it is never typed while hidden, and its underline is
+    /// not left behind. The line being typed, the cursor, the scroll and the history stay.
+    pub fn set_overlay(&mut self, shown: bool) -> Effect {
+        if shown == self.overlay {
+            return Effect::None;
+        }
+        self.overlay = shown;
+        if !shown && !self.preedit.is_empty() {
+            self.input_changes += 1;
+            self.preedit.clear();
+        }
+        Effect::Redraw
+    }
+
+    /// Shows the shell's text if it is hidden, else hides it (the circle, its shortcut).
+    pub fn toggle_overlay(&mut self) -> Effect {
+        self.set_overlay(!self.overlay)
+    }
+
     /// How far the view is scrolled back, within what there is now (a line dropped from the
     /// scrollback's top can leave less).
     pub fn scrolled(&self) -> usize {
@@ -244,8 +274,11 @@ impl Shell {
         self.grid
     }
 
-    /// Acts on a key.
+    /// Acts on a key; none while the overlay is hidden.
     pub fn key(&mut self, key: Key) -> Effect {
+        if !self.overlay {
+            return Effect::None;
+        }
         match key {
             Key::PageUp => return self.scroll_by(self.page() as isize),
             Key::PageDown => return self.scroll_by(-(self.page() as isize)),
@@ -325,6 +358,9 @@ impl Shell {
     /// No more than [`MAX_PASTE_CHARS`] characters are taken (a line says so when there were
     /// more), and a tab becomes spaces to the next of every [`TAB_COLUMNS`] columns of its line.
     pub fn paste(&mut self, text: &str) -> Effect {
+        if !self.overlay {
+            return Effect::None;
+        }
         let total = text.chars().count();
         let text = cut_at_grapheme(text, MAX_PASTE_CHARS);
         let mut effect = self.paste_lines(text);
@@ -363,7 +399,7 @@ impl Shell {
     /// Sets the text an input method is composing (empty: none), shown underlined at the cursor.
     pub fn set_preedit(&mut self, text: &str) -> Effect {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        if self.closed || clean == self.preedit {
+        if self.closed || !self.overlay || clean == self.preedit {
             return Effect::None;
         }
         self.input_changes += 1;
@@ -372,8 +408,12 @@ impl Shell {
         Effect::Redraw
     }
 
-    /// Scrolls the view back (positive) or forward (negative) by `rows`, within what there is.
+    /// Scrolls the view back (positive) or forward (negative) by `rows`, within what there is;
+    /// not while the overlay is hidden.
     pub fn scroll_by(&mut self, rows: isize) -> Effect {
+        if !self.overlay {
+            return Effect::None;
+        }
         let max = self.max_scroll();
         // from where the view is: the scrollback may have lost rows at its top since
         self.scroll = self.scroll.min(max);
@@ -465,6 +505,29 @@ impl Shell {
                     }
                     None => self.push(
                         "mystify: say on, off, or nothing to switch it".into(),
+                        LineKind::Error,
+                    ),
+                }
+            }
+            "overlay" => {
+                let shown = match rest.trim() {
+                    "" | "toggle" => Some(!self.overlay),
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                };
+                match shown {
+                    Some(shown) => {
+                        let state = if shown { "on" } else { "off" };
+                        self.push(format!("overlay: {state}"), LineKind::Output);
+                        self.set_overlay(shown);
+                    }
+                    None => self.push(
+                        format!(
+                            "overlay: say on, off, toggle, or nothing to switch it \
+                             (or click the circle, or {})",
+                            crate::overlay::SHORTCUT_NAME
+                        ),
                         LineKind::Error,
                     ),
                 }
@@ -584,8 +647,16 @@ impl Shell {
         (rows.scrollback.len() + rows.input.len()).saturating_sub(self.grid.1)
     }
 
-    /// What the grid shows now: the last rows that fit, less what it is scrolled back by.
+    /// What the grid shows now: the last rows that fit, less what it is scrolled back by;
+    /// nothing while the overlay is hidden.
     pub fn view(&self) -> View {
+        if !self.overlay {
+            return View {
+                rows: Vec::new(),
+                cursor: None,
+                underlines: Vec::new(),
+            };
+        }
         let rows = self.rows();
         let above = rows.scrollback.len();
         let total = above + rows.input.len();
@@ -679,7 +750,7 @@ pub fn banner(info: &ShellInfo) -> String {
 }
 
 /// The built-in commands and what each does, as `help` lists them.
-pub fn commands(platform: Platform) -> [(&'static str, &'static str); 8] {
+pub fn commands(platform: Platform) -> [(&'static str, &'static str); 9] {
     let (whoami, exit) = match platform {
         Platform::Native => (
             "the account Xiu runs as on this computer",
@@ -703,6 +774,10 @@ pub fn commands(platform: Platform) -> [(&'static str, &'static str); 8] {
         (
             "mystify",
             "the moving lines behind the text: on, off, or switched",
+        ),
+        (
+            "overlay",
+            "this text: on, off, or toggle (also the circle, top left, or Ctrl+Shift+`)",
         ),
         ("exit", exit),
     ]
@@ -1094,7 +1169,7 @@ mod tests {
         type_line(&mut s, "help");
         let listed = outputs(&s);
         for name in [
-            "help", "clear", "echo", "backend", "version", "whoami", "mystify", "exit",
+            "help", "clear", "echo", "backend", "version", "whoami", "mystify", "overlay", "exit",
         ] {
             assert!(
                 listed.iter().any(|l| l.starts_with(name)),
@@ -1153,6 +1228,103 @@ mod tests {
         assert_eq!(s.key(Key::Text("x".into())), Effect::None);
         assert_eq!(s.key(Key::Enter), Effect::None);
         assert_eq!(s.set_preedit("修"), Effect::None);
+    }
+
+    #[test]
+    fn overlay_off_hides_the_text_and_on_toggle_or_nothing_switch_it() {
+        let mut s = shell();
+        assert!(s.overlay());
+        assert_eq!(type_line(&mut s, "overlay off"), Effect::Redraw);
+        assert!(!s.overlay());
+        let v = s.view();
+        assert!(v.rows.is_empty() && v.cursor.is_none() && v.underlines.is_empty());
+        // shown again by the circle or the shortcut (the command cannot be typed while hidden)
+        assert_eq!(s.toggle_overlay(), Effect::Redraw);
+        assert_eq!(type_line(&mut s, "overlay"), Effect::Redraw);
+        assert!(!s.overlay());
+        s.set_overlay(true);
+        type_line(&mut s, "overlay toggle");
+        assert!(!s.overlay());
+        s.toggle_overlay();
+        type_line(&mut s, "overlay on");
+        assert!(s.overlay());
+        type_line(&mut s, "overlay sideways");
+        assert!(s.overlay());
+        assert_eq!(
+            outputs(&s)[1..],
+            [
+                "overlay: off",
+                "overlay: off",
+                "overlay: off",
+                "overlay: on",
+                "overlay: say on, off, toggle, or nothing to switch it (or click the circle, or \
+                 Ctrl+Shift+`)"
+            ]
+        );
+        assert_eq!(s.set_overlay(true), Effect::None, "no change, no redraw");
+    }
+
+    #[test]
+    fn while_the_overlay_is_hidden_nothing_reaches_the_shell_and_shown_again_it_is_as_it_was() {
+        let mut s = shell();
+        for i in 0..20 {
+            type_line(&mut s, &format!("echo {i}"));
+        }
+        type_line(&mut s, "echo kept");
+        s.key(Key::Text("half a lin".into()));
+        s.key(Key::Left);
+        s.scroll_by(3);
+        let (before_view, before_input, before_scroll) =
+            (s.view(), s.input().0.to_string(), s.scrolled());
+        let before_lines: Vec<Line> = s.lines().cloned().collect();
+        assert_eq!(s.input().1, "half a li".len());
+
+        assert_eq!(s.toggle_overlay(), Effect::Redraw);
+        // keys, text, pastes, a composition and the wheel: none of them does anything
+        for key in [
+            Key::Text("x".into()),
+            Key::Backspace,
+            Key::Delete,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::Up,
+            Key::Down,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Enter,
+        ] {
+            assert_eq!(s.key(key.clone()), Effect::None, "{key:?}");
+        }
+        assert_eq!(s.paste("overlay on\nexit\n"), Effect::None);
+        assert_eq!(s.set_preedit("修"), Effect::None);
+        assert_eq!(s.scroll_by(-5), Effect::None);
+        assert_eq!(s.scroll_by(5), Effect::None);
+        assert!(!s.overlay());
+
+        assert_eq!(s.toggle_overlay(), Effect::Redraw);
+        assert_eq!(s.view(), before_view);
+        assert_eq!(s.input(), (before_input.as_str(), "half a li".len()));
+        assert_eq!(s.scrolled(), before_scroll);
+        assert_eq!(s.lines().cloned().collect::<Vec<_>>(), before_lines);
+        // the history is as it was: Up brings back the last line entered
+        s.key(Key::Up);
+        assert_eq!(s.input().0, "echo kept");
+    }
+
+    #[test]
+    fn hiding_the_overlay_drops_a_composition_and_keeps_the_line() {
+        let mut s = shell();
+        s.key(Key::Text("ab".into()));
+        s.set_preedit("しゅ");
+        assert_eq!(s.view().underlines.len(), 2);
+        s.set_overlay(false);
+        s.set_overlay(true);
+        let v = s.view();
+        assert!(v.underlines.is_empty());
+        assert_eq!(v.rows.last().unwrap().text, format!("{PROMPT}ab"));
+        assert_eq!(s.input(), ("ab", 2));
     }
 
     #[test]

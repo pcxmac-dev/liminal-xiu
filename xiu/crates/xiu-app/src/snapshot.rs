@@ -1,9 +1,9 @@
 //! `liminal-xiu --snapshot FILE.png`: the shell drawn off-screen with the window's own renderer
 //! and painter, each `--type` typed and Enter pressed after it, the animation behind it as it is
-//! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), written as a PNG. No
-//! window is
-//! opened, nothing is kept (the window's place is not read or written), and nothing is shown but
-//! a line on the terminal.
+//! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), the overlay's circle in
+//! the upper-left corner (a ring and no text after a typed `overlay off`), written as a PNG. No
+//! window is opened, nothing is kept (the window's place is not read or written), and nothing is
+//! shown but a line on the terminal.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -84,7 +84,7 @@ pub fn run(args: &Snapshot) -> i32 {
                 platform: Platform::Native,
             };
             let shell = typed_shell(info, &args.typed, grid, args.animation);
-            let first = (shell.view(), shell.animation());
+            let first = (shell.view(), shell.animation(), shell.overlay());
             *kept.borrow_mut() = Some(shell);
             first
         },
