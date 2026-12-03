@@ -433,14 +433,21 @@ signed out; any signed-in user, a user of another login too).
 ## Its plugins (0.18.0)
 
 The login attaches the login plugins installed (liminal-libs 1.92.0's `LoginPlugin`; the first is
-`plugin-login-datastore`). Each is a line in the page's list, its own tabs followed by External API and Internal API.
+`plugin-xiu-datastore`). Each is a line in the page's list, its own tabs followed by External API and Internal API.
 A plugin is shown only what the login hands it for the person asking: their name, whether they are its admin (the
 secret user), their own keystore by pair names, kinds and dates (never a value, never another user's), and where the
 login keeps its users. A change on a tab only the admin may change is refused to anyone else before the plugin is
 asked. What a plugin keeps is kept in the login's own folder's users file (`settings`, `plugin:<name>`).
 
-The datastore's Global tab keeps where the login's users are as a preference (0.19.0, with plugin-login-datastore
-0.2.0): a kind of database and its location as a URL (`file:///...` for a SQLite file or folder; a PostgreSQL, MariaDB,
+The login's plugins are named after Terminal XIU: `plugin-xiu-<name>`, the package `plugin_xiu_<name>`, in
+pcxmac-dev/plugin-xiu-<name> (the user, 2026-12-03: "please make sure all terminal plugins are renamed to xiu"):
+plugin-xiu-datastore (it was plugin-login-datastore until its 0.2.1) and the HTML renderer plugin-xiu-html. `<name>`
+above is the plugin's own name in Liminal (the datastore's is `datastore`), which a rename of its distribution leaves
+as it was, so what the login keeps for it stays where it is. Its SYSTEM and KIND are `login` until T26 renames the
+app's internal names.
+
+The datastore's Global tab keeps where the login's users are as a preference (0.19.0, with the datastore 0.2.0, then
+plugin-login-datastore): a kind of database and its location as a URL (`file:///...` for a SQLite file or folder; a PostgreSQL, MariaDB,
 MongoDB or DuckDB location is refused, "not supported yet": the login's stores are SQLite only), an instance of
 the platform's Databases section filling it in, and a local fallback folder (`app/.data` in the home folder unless
 another is kept) used when the preferred location cannot be used at a start. Changed by the admin alone, confirmed
