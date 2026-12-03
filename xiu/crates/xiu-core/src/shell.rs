@@ -1298,6 +1298,8 @@ mod tests {
             assert_eq!(s.key(key.clone()), Effect::None, "{key:?}");
         }
         assert_eq!(s.paste("overlay on\nexit\n"), Effect::None);
+        // a paste past the limit says nothing either (no line about it in the scrollback)
+        assert_eq!(s.paste(&"x".repeat(MAX_PASTE_CHARS + 1)), Effect::None);
         assert_eq!(s.set_preedit("修"), Effect::None);
         assert_eq!(s.scroll_by(-5), Effect::None);
         assert_eq!(s.scroll_by(5), Effect::None);
