@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 xiu-core.workspace = true
+# what is drawn behind the text: the scheme chosen, run by its host (0.22.5)
+xiu-scheme.workspace = true
 log.workspace = true
 wgpu.workspace = true
 glyphon.workspace = true

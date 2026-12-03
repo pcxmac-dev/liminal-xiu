@@ -1,8 +1,9 @@
 //! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
-//! snapshot's texture off-screen): a black background, the moving lines behind the text when the
-//! animation runs and the overlay's circle in the upper-left corner (their own pass, first:
-//! [`crate::backdrop`], [`crate::toggle`]), then in the text's pass the cursor and the underlines
-//! as solid boxes and every grapheme in its cells, through glyphon's atlas and pipeline.
+//! snapshot's texture off-screen): a black background, the background scheme chosen behind the
+//! text when the animation runs (xiu-scheme's host runs it, 0.22.5) and the overlay's circle in the
+//! upper-left corner over it (their own pass, first: [`crate::backdrop`], [`crate::toggle`]), then
+//! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
+//! through glyphon's atlas and pipeline.
 
 use glyphon::{
     Buffer, Cache, Color, ColorMode, ContentType, CustomGlyph, FontSystem, Metrics,
@@ -10,10 +11,10 @@ use glyphon::{
     Viewport, fontdb,
 };
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
-use xiu_core::mystify::{LINE_PX, Mystify, SEED};
 use xiu_core::overlay;
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
+use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
 use crate::backdrop::Backdrop;
 use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
@@ -34,6 +35,17 @@ pub fn line_colour(kind: LineKind) -> Rgb {
         LineKind::Input => (236, 236, 236),
         LineKind::Output => (196, 196, 196),
         LineKind::Error => (255, 138, 128),
+    }
+}
+
+/// Xiu's colours as a scheme is given them (0.22.5): the background, the colour of what commands
+/// print, and the banner's.
+pub fn theme() -> Theme {
+    let rgb = |(r, g, b): Rgb| [r, g, b];
+    Theme {
+        background: rgb(BACKGROUND),
+        text: rgb(line_colour(LineKind::Output)),
+        accent: rgb(line_colour(LineKind::Banner)),
     }
 }
 
@@ -197,7 +209,10 @@ pub struct Painter {
     empty: Buffer,
     scale: f64,
     drawn: Vec<CustomGlyph>,
-    mystify: Mystify,
+    /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
+    /// schemes ([`Painter::set_schemes`]).
+    host: Host,
+    /// Xiu's own shapes over the scheme: the overlay's circle.
     backdrop: Backdrop,
     prepared: PrepareCache,
 }
@@ -226,7 +241,16 @@ impl Painter {
             empty: Buffer::new_empty(Metrics::new(1.0, 1.0)),
             scale,
             drawn: Vec::new(),
-            mystify: Mystify::new(SEED),
+            host: Host::new(
+                &Gpu {
+                    device,
+                    queue,
+                    format,
+                },
+                Registry::new(),
+                SEED,
+                theme(),
+            ),
             backdrop: Backdrop::new(device, format),
             prepared: PrepareCache::default(),
         }
@@ -259,6 +283,27 @@ impl Painter {
         // the atlas holds the glyphs at the old size: a new one is drawn at the new size
         self.text = Text::new(device, queue, &self.cache, self.format);
         self.prepared.forget();
+    }
+
+    /// The schemes to draw behind the text (0.22.5): the registry's first is drawn from the next
+    /// frame on, made with Xiu's seed in its colours ([`theme`]).
+    pub fn set_schemes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, schemes: Registry) {
+        let gpu = Gpu {
+            device,
+            queue,
+            format: self.format,
+        };
+        self.host = Host::new(&gpu, schemes, SEED, theme());
+    }
+
+    /// Draws the scheme called `name` from the next frame on; whether there is one by that name.
+    pub fn set_scheme(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, name: &str) -> bool {
+        let gpu = Gpu {
+            device,
+            queue,
+            format: self.format,
+        };
+        self.host.select(&gpu, name)
     }
 
     /// Lays `view` out and prepares glyphon's text for it (the atlas and the vertex buffer).
@@ -337,11 +382,19 @@ impl Painter {
         animation: Option<f64>,
         overlay: bool,
     ) -> bool {
-        let lines = match animation {
-            Some(t) => self.mystify.frame(t, size),
-            None => Vec::new(),
+        // the scheme moved on to the animation's time and its buffers written (while the
+        // animation is off nothing is moved or drawn: it waits where it is)
+        let gpu = Gpu {
+            device,
+            queue,
+            format: self.format,
         };
-        let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
+        let surface = xiu_scheme::Viewport {
+            size,
+            scale: self.scale,
+        };
+        self.host.frame(&gpu, surface, animation);
+        // the overlay's circle, drawn over the scheme in the same pass
         let circle = toggle::triangles(
             overlay::circle(self.scale),
             overlay,
@@ -349,8 +402,7 @@ impl Painter {
             size,
             self.backdrop.srgb(),
         );
-        self.backdrop
-            .prepare(device, queue, &lines, width, size, &circle);
+        self.backdrop.prepare(device, queue, &circle);
         let mut cache = std::mem::take(&mut self.prepared);
         let changed = cache.frame(view, size, self.scale, || {
             self.prepare(device, queue, size, view)
@@ -360,7 +412,7 @@ impl Painter {
             label: Some("liminal-xiu frame"),
         });
         {
-            // the background pass: cleared, and the moving lines on it
+            // the background pass: cleared, the scheme drawn on it, then the overlay's circle
             let (r, g, b) = BACKGROUND;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("the background"),
@@ -380,6 +432,7 @@ impl Painter {
                 })],
                 ..Default::default()
             });
+            self.host.draw(&mut pass);
             self.backdrop.draw(&mut pass);
         }
         {
@@ -566,6 +619,14 @@ mod tests {
         assert!(frame(&mut cache, false));
         assert!(!frame(&mut cache, false));
         assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn a_scheme_is_given_xius_own_colours() {
+        let t = theme();
+        assert_eq!(t.background, [0, 0, 0]);
+        assert_eq!(t.text, [196, 196, 196]);
+        assert_eq!(t.accent, [126, 200, 255]);
     }
 
     #[test]

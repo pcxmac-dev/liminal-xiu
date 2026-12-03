@@ -7,6 +7,11 @@
 //! Every frame clears the surface black and draws the shell's view on it ([`paint`]); a resize
 //! reconfigures the surface before the next frame, so nothing is stretched. The same painter
 //! draws a snapshot off-screen, without a window ([`snapshot`]).
+//!
+//! Behind the text, in the frame's first pass, the background scheme chosen is drawn (0.22.5):
+//! the app hands the renderer its schemes ([`Renderer::set_schemes`], an `xiu_scheme::Registry`),
+//! the shell chooses among them (`scheme set`: [`Renderer::set_scheme`]), and xiu-scheme's host
+//! runs the one chosen ([`paint`]).
 
 use std::fmt;
 
@@ -342,6 +347,18 @@ impl Renderer {
     /// The text at the monitor's new scale factor.
     pub fn set_scale(&mut self, scale: f64) {
         self.painter.set_scale(&self.device, &self.queue, scale);
+    }
+
+    /// The schemes to draw behind the text (0.22.5: the app's registry): its first is drawn from
+    /// the next frame on, until another is chosen.
+    pub fn set_schemes(&mut self, schemes: xiu_scheme::Registry) {
+        self.painter.set_schemes(&self.device, &self.queue, schemes);
+    }
+
+    /// Draws the scheme called `name` from the next frame on (the shell's `scheme set`); whether
+    /// there is one by that name. The one drawn already goes on as it is.
+    pub fn set_scheme(&mut self, name: &str) -> bool {
+        self.painter.set_scheme(&self.device, &self.queue, name)
     }
 
     /// Fits the surface to the window's new inner size (a minimised window, 0x0, is skipped),

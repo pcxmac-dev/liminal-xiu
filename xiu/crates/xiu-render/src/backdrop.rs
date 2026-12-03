@@ -1,10 +1,9 @@
-//! The lines behind the text ([`xiu_core::mystify`]): each one a thin quad (two triangles) built
-//! here on the CPU, in clip space, and drawn by a pipeline of its own in a pass before the text's,
-//! blended over the background. A few hundred vertices a frame, one buffer written and one draw;
-//! the overlay's circle ([`crate::toggle`]) is drawn in the same buffer, after the lines.
+//! Xiu's own shapes in the first pass, over the background scheme and under the text: triangles
+//! built on the CPU in clip space, each vertex with its colour, drawn by a pipeline of its own,
+//! blended over what the scheme drew. One buffer written and one draw: the overlay's circle
+//! ([`crate::toggle`]). Until 0.22.5 it drew Mystify's lines too (they moved to plugin-xiu-demos).
 
 use wgpu::util::DeviceExt;
-use xiu_core::mystify::Segment;
 
 /// A vertex: its place in clip space and its colour (RGBA, not premultiplied).
 pub const VERTEX_FLOATS: usize = 6;
@@ -29,44 +28,6 @@ fn fs(input: Out) -> @location(0) vec4<f32> {
     return input.colour;
 }
 ";
-
-/// The triangles for `segments` on a surface of `size` pixels, each line `width` pixels wide:
-/// six vertices a line (x, y in clip space, then r, g, b, a), a line of no length skipped. On an
-/// sRGB target the colours are given in linear light, so they show as on any other.
-pub fn triangles(segments: &[Segment], width: f32, size: (u32, u32), srgb: bool) -> Vec<f32> {
-    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
-    let half = width.max(1.0) / 2.0;
-    let clip = |x: f32, y: f32| [x / w * 2.0 - 1.0, 1.0 - y / h * 2.0];
-    let mut out = Vec::with_capacity(segments.len() * 6 * VERTEX_FLOATS);
-    for s in segments {
-        let (dx, dy) = (s.to.0 - s.from.0, s.to.1 - s.from.1);
-        let length = (dx * dx + dy * dy).sqrt();
-        if length < f32::EPSILON {
-            continue;
-        }
-        // across the line, half its width each way (pixel centres: +0.5)
-        let (nx, ny) = (-dy / length * half, dx / length * half);
-        let (ax, ay) = (s.from.0 + 0.5, s.from.1 + 0.5);
-        let (bx, by) = (s.to.0 + 0.5, s.to.1 + 0.5);
-        let corners = [
-            clip(ax + nx, ay + ny),
-            clip(ax - nx, ay - ny),
-            clip(bx + nx, by + ny),
-            clip(bx - nx, by - ny),
-        ];
-        let [r, g, b, a] = s.rgba;
-        let rgba = if srgb {
-            [linear(r), linear(g), linear(b), a]
-        } else {
-            [r, g, b, a]
-        };
-        for i in [0, 1, 2, 2, 1, 3] {
-            out.extend_from_slice(&corners[i]);
-            out.extend_from_slice(&rgba);
-        }
-    }
-    out
-}
 
 /// An sRGB-encoded channel in linear light.
 pub(crate) fn linear(c: f32) -> f32 {
@@ -149,26 +110,16 @@ impl Backdrop {
         self.srgb
     }
 
-    /// Puts `segments`' triangles in the buffer, then `after` (more triangles in the same vertex
-    /// format: the overlay's circle), a larger buffer made when they outgrow it.
-    pub fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        segments: &[Segment],
-        width: f32,
-        size: (u32, u32),
-        after: &[f32],
-    ) {
-        let mut floats = triangles(segments, width, size, self.srgb);
-        floats.extend_from_slice(after);
+    /// Puts `floats` in the buffer (triangles of [`VERTEX_FLOATS`] a vertex: the overlay's circle),
+    /// a larger buffer made when they outgrow it.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, floats: &[f32]) {
         self.vertices = (floats.len() / VERTEX_FLOATS) as u32;
         if floats.is_empty() {
             return;
         }
         let bytes = (floats.len() * 4) as u64;
         if bytes > self.buffer.size() {
-            self.buffer = Self::buffer(device, &floats);
+            self.buffer = Self::buffer(device, floats);
         } else {
             let data: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
             queue.write_buffer(&self.buffer, 0, &data);
@@ -190,38 +141,10 @@ impl Backdrop {
 mod tests {
     use super::*;
 
-    fn seg(from: (f32, f32), to: (f32, f32)) -> Segment {
-        Segment {
-            from,
-            to,
-            rgba: [0.5, 0.25, 0.125, 0.5],
-        }
-    }
-
     #[test]
-    fn a_line_is_two_triangles_across_its_width_in_clip_space() {
-        // a horizontal line along the middle of a 100x100 surface, 2 px wide
-        let v = triangles(&[seg((10.0, 49.5), (89.0, 49.5))], 2.0, (100, 100), false);
-        assert_eq!(v.len(), 6 * VERTEX_FLOATS);
-        let points: Vec<(f32, f32)> = v
-            .chunks(VERTEX_FLOATS)
-            .map(|c| (c[0] * 50.0 + 50.0, 50.0 - c[1] * 50.0))
-            .collect();
-        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
-        // back in pixels: from x 10.5 to 89.5, y 1 px either side of 50
-        assert!(points.iter().all(|p| close(p.0, 10.5) || close(p.0, 89.5)));
-        assert!(points.iter().all(|p| close(p.1, 49.0) || close(p.1, 51.0)));
-        assert!(
-            v.chunks(VERTEX_FLOATS)
-                .all(|c| c[2..] == [0.5, 0.25, 0.125, 0.5])
-        );
-    }
-
-    #[test]
-    fn a_line_of_no_length_draws_nothing_and_srgb_gets_linear_colours() {
-        assert!(triangles(&[seg((5.0, 5.0), (5.0, 5.0))], 1.5, (10, 10), false).is_empty());
-        let v = triangles(&[seg((0.0, 0.0), (9.0, 9.0))], 1.5, (10, 10), true);
-        assert!((v[2] - linear(0.5)).abs() < 1e-6 && v[2] < 0.5);
-        assert_eq!(v[5], 0.5, "alpha is not converted");
+    fn an_srgb_channel_is_given_in_linear_light() {
+        assert_eq!(linear(0.0), 0.0);
+        assert_eq!(linear(1.0), 1.0);
+        assert!((linear(0.5) - 0.214_041_14).abs() < 1e-6);
     }
 }

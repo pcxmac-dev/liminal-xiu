@@ -2972,7 +2972,9 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "xiu-core",
+ "xiu-demos",
  "xiu-render",
+ "xiu-scheme",
 ]
 
 [[package]]
@@ -2986,6 +2988,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-demos"
+version = "0.1.0"
+source = "git+https://github.com/pcxmac-dev/plugin-xiu-demos?rev=03dbb3cfc66f5108039d365daaab073b1aa2c52a#03dbb3cfc66f5108039d365daaab073b1aa2c52a"
+dependencies = [
+ "log",
+ "wgpu",
+ "xiu-scheme",
+]
+
+[[package]]
 name = "xiu-render"
 version = "0.22.5"
 dependencies = [
@@ -2996,6 +3008,15 @@ dependencies = [
  "web-sys",
  "wgpu",
  "xiu-core",
+ "xiu-scheme",
+]
+
+[[package]]
+name = "xiu-scheme"
+version = "0.22.5"
+dependencies = [
+ "log",
+ "wgpu",
 ]
 
 [[package]]

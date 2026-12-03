@@ -19,6 +19,9 @@ probe = []
 [dependencies]
 xiu-core.workspace = true
 xiu-render.workspace = true
+# the schemes this Xiu draws behind its text (src/schemes.rs, 0.22.5): plugin-xiu-demos's, in xiu-scheme's registry
+xiu-scheme.workspace = true
+xiu-demos.workspace = true
 log.workspace = true
 winit.workspace = true
 

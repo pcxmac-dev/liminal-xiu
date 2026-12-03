@@ -17,6 +17,56 @@ alike:
   margins (35, 70); the circle's pixels in native snapshots at scales 1 and 2, hidden and shown. Putting the centre back
   at 10 from the top fails the tests.
 
+Also in 0.22.5 (branch xiu-demos, merged in 0.22.6 with the circle above):
+
+Background schemes, selectable in the shell (the user, 2026-12-03: "lets create a plugin called demos for the terminal,
+and they will be different render schemes, that are selectable"), and the first of them, `mystify`, now Mystify's lines
+with a stitched soccer ball bouncing in a box behind the window ("a 3d ball bouncing against a cube who is bounded by
+the window, show an slight impact grid effect when bouncing, make the ball look like a soccer ball, with good detail,
+to include the texture a physical ball has as it works away from the seams it was stiched with"). Two commits: the
+interface first (`xiu-scheme`, which plugin-xiu-demos 0.1.0 builds against), then Xiu drawing through it.
+- **`xiu-scheme`** (xiu/crates/xiu-scheme): what a scheme implements (`Scheme`: name and description; `init` with the
+  device, the queue, the target's format and Xiu's colours; `resize`; `update(dt)`; `prepare`; `draw` into the frame's
+  first pass, before the text; `event`, for the pointer later), the `Registry` of the schemes compiled in (the first is
+  the default), the `Host` that runs the one chosen, and `Rng` (splitmix64, Mystify's generator: a scheme's state is a
+  function of its seed and its steps, natively and in wasm32). The host's clock catches a scheme up to the first
+  frame's time (a snapshot's `--time T` is T seconds of motion), then moves it on by no more than 0.1 s a frame, so a
+  hidden window, a background tab or `mystify off` pauses the scene instead of making it jump.
+- **plugin-xiu-demos** (pcxmac-dev/plugin-xiu-demos, its own repository): xiu-app depends on it at a commit, by git;
+  `xiu/Cargo.toml` patches its xiu-scheme (named by a commit of this repository) to the workspace's own crate, so the
+  build holds one copy of the trait (the plug-in's DESIGN.md: why, the order of pushes, what changes in both when the
+  trait does). Its `mystify`: the lines as before (moved there from `xiu_core::mystify` and `xiu_render::backdrop`,
+  compared with this code's numbers), a box whose front face is the window, a Telstar ball drawn per pixel (exact
+  spherical panels, seams in darkened grooves crossed by stitches, pillowed panels, pebbled grain away from the seams,
+  key, fill and rim lights), perfectly elastic bounces found exactly at any frame rate with the spin taken from each
+  touch, and a ring rippling a fine grid on each face hit, drawn back to front with no depth buffer, within WebGL2's
+  limits. At 3840x2160 a frame of it takes 0.13 ms against 0.065 ms for one that only clears (Vulkan, an RTX 5090
+  Laptop GPU).
+- **plugin-xiu-demos 0.1.0, round two** (a third commit: `rev` moved to the plug-in's one squashed commit, its history
+  never pushed; the user, with a reference picture: "it should show the padding on the ball, so when it renders its
+  not perfectly round, its padded, look for the divots around the stitching", "yes please use real geometry, not just a
+  texture", and "the cube that the ball is in is invisible, except on impact the lines that build up the cube are
+  brightened, and the brightness is equivalent to the shape a drop of water makes as it impacts"): the ball is
+  ray-marched real geometry (pillowed panels, seams in grooves with the stitches in them, a scalloped outline, glossy),
+  bouncing at its padded outer radius; the cube draws no edges, its faces' grid of lines (a quarter of the ball's
+  diameter apart) lights up only in water-drop waves running out three or four ball diameters from each hit, gone in
+  about 1.5 s; the ball is dimmed to 0.55 while text is shown over it (`xiu_demos::set_text_shown`, which an Xiu with
+  the overlay calls; this one always shows its text); a GPU that refuses the scheme's pipelines leaves it drawing
+  nothing; the plug-in is 0BSD. At 3840x2160 the scheme costs about 0.2 ms a frame more than a clear with Vulkan,
+  0.9 ms with OpenGL.
+- **Xiu draws through it**: the painter holds the host (xiu-render's `backdrop.rs` is gone, `xiu_core::mystify` keeps
+  only the animation's switches); `xiu-app`'s `src/schemes.rs` names the plug-ins; the window and the page hand the
+  registry to the renderer (`Renderer::set_schemes`) and its names to the shell, and draw the scheme the shell has
+  chosen from the next frame on (`Renderer::set_scheme`). A snapshot has the same schemes, and a typed `scheme set`
+  chooses its picture's.
+- **The shell's `scheme`**: `scheme` names the scheme drawn, `scheme list` lists them (the one drawn marked),
+  `scheme set NAME` draws another for the session (the name as listed, any case; nothing is kept). While the
+  animation is off it says so. `help` and `--help` list it; `mystify` is "the animation behind the text" now.
+- Checked: 197 Rust tests (12 of them xiu-scheme's), clippy native and wasm32 with `-D warnings`, `cargo check` for
+  wasm32, the login's pytest; a snapshot drawn off-screen at 1280x720 with the commands typed, and `--bench` at
+  3840x2160: 0.67 ms a frame on average with the scheme against 0.62 ms with `--no-animation` (Vulkan; 1.9% of one
+  core against 0.6%), 1.63 ms against 0.76 ms with OpenGL. Not checked: a window on a screen, a browser.
+
 ## 0.22.4 (2026-12-03)
 
 The user's ask: "in the upper left hand corner of xiu, have a circle that can be clicked, that enables and disables the

@@ -56,7 +56,7 @@ pub fn help_text(version: &str) -> String {
 
 Usage:
   liminal-xiu                open the window
-  liminal-xiu --no-animation open it without the lines moving behind the text
+  liminal-xiu --no-animation open it without the scheme moving behind the text
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
@@ -72,7 +72,7 @@ Usage:
                              character typed six times a second: drawn with --overlay), and print
                              what they cost
 
-The shell's commands: help, clear, echo, backend, version, whoami, mystify, overlay, exit.
+The shell's commands: help, clear, echo, backend, version, whoami, scheme, mystify, overlay, exit.
 The red circle in the upper-left corner hides the shell's text and the grey one shows it (click
 or tap it, or press Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed
 reaches the shell.
@@ -233,7 +233,7 @@ mod tests {
         assert!(help.starts_with("liminal-xiu 0.22.0"));
         assert!(help.contains("--snapshot FILE.png [--size WxH]"));
         assert!(help.contains("--no-animation") && help.contains("--time T"));
-        assert!(help.contains("mystify"));
+        assert!(help.contains("mystify") && help.contains("scheme"));
         assert!(help.contains("[--overlay]") && help.contains("Xiu starts with it hidden"));
     }
 
