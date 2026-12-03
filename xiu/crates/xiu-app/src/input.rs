@@ -343,14 +343,17 @@ mod tests {
         assert_eq!(pointer(&mut t, &WindowEvent::Focused(true)), None);
     }
 
+    /// A shell with its text shown, as after a click on the circle (it starts hidden).
     fn shell() -> Shell {
-        Shell::new(ShellInfo {
+        let mut s = Shell::new(ShellInfo {
             version: "0.22.0".into(),
             renderer: "Vulkan".into(),
             adapter: String::new(),
             account: "me".into(),
             platform: Platform::Native,
-        })
+        });
+        s.set_overlay(true);
+        s
     }
 
     fn none() -> ModifiersState {

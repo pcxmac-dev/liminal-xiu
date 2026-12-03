@@ -3,24 +3,35 @@
 ## 0.22.4 (2026-12-03)
 
 The user's ask: "in the upper left hand corner of xiu, have a circle that can be clicked, that enables and disables the
-terminal overlay". Natively and in a browser alike:
-- **The circle** (`xiu_core::overlay`, drawn by `xiu_render::toggle`): 28 logical px across, 6 px from the top and left
-  edges (lined up with the text's margin), scaled by the monitor's scale or the page's devicePixelRatio, always drawn,
-  in the banner's blue: a filled disc while the shell's text is shown, a ring (2 px) while it is hidden. It is tessellated
-  on the CPU into the backdrop's own vertex buffer and pass (after the moving lines), its edges anti-aliased by a band
-  one pixel wide whose alpha falls to 0. The text's first row now starts below it (`xiu_core::grid::margins`: the top
-  margin is 40 px at scale 1 instead of 6), so no text is ever drawn under it, scrolled or not.
+terminal overlay"; then, with a macOS Finder window as the reference: "its the red button, don't worry about animation,
+the circle will be 50% closer to the corner also" and "start terminal with overlay disabled by default". Natively and
+in a browser alike:
+- **Hidden at start** (`xiu_core::overlay::SHOWN_AT_START`): Xiu opens with the terminal overlay off, the grey circle
+  and the backdrop alone. The shell starts all the same, so the circle (or the shortcut) shows its banner and prompt as
+  they are. Until then nothing typed reaches it (below): natively the input method is off from the window's first
+  frame, and in a browser Xiu's textarea is read-only from the start. A reload or a restart starts hidden again.
+- **The circle** (`xiu_core::overlay`, drawn by `xiu_render::toggle`): macOS's red close button, a disc 12 logical px
+  across with its centre 10 px from the top and 10 px from the left of Xiu's surface (the reference's 20, half as far
+  from the corner), scaled by the monitor's scale or the page's devicePixelRatio, always drawn. Red while the shell's
+  text is shown (fill #FF5F57, a rim of #E0443E one logical px wide), the same circle in grey while it is hidden (fill
+  #D0D0D0, rim #B8B8B8, as macOS draws an inactive window's buttons). No glyph, no animation, no change under the
+  pointer. It is tessellated on the CPU into the backdrop's own vertex buffer and pass (after the moving lines), its
+  edge anti-aliased by a band one pixel wide whose alpha falls to 0. The text's first row starts below the circle's
+  target and a 6 px gap (`xiu_core::grid::margins`: the top margin is 31 px at scale 1 instead of 6; 62 at scale 2),
+  so no text is ever drawn under the circle or where a click on it lands, scrolled or not.
 - **Clicked or tapped, it shows or hides the terminal overlay**: the banner, the prompt, the scrollback and the cursor
-  (`Shell::view` is empty while it is hidden); the animation behind stays. A click toggles when the main button is pressed
-  and released on the circle (a press that slides off does nothing; another button is not the circle's); a tap likewise
-  for one finger, with 6 px more room past its edge. A click elsewhere is not the circle's: the shell keeps its focus as
-  before. Over the circle the pointer is a hand (winit's cursor natively; in a browser winit sets the canvas's CSS
-  cursor from Rust).
+  (`Shell::view` is empty while it is hidden); the animation behind stays. The click and touch target is an invisible
+  square 30 logical px across centred on the circle, clamped to the surface (from its corner to 25,25 at scale 1). A
+  click toggles when the main button is pressed and released on it (a press that slides off does nothing; another
+  button is not the circle's); a tap likewise, one finger at a time. A click elsewhere is not the circle's: the shell
+  keeps its focus as before. Over the target the pointer is a hand (winit's cursor natively; in a browser winit sets
+  the canvas's CSS cursor from Rust).
 - **From the keyboard**: Ctrl+Shift+` (by the physical key left of 1, `KeyboardEvent.code` "Backquote", so whatever
   the layout puts there; a key held does not flicker it; a key an input method has is never it, natively (winit's
   Process key) as in a browser (keyCode 229, "Process"), so on a Japanese keyboard, where that key is 半角/全角, the
-  circle or the command do it), and the shell's `overlay` command: `overlay on`, `overlay off`, `overlay toggle`, or
-  alone to switch it (`help` lists it). Nothing at the prompt uses Ctrl+Shift, and no browser takes the shortcut. In a
+  circle does it), and, while the text is shown, the shell's `overlay` command: `overlay off`, `overlay toggle`, or
+  alone to switch it (`overlay on` is taken too, but cannot be typed while hidden: the circle and the shortcut are the
+  ways back; `help` lists it). Nothing at the prompt uses Ctrl+Shift, and no browser takes the shortcut. In a
   browser it comes through Xiu's textarea (`Typed::ToggleOverlay`, in its place among what was typed); a click or a tap
   on the circle is put behind what the textarea queued too (below).
 - **Nothing typed while hidden**: the shell takes no key, text, paste, composition or wheel while its text is hidden
@@ -45,13 +56,20 @@ terminal overlay". Natively and in a browser alike:
   - `overlay::Outcome` no longer has `taken`, which nothing read; `Toggle::held` says whether a press or a finger that
     began on the circle is held.
   - The check probe's JSON lost a run of spaces from a joined line.
-- The state is the window's (or the page's) own and is not kept: the next start, or a reload, shows the text.
-- `liminal-xiu --snapshot` draws the circle too, and a typed `overlay off` draws the ring and no text.
-- Tested natively: the circle's place and the text's top at scales 1 to 3, hits inside and outside it, clicks, slides,
-  taps, a second finger, a cancelled touch, the hover, the shortcut (natively and from the textarea's keydown), keys,
-  pastes, a composition and the wheel while hidden, and the shell restored; the circle's triangles (opaque inside, clear
-  past the edge, the ring's hole clear). The wasm build was checked in headless Edge with no port (the circle's pixels,
-  a click hiding the text, typing while hidden changing nothing, a second click restoring the line, the shortcut).
+- The state is the window's (or the page's) own and is not kept: the next start, or a reload, starts hidden again.
+- `liminal-xiu --snapshot` draws the circle too, and starts hidden as Xiu does (the grey circle, nothing typed reaching
+  the shell); `--overlay` shows the text first, as a click on the circle does (the red circle; `--bench` types only
+  then), and a typed `overlay off` hides it again.
+- Tested natively: a new shell hidden (and nothing typed, pasted, composed or scrolled reaching it, `overlay on`
+  included, until it is shown), the circle's size and place and the target's square at scales 1 to 3, the text's top
+  (31 at scale 1), hits inside and outside the target, clicks, slides, taps, a second finger, a cancelled touch, the
+  hover, the shortcut (natively and from the textarea's keydown), keys, pastes, a composition and the wheel while
+  hidden, and the shell restored; the circle's colours and triangles (the fill inside the rim, the rim outside it,
+  opaque inside the edge, clear past it). The wasm build was checked in headless Edge with no port at device scales 1
+  and 2 (the grey circle and no text at start, typing then changing nothing, a click showing the banner and prompt,
+  the red circle's pixels, a click hiding the text again, the shortcut, the command, a tap, a reload starting hidden),
+  and `liminal-xiu --snapshot` at scales 1 and 2, hidden and shown, the circle's centre and rim pixels read against the
+  colours above.
 
 ## 0.22.3 (2026-12-02)
 

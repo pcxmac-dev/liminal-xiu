@@ -16,8 +16,10 @@ html, body {
 
 /* Xiu's own textarea (0.22.1): it holds the keyboard's focus and takes typed text, pastes and an input method's
    composition for the shell; nothing of it is shown (Xiu draws the text), and Rust puts it at the cursor so an input
-   method's candidates open there */
+   method's candidates open there. It takes no click or tap (0.22.4): it starts in the corner, where the overlay's
+   circle is, and a click or a tap there is the circle's, the canvas's */
 .xiu-input {
+  pointer-events: none;
   position: fixed;
   left: 0;
   top: 0;

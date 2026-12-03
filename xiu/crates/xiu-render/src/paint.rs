@@ -324,7 +324,7 @@ impl Painter {
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
     /// behind it the animation as it is `animation` seconds in, or none, and the overlay's circle
-    /// (filled when `overlay`, the shell's text shown; else a ring). Whether the text was
+    /// (red when `overlay`, the shell's text shown; else grey). Whether the text was
     /// prepared for it (false: the text prepared before was drawn again).
     #[allow(clippy::too_many_arguments)]
     pub fn paint(

@@ -153,7 +153,8 @@ pub struct Shell {
     animation: bool,
     /// Whether the shell's text is shown (0.22.4: the overlay; the circle, its shortcut or the
     /// `overlay` command switch it). While it is hidden nothing reaches the shell: no key, no
-    /// text, no composition, no scroll; shown again it is as it was.
+    /// text, no composition, no scroll; shown again it is as it was. Hidden at start
+    /// ([`crate::overlay::SHOWN_AT_START`]): the circle or the shortcut shows it.
     overlay: bool,
     /// Counts each change to the scrollback, and to the prompt's line (its text, cursor,
     /// composition, or the session closing): the rows wrapped for each are kept until it moves.
@@ -179,7 +180,8 @@ struct Rows {
 }
 
 impl Shell {
-    /// A shell showing its banner and a prompt.
+    /// A shell with its banner and a prompt, its text hidden until the overlay is shown
+    /// ([`crate::overlay::SHOWN_AT_START`]).
     pub fn new(info: ShellInfo) -> Self {
         let mut shell = Shell {
             lines: VecDeque::new(),
@@ -190,7 +192,7 @@ impl Shell {
             grid: (80, 24),
             closed: false,
             animation: true,
-            overlay: true,
+            overlay: crate::overlay::SHOWN_AT_START,
             scrollback_changes: 0,
             input_changes: 0,
             full_said: false,
@@ -777,7 +779,7 @@ pub fn commands(platform: Platform) -> [(&'static str, &'static str); 9] {
         ),
         (
             "overlay",
-            "this text: on, off, or toggle (also the circle, top left, or Ctrl+Shift+`)",
+            "this text: off, on, or toggle (also the circle, top left, or Ctrl+Shift+`)",
         ),
         ("exit", exit),
     ]
@@ -813,8 +815,10 @@ mod tests {
         }
     }
 
+    /// A shell with its text shown, as after a click on the circle.
     fn shell() -> Shell {
         let mut s = Shell::new(info(Platform::Native));
+        s.set_overlay(true);
         s.resize(40, 10);
         s
     }
@@ -1158,6 +1162,7 @@ mod tests {
             account: "browser".into(),
             ..info(Platform::Browser)
         });
+        web.set_overlay(true);
         type_line(&mut web, "backend");
         type_line(&mut web, "whoami");
         assert_eq!(outputs(&web)[1..], ["WebGL", "browser"]);
@@ -1212,6 +1217,7 @@ mod tests {
     #[test]
     fn exit_in_a_browser_closes_the_session_and_the_page_stays() {
         let mut s = Shell::new(info(Platform::Browser));
+        s.set_overlay(true);
         s.resize(80, 10);
         assert_eq!(type_line(&mut s, "  exit  "), Effect::Redraw);
         assert!(s.is_closed());
@@ -1228,6 +1234,43 @@ mod tests {
         assert_eq!(s.key(Key::Text("x".into())), Effect::None);
         assert_eq!(s.key(Key::Enter), Effect::None);
         assert_eq!(s.set_preedit("修"), Effect::None);
+    }
+
+    #[test]
+    fn a_new_shell_starts_with_its_text_hidden_and_nothing_typed_reaches_it_until_shown() {
+        for platform in [Platform::Native, Platform::Browser] {
+            let mut s = Shell::new(info(platform));
+            s.resize(40, 10);
+            assert!(!s.overlay(), "{platform:?}");
+            let hidden = s.view();
+            assert!(hidden.rows.is_empty() && hidden.cursor.is_none());
+            // typed, pasted, composed, scrolled, and `overlay on` itself: nothing of it arrives
+            assert_eq!(type_line(&mut s, "overlay on"), Effect::None);
+            assert_eq!(
+                s.paste(
+                    "echo pasted
+"
+                ),
+                Effect::None
+            );
+            assert_eq!(s.set_preedit("修"), Effect::None);
+            assert_eq!(s.scroll_by(-3), Effect::None);
+            assert!(!s.overlay() && s.input() == ("", 0));
+            // the circle (or the shortcut) shows the banner and the prompt as they are
+            assert_eq!(s.toggle_overlay(), Effect::Redraw);
+            let shown = s.view();
+            assert!(shown.rows[0].text.starts_with("Liminal 修 0.22.0"));
+            assert_eq!(shown.rows.last().unwrap().text, PROMPT);
+            assert!(shown.cursor.is_some());
+            let mut fresh = Shell::new(info(platform));
+            fresh.resize(40, 10);
+            fresh.set_overlay(true);
+            assert_eq!(
+                shown,
+                fresh.view(),
+                "{platform:?}: as if nothing had been typed"
+            );
+        }
     }
 
     #[test]

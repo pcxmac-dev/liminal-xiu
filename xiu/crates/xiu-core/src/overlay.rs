@@ -1,36 +1,46 @@
 //! The circle in the upper-left corner of Xiu's surface (0.22.4): clicked, tapped, or reached by
 //! its shortcut, it shows or hides the terminal overlay, the shell's text layer (the banner, the
 //! prompt, what commands printed, the cursor); the animation behind it stays. It is always drawn,
-//! filled while the overlay is shown and a ring while it is hidden (xiu-render's `toggle`).
+//! as macOS draws a window's red close button: red while the overlay is shown, grey while it is
+//! hidden (xiu-render's `toggle`). The overlay starts hidden ([`SHOWN_AT_START`]).
 //!
 //! Everything here is plain Rust, the same natively and in a browser, and tested without either:
-//! where the circle is at a scale ([`circle`]), how far down the text starts so nothing is drawn
-//! under it ([`text_top_px`]), whether a point is on it ([`Circle::hit`]), and what the pointer
-//! (a mouse, a pen, a finger) does to it ([`Toggle`]). The overlay's state, and the gate that
-//! keeps keys from the shell while it is hidden, are the shell's (`Shell::overlay`).
+//! where the circle is at a scale ([`circle`]), the invisible square around it that a click or a
+//! tap hits ([`Circle::hit`]), how far down the text starts so nothing is drawn under either
+//! ([`text_top_px`]), and what the pointer (a mouse, a pen, a finger) does to it ([`Toggle`]).
+//! The overlay's state, and the gate that keeps keys from the shell while it is hidden, are the
+//! shell's (`Shell::overlay`).
 //!
-//! The state is per window (or page): it is not kept for the next run.
+//! The state is per window (or page): it is not kept for the next run, and each run (a reload, a
+//! restart) starts hidden again.
 
-/// The circle's diameter at scale 1, in pixels (logical pixels: CSS pixels in a browser).
-pub const DIAMETER_PX: f64 = 28.0;
+/// Whether the shell's text is shown when Xiu starts (the user, 2026-12-03: "start terminal with
+/// overlay disabled by default"): no, natively and in a browser. The shell starts all the same,
+/// so the circle (or its shortcut) shows its banner and prompt as they are.
+pub const SHOWN_AT_START: bool = false;
 
-/// Its distance from the surface's top and left edges at scale 1: the text's own margin, so its
-/// left edge lines up with the text's.
-pub const EDGE_PX: f64 = 6.0;
+/// The circle's diameter at scale 1, in pixels (logical pixels: CSS pixels in a browser), as
+/// macOS's close button.
+pub const DIAMETER_PX: f64 = 12.0;
 
-/// The space between the circle's bottom and the text's first row at scale 1.
+/// How far the circle's centre is from the surface's top and from its left edge at scale 1: half
+/// the reference's 20 (the user: "50% closer to the corner").
+pub const CENTRE_PX: f64 = 10.0;
+
+/// The side of the invisible square, centred on the circle, that a click or a tap hits, at scale
+/// 1 (clamped to the surface: from its top-left corner to 25,25). A 12 px circle is a small
+/// target; the square is a finger's.
+pub const TARGET_PX: f64 = 30.0;
+
+/// The space between the target's bottom edge and the text's first row at scale 1.
 pub const GAP_PX: f64 = 6.0;
-
-/// How far past its edge a finger still hits it, at scale 1: a 28 px circle is a small target
-/// for a finger, so a touch has 40 px across (the band reserved above the text).
-pub const TOUCH_SLOP_PX: f64 = 6.0;
 
 /// The shortcut that shows or hides the overlay: Ctrl+Shift and the key left of 1 (its physical
 /// key, `KeyboardEvent.code` "Backquote": ` on a US keyboard, wherever a layout puts its own
 /// letter there). Nothing at the prompt uses Ctrl+Shift, and no browser takes this one. A key an
 /// input method has is never the shortcut (natively and in a browser alike). On a Japanese (JIS)
 /// keyboard that key is 半角/全角, which switches the input method itself, so there the shortcut
-/// may not reach Xiu: the circle and the `overlay` command still do.
+/// may not reach Xiu: the circle still does (and, while the text is shown, the `overlay` command).
 pub const SHORTCUT_CODE: &str = "Backquote";
 
 /// The shortcut as `help` names it.
@@ -45,36 +55,51 @@ fn scale_of(scale: f64) -> f64 {
     }
 }
 
-/// The circle, in physical pixels: its centre and radius.
+/// The circle, in physical pixels: its centre, its radius, and half the side of the square
+/// around it that a click or a tap hits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circle {
     pub x: f64,
     pub y: f64,
     pub r: f64,
+    pub half: f64,
 }
 
 impl Circle {
-    /// Whether the point (`x`, `y`), in physical pixels, is on the circle, or within `slop`
-    /// pixels past its edge.
-    pub fn hit(&self, x: f64, y: f64, slop: f64) -> bool {
-        let (dx, dy) = (x - self.x, y - self.y);
-        let reach = self.r + slop.max(0.0);
-        dx * dx + dy * dy <= reach * reach
+    /// The target square, clamped to the surface: (left, top, right, bottom), physical pixels.
+    pub fn target(&self) -> (f64, f64, f64, f64) {
+        (
+            (self.x - self.half).max(0.0),
+            (self.y - self.half).max(0.0),
+            self.x + self.half,
+            self.y + self.half,
+        )
+    }
+
+    /// Whether the point (`x`, `y`), in physical pixels, is in the target square (its edges
+    /// included); a point off the surface (a negative one) never is.
+    pub fn hit(&self, x: f64, y: f64) -> bool {
+        let (left, top, right, bottom) = self.target();
+        (left..=right).contains(&x) && (top..=bottom).contains(&y)
     }
 }
 
 /// The circle on a surface at `scale` (a monitor's scale factor, a browser's devicePixelRatio).
 pub fn circle(scale: f64) -> Circle {
     let s = scale_of(scale);
-    let r = DIAMETER_PX / 2.0 * s;
-    let at = EDGE_PX * s + r;
-    Circle { x: at, y: at, r }
+    Circle {
+        x: CENTRE_PX * s,
+        y: CENTRE_PX * s,
+        r: DIAMETER_PX / 2.0 * s,
+        half: TARGET_PX / 2.0 * s,
+    }
 }
 
-/// Where the text's first row starts at `scale`, in physical pixels: below the circle and its
-/// gap, so no text is ever drawn under the circle (also when the view is scrolled).
+/// Where the text's first row starts at `scale`, in physical pixels: below the circle's target
+/// square and a gap (31 at scale 1, 62 at 2), so no text is ever drawn under the circle or where
+/// a click on it lands (also when the view is scrolled).
 pub fn text_top_px(scale: f64) -> u32 {
-    ((EDGE_PX + DIAMETER_PX + GAP_PX) * scale_of(scale)).round() as u32
+    ((CENTRE_PX + TARGET_PX / 2.0 + GAP_PX) * scale_of(scale)).round() as u32
 }
 
 /// Whether a key pressed is the overlay's shortcut: the physical key `code` (KeyboardEvent.code,
@@ -88,8 +113,8 @@ pub fn is_shortcut(code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -
 pub struct Outcome {
     /// The overlay is to be shown or hidden (a click or a tap on the circle ended there).
     pub toggle: bool,
-    /// The pointer came onto the circle (true: show the hand) or left it (false: the default
-    /// pointer); none when that did not change.
+    /// The pointer came onto the circle's target (true: show the hand) or left it (false: the
+    /// default pointer); none when that did not change. The circle's drawing does not change.
     pub hover: Option<bool>,
 }
 
@@ -103,7 +128,8 @@ pub struct Follow {
 }
 
 impl Follow {
-    /// A gate set as for `shown` already (as the window or the textarea was made).
+    /// A gate set as for `shown` already (as the window or the textarea was made: for
+    /// [`SHOWN_AT_START`]).
     pub fn new(shown: bool) -> Self {
         Follow { applied: shown }
     }
@@ -118,11 +144,11 @@ impl Follow {
     }
 }
 
-/// The circle's pointer: where the mouse is, whether a press began on the circle, and the finger
-/// that touched it. A click toggles when the button is pressed and released on the circle (a
-/// press that slides off and is released elsewhere does nothing, as with any button); a tap
-/// likewise for one finger, with [`TOUCH_SLOP_PX`] more room. A press elsewhere is not the
-/// circle's: the window gives the shell its focus as before.
+/// The circle's pointer: where the mouse is, whether a press began on the circle's target, and
+/// the finger that touched it. A click toggles when the button is pressed and released on the
+/// target (a press that slides off and is released elsewhere does nothing, as with any button);
+/// a tap likewise, one finger at a time. A press elsewhere is not the circle's: the window gives
+/// the shell its focus as before.
 #[derive(Clone, Debug)]
 pub struct Toggle {
     scale: f64,
@@ -130,9 +156,9 @@ pub struct Toggle {
     /// after it left.
     at: Option<(f64, f64)>,
     hovering: bool,
-    /// A press of the main button began on the circle.
+    /// A press of the main button began on the target.
     armed: bool,
-    /// The finger whose touch began on the circle.
+    /// The finger whose touch began on the target.
     finger: Option<u64>,
 }
 
@@ -156,22 +182,22 @@ impl Toggle {
         circle(self.scale)
     }
 
-    /// Whether the mouse is over the circle now.
+    /// Whether the mouse is over the circle's target now.
     pub fn hovering(&self) -> bool {
         self.hovering
     }
 
-    /// Whether a press or a finger that began on the circle is held now (its release decides).
+    /// Whether a press or a finger that began on the target is held now (its release decides).
     pub fn held(&self) -> bool {
         self.armed || self.finger.is_some()
     }
 
-    fn on_circle(&self, (x, y): (f64, f64), slop_px: f64) -> bool {
-        self.circle().hit(x, y, slop_px * self.scale)
+    fn on_target(&self, (x, y): (f64, f64)) -> bool {
+        self.circle().hit(x, y)
     }
 
     fn hover_now(&mut self) -> Option<bool> {
-        let over = self.at.is_some_and(|at| self.on_circle(at, 0.0));
+        let over = self.at.is_some_and(|at| self.on_target(at));
         (over != self.hovering).then(|| {
             self.hovering = over;
             over
@@ -187,7 +213,7 @@ impl Toggle {
         }
     }
 
-    /// The mouse left the surface: a press that began on the circle is given up.
+    /// The mouse left the surface: a press that began on the target is given up.
     pub fn left(&mut self) -> Outcome {
         self.at = None;
         self.armed = false;
@@ -199,38 +225,38 @@ impl Toggle {
 
     /// The main button was pressed where the mouse is.
     pub fn pressed(&mut self) -> Outcome {
-        self.armed = self.at.is_some_and(|at| self.on_circle(at, 0.0));
+        self.armed = self.at.is_some_and(|at| self.on_target(at));
         Outcome::default()
     }
 
-    /// The main button was released where the mouse is: a press that began on the circle and
+    /// The main button was released where the mouse is: a press that began on the target and
     /// ends on it toggles.
     pub fn released(&mut self) -> Outcome {
         let began_here = std::mem::take(&mut self.armed);
-        let ends_here = self.at.is_some_and(|at| self.on_circle(at, 0.0));
+        let ends_here = self.at.is_some_and(|at| self.on_target(at));
         Outcome {
             toggle: began_here && ends_here,
             ..Outcome::default()
         }
     }
 
-    /// A finger touched the surface at (`x`, `y`): one that lands on the circle (or within its
-    /// slop) is followed, unless another finger is followed already.
+    /// A finger touched the surface at (`x`, `y`): one that lands on the target is followed,
+    /// unless another finger is followed already.
     pub fn touch_started(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
-        if self.finger.is_none() && self.on_circle((x, y), TOUCH_SLOP_PX) {
+        if self.finger.is_none() && self.on_target((x, y)) {
             self.finger = Some(finger);
         }
         Outcome::default()
     }
 
-    /// A finger was lifted at (`x`, `y`): the followed one lifted on the circle toggles.
+    /// A finger was lifted at (`x`, `y`): the followed one lifted on the target toggles.
     pub fn touch_ended(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
         if self.finger != Some(finger) {
             return Outcome::default();
         }
         self.finger = None;
         Outcome {
-            toggle: self.on_circle((x, y), TOUCH_SLOP_PX),
+            toggle: self.on_target((x, y)),
             ..Outcome::default()
         }
     }
@@ -252,35 +278,46 @@ mod tests {
     const SCALES: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 
     #[test]
-    fn the_circle_is_28_logical_pixels_across_6_from_the_corner_at_every_scale() {
+    fn the_circle_is_12_logical_pixels_across_its_centre_10_from_the_top_and_the_left() {
         for s in SCALES {
             let c = circle(s);
-            assert!((c.r * 2.0 - 28.0 * s).abs() < 1e-9, "{s}");
-            assert!((c.x - (6.0 + 14.0) * s).abs() < 1e-9, "{s}");
-            assert_eq!(c.x, c.y);
-            // the text starts below it and its gap
+            assert!((c.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s}");
+            assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}");
+            assert!((c.y - 10.0 * s).abs() < 1e-9, "{s}");
+            // the target: a 30 px square centred on it, clamped to the surface's corner
+            assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s}");
+            let (l, t, r, b) = c.target();
+            assert_eq!((l, t), (0.0, 0.0), "{s}");
+            assert!(
+                (r - 25.0 * s).abs() < 1e-9 && (b - 25.0 * s).abs() < 1e-9,
+                "{s}"
+            );
+            // the text starts below the target and a 6 px gap: never under either
             let top = f64::from(text_top_px(s));
-            assert!(top >= c.y + c.r + 5.0 * s, "{s}: {top}");
+            assert!(top >= b + 5.5 * s, "{s}: {top}");
+            assert!(top <= b + 6.5 * s, "{s}: {top}, no more room than the gap");
         }
-        assert_eq!(text_top_px(1.0), 40);
-        assert_eq!(text_top_px(2.0), 80);
-        assert_eq!(text_top_px(1.25), 50);
+        assert_eq!(text_top_px(1.0), 31);
+        assert_eq!(text_top_px(2.0), 62);
+        assert_eq!(text_top_px(1.25), 39);
         // a scale that is not a number is taken as 1
         assert_eq!(circle(f64::NAN), circle(1.0));
         assert_eq!(circle(0.0), circle(1.0));
-        assert_eq!(text_top_px(-2.0), 40);
+        assert_eq!(text_top_px(-2.0), 31);
     }
 
     #[test]
-    fn a_point_hits_the_circle_inside_its_edge_and_a_finger_a_little_past_it() {
-        let c = circle(1.0); // centre 20,20, radius 14
-        assert!(c.hit(20.0, 20.0, 0.0));
-        assert!(c.hit(34.0, 20.0, 0.0)); // on its edge
-        assert!(!c.hit(34.5, 20.0, 0.0));
-        // the corner of its square is not on the circle
-        assert!(!c.hit(7.0, 7.0, 0.0));
-        assert!(c.hit(39.9, 20.0, 6.0) && !c.hit(40.1, 20.0, 6.0));
-        assert!(!c.hit(20.0, 20.0 + 14.5, -3.0), "a negative slop is none");
+    fn a_point_hits_the_target_square_and_nothing_past_it() {
+        let c = circle(1.0); // centre 10,10, radius 6; the target 0,0 to 25,25
+        assert!(c.hit(10.0, 10.0));
+        assert!(c.hit(0.0, 0.0), "the surface's corner is the target's");
+        assert!(c.hit(25.0, 25.0) && c.hit(25.0, 0.0) && c.hit(0.0, 25.0));
+        // a square: its corner beyond the circle is still in it
+        assert!(c.hit(24.0, 24.0));
+        assert!(!c.hit(25.5, 10.0) && !c.hit(10.0, 25.5));
+        assert!(!c.hit(-0.5, 10.0) && !c.hit(10.0, -0.5), "off the surface");
+        let c2 = circle(2.0); // centre 20,20; the target to 50,50
+        assert!(c2.hit(50.0, 50.0) && !c2.hit(50.5, 20.0));
     }
 
     fn toggle_at(s: f64) -> Toggle {
@@ -288,26 +325,22 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_the_circle_toggles_at_every_scale_and_one_beside_it_does_not() {
+    fn a_click_on_the_target_toggles_at_every_scale_and_one_beside_it_does_not() {
         for s in SCALES {
             let c = circle(s);
             let mut t = toggle_at(s);
-            // in the middle, and just inside its edge on a diagonal
-            for (x, y) in [
-                (c.x, c.y),
-                (c.x + c.r * 0.7, c.y + c.r * 0.7),
-                (c.x - c.r + 0.5, c.y),
-            ] {
+            // on the circle, in the target's far corner, at the surface's corner
+            for (x, y) in [(c.x, c.y), (24.5 * s, 24.5 * s), (0.0, 0.0), (c.x, 1.0)] {
                 t.moved(x, y);
                 t.pressed();
                 assert!(t.held(), "{s} {x},{y}");
                 let up = t.released();
                 assert!(up.toggle && !t.held(), "{s} {x},{y}");
             }
-            // just past its edge, in its square's corner, on the text below, far away
+            // just past the target, on the text's first row, far away
             for (x, y) in [
-                (c.x + c.r + 1.0, c.y),
-                (c.x - c.r * 0.8, c.y - c.r * 0.8),
+                (25.0 * s + 1.0, c.y),
+                (c.x, 25.0 * s + 1.0),
                 (c.x, f64::from(text_top_px(s)) + 2.0),
                 (500.0 * s, 300.0 * s),
             ] {
@@ -320,14 +353,14 @@ mod tests {
     }
 
     #[test]
-    fn a_click_at_scale_1_s_place_misses_at_scale_2_where_the_circle_is_twice_as_far() {
-        // 36,36 is past the circle's edge at scale 1 (centre 20, radius 14) and inside it at 2
+    fn a_click_at_scale_1_s_place_misses_at_scale_1_and_hits_at_2_where_the_target_is_larger() {
+        // 40,40 is past the target at scale 1 (to 25) and inside it at 2 (to 50)
         let mut t = toggle_at(1.0);
-        t.moved(36.0, 36.0);
+        t.moved(40.0, 40.0);
         t.pressed();
         assert!(!t.released().toggle);
         t.set_scale(2.0);
-        t.moved(36.0, 36.0);
+        t.moved(40.0, 40.0);
         t.pressed();
         assert!(t.released().toggle);
     }
@@ -335,7 +368,7 @@ mod tests {
     #[test]
     fn a_press_that_slides_off_or_begins_elsewhere_does_not_toggle() {
         let mut t = toggle_at(1.0);
-        t.moved(20.0, 20.0);
+        t.moved(10.0, 10.0);
         t.pressed();
         assert!(t.held());
         t.moved(200.0, 200.0);
@@ -348,12 +381,12 @@ mod tests {
         t.moved(200.0, 200.0);
         t.pressed();
         assert!(!t.held());
-        t.moved(20.0, 20.0);
+        t.moved(10.0, 10.0);
         assert_eq!(t.released(), Outcome::default());
         // pressed on it, the mouse left the surface, came back and was released on it
         t.pressed();
         t.left();
-        t.moved(20.0, 20.0);
+        t.moved(10.0, 10.0);
         assert!(!t.released().toggle);
         // a press before the mouse ever moved is nowhere
         let mut fresh = toggle_at(1.0);
@@ -362,33 +395,33 @@ mod tests {
     }
 
     #[test]
-    fn the_pointer_shows_the_hand_over_the_circle_and_says_so_only_on_a_change() {
+    fn the_pointer_shows_the_hand_over_the_target_and_says_so_only_on_a_change() {
         let mut t = toggle_at(1.5);
         let c = t.circle();
         assert_eq!(t.moved(300.0, 300.0).hover, None);
         assert_eq!(t.moved(c.x, c.y).hover, Some(true));
         assert!(t.hovering());
         assert_eq!(t.moved(c.x + 1.0, c.y).hover, None);
-        assert_eq!(t.moved(c.x + c.r + 2.0, c.y).hover, Some(false));
+        // past the circle, still in the target: the hand stays
+        assert_eq!(t.moved(c.x + c.r + 2.0, c.y).hover, None);
+        assert_eq!(t.moved(c.x + c.half + 2.0, c.y).hover, Some(false));
         t.moved(c.x, c.y);
         assert_eq!(t.left().hover, Some(false));
         assert_eq!(t.left().hover, None);
-        // a smaller scale moves the circle away from where the mouse stays
-        t.moved(c.x, c.y);
+        // a smaller scale moves the target away from where the mouse stays
+        t.moved(30.0, 30.0);
+        assert!(t.hovering());
         t.set_scale(0.5);
-        assert_eq!(t.moved(c.x, c.y).hover, Some(false));
+        assert_eq!(t.moved(30.0, 30.0).hover, Some(false));
     }
 
     #[test]
-    fn a_tap_toggles_with_a_little_more_room_and_one_finger_at_a_time() {
+    fn a_tap_toggles_on_the_target_one_finger_at_a_time() {
         for s in SCALES {
             let c = circle(s);
             let mut t = toggle_at(s);
-            // just past the edge: a mouse misses, a finger hits
+            // past the circle's edge, in the target: a finger hits, as the mouse does
             let (x, y) = (c.x + c.r + 4.0 * s, c.y);
-            t.moved(x, y);
-            t.pressed();
-            assert!(!t.released().toggle, "{s}");
             t.touch_started(1, x, y);
             assert!(t.held(), "{s}");
             // a second finger on the circle is not followed: its lift does nothing
@@ -397,12 +430,12 @@ mod tests {
             assert!(t.held(), "{s}");
             assert!(t.touch_ended(1, c.x, c.y).toggle, "{s}");
             assert!(!t.held(), "{s}");
-            // a tap whose finger slid off
+            // a tap whose finger slid off the target
             t.touch_started(3, c.x, c.y);
-            let off = t.touch_ended(3, c.x + c.r + 10.0 * s, c.y);
+            let off = t.touch_ended(3, 25.0 * s + 2.0, c.y);
             assert!(!off.toggle && !t.held(), "{s}");
-            // a tap past the slop
-            t.touch_started(4, c.x + c.r + 7.0 * s, c.y);
+            // a tap past the target
+            t.touch_started(4, 25.0 * s + 2.0, c.y);
             assert!(!t.held(), "{s}");
             assert!(!t.touch_ended(4, c.x, c.y).toggle, "{s}");
         }
@@ -411,24 +444,24 @@ mod tests {
     #[test]
     fn a_cancelled_touch_toggles_nothing_and_frees_the_circle_for_the_next() {
         let mut t = toggle_at(1.0);
-        t.touch_started(7, 20.0, 20.0);
+        t.touch_started(7, 10.0, 10.0);
         assert_eq!(t.touch_cancelled(7), Outcome::default());
-        assert!(!t.touch_ended(7, 20.0, 20.0).toggle);
-        t.touch_started(8, 20.0, 20.0);
+        assert!(!t.touch_ended(7, 10.0, 10.0).toggle);
+        t.touch_started(8, 10.0, 10.0);
         assert!(t.held());
-        assert!(t.touch_ended(8, 20.0, 20.0).toggle);
+        assert!(t.touch_ended(8, 10.0, 10.0).toggle);
     }
 
     #[test]
     fn a_gate_follows_the_overlay_and_is_set_only_when_it_changes() {
-        let mut f = Follow::new(true);
-        assert_eq!(f.now(true), None, "made as for a shown overlay");
-        assert_eq!(f.now(false), Some(false));
-        assert_eq!(f.now(false), None, "set once, not at every frame");
+        let mut f = Follow::new(SHOWN_AT_START);
+        assert_eq!(f.now(false), None, "made as for a hidden overlay");
         assert_eq!(f.now(true), Some(true));
-        assert_eq!(f.now(true), None);
-        let mut hidden = Follow::new(false);
-        assert_eq!(hidden.now(true), Some(true));
+        assert_eq!(f.now(true), None, "set once, not at every frame");
+        assert_eq!(f.now(false), Some(false));
+        assert_eq!(f.now(false), None);
+        let mut shown = Follow::new(true);
+        assert_eq!(shown.now(false), Some(false));
     }
 
     #[test]

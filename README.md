@@ -29,16 +29,16 @@ liminal-xiu                        # opens the window: "Liminal 修", a text she
 liminal-xiu --no-animation         # the same, without the lines moving behind the text
 liminal-xiu --version              # liminal-xiu 0.22.4
 liminal-xiu --help                 # what it takes
-liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
-liminal-xiu --snapshot shot.png --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
+liminal-xiu --snapshot shot.png --size 1280x720 --overlay --type "echo 修 mixed" --type whoami
+liminal-xiu --snapshot shot.png --overlay --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window's first line names Xiu and its renderer ("Liminal 修 0.22.4 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.4 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
 (the OS account), `mystify` (the animation, below: `mystify on`, `mystify off`, or alone to switch it), `overlay` (the
-shell's text: `overlay on`, `overlay off`, `overlay toggle`, or alone to switch it), `exit` (closes the window, as its
+shell's text: `overlay off`, `overlay toggle`, or alone to switch it), `exit` (closes the window, as its
 close button does); anything else is answered in one line. The text is the system's (Cascadia Mono or
 Consolas on Windows, with Microsoft YaHei or Yu Gothic for CJK; DejaVu Sans Mono or Noto on Linux; a character no font
 has is a hollow box), at the monitor's DPI.
@@ -51,12 +51,15 @@ time and a fixed seed, so it moves at the same speed at any frame rate. While it
 next, paced to the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.
 
-In the upper-left corner a circle (28 px across at scale 1, 6 px from the edges, in the banner's blue) shows or hides
-the terminal overlay, the shell's text layer: the banner, the prompt, what commands printed and the cursor (0.22.4).
-Click or tap it, press Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method
-has that key, so on a Japanese keyboard, where it is 半角/全角, the circle or the command), or enter `overlay off`. It is
-filled while the text is shown and a ring while it is hidden; the pointer turns to a hand over it, a finger has 6 px
-more room around it, and the text starts below it, so nothing is ever drawn under it. The animation behind stays.
+In the upper-left corner a circle drawn as macOS's red close button (12 px across at scale 1, its centre 10 px from the
+top and the left) shows or hides the terminal overlay, the shell's text layer: the banner, the prompt, what commands
+printed and the cursor (0.22.4). Xiu starts with it hidden: the circle grey (#D0D0D0, rim #B8B8B8) over the backdrop
+alone; shown, the circle is red (#FF5F57, rim #E0443E) and the shell's banner and prompt are there as they were. Click
+or tap it (an invisible square 30 px across centred on it, clamped to the corner, takes the click), or press
+Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method has that key, so on a
+Japanese keyboard, where it is 半角/全角, the circle); while the text is shown, `overlay off` hides it too. The pointer
+turns to a hand over the square, and the text starts below it (31 px down at scale 1), so nothing is ever drawn under
+the circle or where a click on it lands. The animation behind stays.
 While the text is hidden nothing typed reaches the shell (keys, text, pastes, an input method's composition, the
 wheel): natively the input method is off, and in a browser Xiu's textarea is read-only, so it holds no text and a
 phone's on-screen keyboard closes. In a browser what was typed just before a click or a tap on the circle (keys wait
@@ -67,10 +70,11 @@ text is hidden is dropped natively (as Enter drops one); in a browser a click or
 focus from the textarea at the press, which types the composition into the line as a click anywhere else does, and the
 line keeps it. Shown again by a tap, the textarea is focused anew within that tap, so a phone's keyboard can open
 there (not tried on a phone). The state is the window's or the page's own and is not kept: the next start (or a
-reload) shows the text.
+reload) starts hidden again.
 
-`--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, each `--type`
-typed and Enter pressed after it (`--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
+`--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, hidden as Xiu
+starts unless `--overlay` shows its text first (as a click on the circle does), each `--type` then typed and Enter
+pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
 as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`): how its
 drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
 `--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from

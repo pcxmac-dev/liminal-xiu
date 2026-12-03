@@ -1,7 +1,9 @@
 //! `liminal-xiu --snapshot FILE.png`: the shell drawn off-screen with the window's own renderer
 //! and painter, each `--type` typed and Enter pressed after it, the animation behind it as it is
 //! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), the overlay's circle in
-//! the upper-left corner (a ring and no text after a typed `overlay off`), written as a PNG. No
+//! the upper-left corner, written as a PNG. As Xiu starts, the shell's text is hidden (the grey
+//! circle, the backdrop alone, nothing typed reaching the shell) unless `--overlay` shows it (the
+//! red circle) before anything is typed; a typed `overlay off` hides it again. No
 //! window is opened, nothing is kept (the window's place is not read or written), and nothing is
 //! shown but a line on the terminal.
 
@@ -22,15 +24,19 @@ use crate::console::{complain, say};
 pub const EXIT_NOT_WRITTEN: i32 = 1;
 
 /// The shell with each line of `typed` typed and entered, at a grid of `grid`, its animation on
-/// or off as `animation` says until a typed `mystify` changes it.
+/// or off as `animation` says until a typed `mystify` changes it; its text shown first when
+/// `overlay` (as a click on the circle does), else hidden as Xiu starts, so nothing typed
+/// reaches it.
 pub fn typed_shell(
     info: ShellInfo,
     typed: &[String],
     grid: (usize, usize),
     animation: bool,
+    overlay: bool,
 ) -> Shell {
     let mut shell = Shell::new(info);
     shell.set_animation(animation);
+    shell.set_overlay(overlay);
     shell.resize(grid.0, grid.1);
     for line in typed {
         shell.key(Key::Text(line.clone()));
@@ -83,7 +89,7 @@ pub fn run(args: &Snapshot) -> i32 {
                 account: account::os_account(),
                 platform: Platform::Native,
             };
-            let shell = typed_shell(info, &args.typed, grid, args.animation);
+            let shell = typed_shell(info, &args.typed, grid, args.animation, args.overlay);
             let first = (shell.view(), shell.animation(), shell.overlay());
             *kept.borrow_mut() = Some(shell);
             first
@@ -170,7 +176,7 @@ mod tests {
     #[test]
     fn each_typed_line_is_entered_and_the_prompt_follows() {
         let typed = vec!["echo 修 mixed".to_string(), "whoami".to_string()];
-        let view = typed_shell(info(), &typed, (80, 24), true).view();
+        let view = typed_shell(info(), &typed, (80, 24), true, true).view();
         let rows: Vec<&str> = view.rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(
             rows,
@@ -188,7 +194,7 @@ mod tests {
 
     #[test]
     fn a_bench_types_every_few_frames_and_asks_the_view_each_frame() {
-        let mut shell = typed_shell(info(), &[], (80, 24), true);
+        let mut shell = typed_shell(info(), &[], (80, 24), true, true);
         let mut changed = 0;
         let mut last = shell.view();
         for frame in 0..100 {
@@ -205,18 +211,33 @@ mod tests {
     #[test]
     fn exit_in_a_snapshot_stops_the_typing() {
         let typed = vec!["exit".to_string(), "echo never".to_string()];
-        let shell = typed_shell(info(), &typed, (80, 24), true);
+        let shell = typed_shell(info(), &typed, (80, 24), true, true);
         assert!(shell.lines().all(|l| !l.text.contains("never")));
     }
 
     #[test]
+    fn a_snapshot_starts_hidden_as_xiu_does_and_overlay_shows_the_text_first() {
+        let typed = vec!["echo never".to_string(), "overlay on".to_string()];
+        let hidden = typed_shell(info(), &typed, (80, 24), true, false);
+        assert!(!hidden.overlay());
+        let v = hidden.view();
+        assert!(v.rows.is_empty() && v.cursor.is_none());
+        assert!(hidden.lines().all(|l| !l.text.contains("never")));
+        // shown first: the typed lines reach it, and a typed `overlay off` hides it again
+        let shown = typed_shell(info(), &typed[..1], (80, 24), true, true);
+        assert!(shown.overlay() && shown.lines().any(|l| l.text == "never"));
+        let off = vec!["overlay off".to_string()];
+        assert!(!typed_shell(info(), &off, (80, 24), true, true).overlay());
+    }
+
+    #[test]
     fn the_animation_is_as_the_command_line_says_until_mystify_is_typed() {
-        assert!(typed_shell(info(), &[], (80, 24), true).animation());
-        assert!(!typed_shell(info(), &[], (80, 24), false).animation());
+        assert!(typed_shell(info(), &[], (80, 24), true, true).animation());
+        assert!(!typed_shell(info(), &[], (80, 24), false, true).animation());
         let off = vec!["mystify off".to_string()];
-        assert!(!typed_shell(info(), &off, (80, 24), true).animation());
+        assert!(!typed_shell(info(), &off, (80, 24), true, true).animation());
         let on = vec!["mystify on".to_string()];
-        assert!(typed_shell(info(), &on, (80, 24), false).animation());
+        assert!(typed_shell(info(), &on, (80, 24), false, true).animation());
     }
 
     #[test]

@@ -674,6 +674,8 @@ mod tests {
             account: "browser".into(),
             platform: crate::shell::Platform::Browser,
         });
+        // the text shown, as after a click on the circle (it starts hidden)
+        s.set_overlay(true);
         s.resize(40, 10);
         s
     }

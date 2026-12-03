@@ -60,8 +60,8 @@ impl Margins {
 }
 
 /// The grid's margins at `scale` (0.22.4): [`margin_px`] on the left, right and bottom, and on
-/// top the band the overlay's circle sits in ([`crate::overlay::text_top_px`]), so no text is
-/// drawn under the circle.
+/// top the band the overlay's circle and its target sit in ([`crate::overlay::text_top_px`]: 31
+/// at scale 1), so no text is drawn under either.
 pub fn margins(scale: f64) -> Margins {
     let margin = margin_px(scale);
     Margins {
@@ -138,27 +138,27 @@ mod tests {
             m,
             Margins {
                 left: 6,
-                top: 40,
+                top: 31,
                 right: 6,
                 bottom: 6
             }
         );
-        // 540 - 40 - 6 = 494 → 23 rows; the columns as before
+        // 540 - 31 - 6 = 503 → 23 rows; the columns as before
         assert_eq!(grid_size((960, 540), cell, m), (105, 23));
-        assert_eq!(cell_origin(0, 0, cell, m), (6, 40));
+        assert_eq!(cell_origin(0, 0, cell, m), (6, 31));
         assert_eq!(
             margins(2.0),
             Margins {
                 left: 12,
-                top: 80,
+                top: 62,
                 right: 12,
                 bottom: 12
             }
         );
-        // the first row is below the circle at every scale
+        // the first row is below the circle and its target square at every scale
         for s in [1.0, 1.25, 1.5, 2.0, 3.0] {
             let c = crate::overlay::circle(s);
-            assert!(f64::from(margins(s).top) > c.y + c.r, "{s}");
+            assert!(f64::from(margins(s).top) > c.target().3, "{s}");
         }
     }
 

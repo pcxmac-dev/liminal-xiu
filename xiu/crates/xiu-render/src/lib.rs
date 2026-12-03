@@ -364,7 +364,7 @@ impl Renderer {
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
     /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
-    /// corner the overlay's circle, filled when `overlay` (the shell's text shown), else a ring.
+    /// corner the overlay's circle, red when `overlay` (the shell's text shown), else grey.
     pub fn render(&mut self, view: &View, animation: Option<f64>, overlay: bool) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,

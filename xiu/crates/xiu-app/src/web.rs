@@ -11,9 +11,9 @@
 //! beside the canvas (`web_input.rs`), which holds the keyboard's focus.
 //!
 //! In the upper-left corner a circle shows or hides the shell's text (`xiu_core::overlay`,
-//! 0.22.4): clicked, tapped, or by Ctrl+Shift+`. While the text is hidden nothing typed reaches
-//! the shell, and the textarea is read-only, so it holds no text and no on-screen keyboard opens
-//! for it; the page's state is not kept (a reload shows the text again).
+//! 0.22.4): clicked, tapped, or by Ctrl+Shift+`. The text is hidden at start; while it is hidden
+//! nothing typed reaches the shell, and the textarea is read-only, so it holds no text and no
+//! on-screen keyboard opens for it. The page's state is not kept (a reload starts hidden again).
 //!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
@@ -35,7 +35,7 @@ use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
-use xiu_core::overlay::{Follow, Toggle};
+use xiu_core::overlay::{self, Follow, Toggle};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
@@ -130,7 +130,7 @@ impl WebXiu {
             input: None,
             placed: None,
             toggle: Toggle::new(1.0),
-            writable: Follow::new(true),
+            writable: Follow::new(overlay::SHOWN_AT_START),
         }
     }
 
@@ -152,8 +152,12 @@ impl WebXiu {
                 return;
             }
         };
-        // typed text, pastes and compositions go to Xiu's textarea from the start
+        // typed text, pastes and compositions go to Xiu's textarea from the start: read-only
+        // while the shell's text is hidden, as it is at start
         self.input = web_input::attach(&canvas, &self.queue, &window);
+        if let Some(input) = &self.input {
+            input.set_read_only(!overlay::SHOWN_AT_START);
+        }
         if self.input.is_none() {
             log::warn!("no textarea for typing could be made: keys go to the canvas");
             let _ = canvas.focus();

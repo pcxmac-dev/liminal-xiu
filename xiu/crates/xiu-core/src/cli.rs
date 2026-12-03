@@ -34,6 +34,9 @@ pub struct Snapshot {
     pub typed: Vec<String>,
     /// Whether the animation is drawn behind the text (`--no-animation`: not).
     pub animation: bool,
+    /// Whether the shell's text is shown (`--overlay`: as after a click on the circle) before
+    /// anything is typed; else it is hidden, as Xiu starts, and nothing typed reaches the shell.
+    pub overlay: bool,
     /// The animation's time drawn, in seconds (`--time`): the same picture each time.
     pub time: f64,
     /// `--bench SECONDS`: after the picture, frames drawn for this long at 60 a second, and
@@ -57,18 +60,22 @@ Usage:
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
-                            [--type TEXT]...
+                            [--overlay] [--type TEXT]...
                              draw the shell off-screen, without a window, with the same renderer,
-                             and write it to FILE.png ({w}x{h} at scale 1 unless said); each --type
-                             is typed at the prompt and Enter pressed after it; the animation
+                             and write it to FILE.png ({w}x{h} at scale 1 unless said): as Xiu
+                             starts, its text hidden (the grey circle), unless --overlay shows it
+                             (the red circle); each --type is then typed at the prompt and Enter
+                             pressed after it (nothing reaches a hidden shell); the animation
                              behind the text as it is T seconds in ({t} unless said)
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
                              does while the animation runs (the shell's view asked each frame, a
-                             character typed six times a second), and print what they cost
+                             character typed six times a second: drawn with --overlay), and print
+                             what they cost
 
 The shell's commands: help, clear, echo, backend, version, whoami, mystify, overlay, exit.
-The circle in the upper-left corner shows or hides the shell's text (click or tap it, or press
-Ctrl+Shift+`); while the text is hidden, nothing typed reaches the shell.
+The red circle in the upper-left corner hides the shell's text and the grey one shows it (click
+or tap it, or press Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed
+reaches the shell.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -106,13 +113,18 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut scale = 1.0;
     let mut typed = Vec::new();
     let mut animation = true;
+    let mut overlay = false;
     let mut time = SNAPSHOT_TIME;
     let mut bench = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        if flag == "--no-animation" {
-            animation = false;
+        if flag == "--no-animation" || flag == "--overlay" {
+            if flag == "--overlay" {
+                overlay = true;
+            } else {
+                animation = false;
+            }
             i += 1;
             continue;
         }
@@ -132,8 +144,9 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         }
         i += 2;
     }
-    let path =
-        path.ok_or("--size, --scale, --time, --bench and --type go with --snapshot FILE.png")?;
+    let path = path.ok_or(
+        "--size, --scale, --time, --bench, --overlay and --type go with --snapshot FILE.png",
+    )?;
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
     }
@@ -143,6 +156,7 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         scale,
         typed,
         animation,
+        overlay,
         time,
         bench,
     })
@@ -220,6 +234,7 @@ mod tests {
         assert!(help.contains("--snapshot FILE.png [--size WxH]"));
         assert!(help.contains("--no-animation") && help.contains("--time T"));
         assert!(help.contains("mystify"));
+        assert!(help.contains("[--overlay]") && help.contains("Xiu starts with it hidden"));
     }
 
     #[test]
@@ -244,6 +259,7 @@ mod tests {
                 scale: 1.5,
                 typed: vec!["echo 修 mixed".into(), "whoami".into()],
                 animation: true,
+                overlay: false,
                 time: SNAPSHOT_TIME,
                 bench: None,
             }))
@@ -257,6 +273,7 @@ mod tests {
                 scale: 1.0,
                 typed: vec![],
                 animation: true,
+                overlay: false,
                 time: SNAPSHOT_TIME,
                 bench: None,
             }))
@@ -274,6 +291,17 @@ mod tests {
             panic!()
         };
         assert_eq!(s.bench, Some(10.0));
+        // hidden as Xiu starts, unless --overlay shows the text
+        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "e.png", "--overlay", "--type", "ls"])
+        else {
+            panic!()
+        };
+        assert!(s.overlay && s.animation);
+        assert_eq!(s.typed, ["ls"]);
+        assert!(
+            parse(["--overlay"]).is_err(),
+            "--overlay goes with --snapshot"
+        );
         for bad in ["0", "-1", "601", "x", "NaN"] {
             assert!(
                 parse(["--snapshot", "a.png", "--bench", bad]).is_err(),

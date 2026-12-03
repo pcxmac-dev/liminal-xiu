@@ -6,8 +6,8 @@
 //! (`xiu_core::mystify`): while it runs each presented frame asks for the next, paced to the
 //! display by the surface's vsync; minimised or occluded, nothing is drawn. In the upper-left
 //! corner a circle shows or hides the shell's text (`xiu_core::overlay`, 0.22.4): clicked, tapped,
-//! or by Ctrl+Shift+`; while the text is hidden nothing typed reaches the shell and the input
-//! method is off.
+//! or by Ctrl+Shift+`; the text is hidden at start, and while it is hidden nothing typed reaches
+//! the shell and the input method is off.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use xiu_core::frame::{
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
-use xiu_core::overlay::{Follow, Toggle};
+use xiu_core::overlay::{self, Follow, Toggle};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -101,7 +101,7 @@ impl Xiu {
             started: Instant::now(),
             occluded: false,
             toggle: Toggle::new(1.0),
-            ime: Follow::new(true),
+            ime: Follow::new(overlay::SHOWN_AT_START),
         }
     }
 
@@ -219,8 +219,9 @@ impl Xiu {
                 return;
             }
         }
-        // typed text through the OS's input method too (CJK); its candidates shown at the cursor
-        window.set_ime_allowed(true);
+        // typed text through the OS's input method too (CJK), its candidates shown at the cursor;
+        // off while the shell's text is hidden, as it is at start
+        window.set_ime_allowed(overlay::SHOWN_AT_START);
         self.toggle.set_scale(window.scale_factor());
         self.window = Some(window);
         self.try_first_frame(event_loop);
