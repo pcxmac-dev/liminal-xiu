@@ -158,7 +158,7 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// renderer of `order` that gives an adapter and a device draws the view that `view_for` makes,
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
 /// animation runs behind it (then drawn as it is `time` seconds in: the same picture each time)
-/// and whether the shell's text is shown (the overlay's circle filled, else a ring).
+/// and whether the shell's text is shown (the overlay's circle red when shown, grey when hidden).
 pub fn snapshot(
     order: &[RenderBackend],
     size: (u32, u32),
