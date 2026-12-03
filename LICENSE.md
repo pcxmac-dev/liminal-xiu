@@ -80,8 +80,8 @@ Microsoft's redistribution terms).
 At run time Xiu loads the user's own GPU driver, Vulkan loader, OpenGL and window-system libraries, and draws with the
 system's or the browser's fonts. None of them is shipped: each is under its maker's terms on the user's machine.
 
-CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout`, `actions/setup-python` and the Rust toolchain on
-GitHub's runners.
+CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout`, `actions/setup-python`, `actions/cache` (all
+MIT) and the Rust toolchain on GitHub's runners.
 
 ## Software and services it drives
 
