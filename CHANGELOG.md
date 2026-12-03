@@ -16,16 +16,35 @@ terminal overlay". Natively and in a browser alike:
   for one finger, with 6 px more room past its edge. A click elsewhere is not the circle's: the shell keeps its focus as
   before. Over the circle the pointer is a hand (winit's cursor natively; in a browser winit sets the canvas's CSS
   cursor from Rust).
-- **From the keyboard**: Ctrl+Shift+` (by the physical key left of 1, `KeyboardEvent.code` "Backquote", so on any
-  layout; a key held does not flicker it), and the shell's `overlay` command: `overlay on`, `overlay off`,
-  `overlay toggle`, or alone to switch it (`help` lists it). Nothing at the prompt uses Ctrl+Shift, and no browser
-  takes the shortcut. In a browser it comes through Xiu's textarea (`Typed::ToggleOverlay`, in its place among what was
-  typed).
+- **From the keyboard**: Ctrl+Shift+` (by the physical key left of 1, `KeyboardEvent.code` "Backquote", so whatever
+  the layout puts there; a key held does not flicker it; a key an input method has is never it, natively (winit's
+  Process key) as in a browser (keyCode 229, "Process"), so on a Japanese keyboard, where that key is 半角/全角, the
+  circle or the command do it), and the shell's `overlay` command: `overlay on`, `overlay off`, `overlay toggle`, or
+  alone to switch it (`help` lists it). Nothing at the prompt uses Ctrl+Shift, and no browser takes the shortcut. In a
+  browser it comes through Xiu's textarea (`Typed::ToggleOverlay`, in its place among what was typed); a click or a tap
+  on the circle is put behind what the textarea queued too (below).
 - **Nothing typed while hidden**: the shell takes no key, text, paste, composition or wheel while its text is hidden
   (`Shell::key`, `paste`, `set_preedit`, `scroll_by` do nothing); natively the input method is turned off, and in a
   browser the textarea is read-only, so it holds no text and a phone's on-screen keyboard closes. Shown again, the
   shell is exactly as it was: the line being typed and its cursor, the scroll, the history. A composition in progress
-  when it is hidden is dropped (as Enter drops one), so its underline is not left behind.
+  when it is hidden is dropped natively (as Enter drops one), so its underline is not left behind; in a browser a click
+  or a tap on the circle takes the focus from the textarea at the press, and that blur types the composition into the
+  line (0.22.3's rule, as a click anywhere else does), so there the line keeps it.
+- **Review fixes** (round 2):
+  - A click or a tap on the circle in a browser no longer races the textarea's queue. The page's keys and text wait for
+    the next frame while the pointer's events come at once, so the click toggled first: an Enter typed while hidden
+    and a click within one frame ran the line once the text was shown again, and a letter typed just before a hiding
+    click was lost (the review's Edge cases R4 and R5, 12 of 12 each). Now what was queued is given to the shell first
+    and then the overlay toggled (`xiu_core::browser::give_then_toggle`, used by `web_input::toggle`), as natively,
+    where events come in their order; the shortcut on the canvas goes the same way. Tested natively, and in Edge: 0 of
+    12, with a build that toggles first failing 12 of 12.
+  - The textarea's read-only and the native input method follow the overlay through one tested gate
+    (`xiu_core::overlay::Follow`: set once, only when it changes). The textarea now follows at once on a click, not at
+    the next frame, and shown again by the circle while it has the focus it is focused anew within the click or tap,
+    so a phone's keyboard can open at the tap that shows the text (not tried on a phone).
+  - `overlay::Outcome` no longer has `taken`, which nothing read; `Toggle::held` says whether a press or a finger that
+    began on the circle is held.
+  - The check probe's JSON lost a run of spaces from a joined line.
 - The state is the window's (or the page's) own and is not kept: the next start, or a reload, shows the text.
 - `liminal-xiu --snapshot` draws the circle too, and a typed `overlay off` draws the ring and no text.
 - Tested natively: the circle's place and the text's top at scales 1 to 3, hits inside and outside it, clicks, slides,

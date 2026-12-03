@@ -35,7 +35,7 @@ use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
-use xiu_core::overlay::Toggle;
+use xiu_core::overlay::{Follow, Toggle};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
@@ -106,8 +106,8 @@ struct WebXiu {
     placed: Option<(i64, i64, i64)>,
     /// The overlay's circle: the pointer over it, a press or a touch that began on it.
     toggle: Toggle,
-    /// Whether the textarea was last made read-only (the shell's text hidden).
-    read_only: bool,
+    /// The textarea, writable while the shell's text is shown and read-only while it is hidden.
+    writable: Follow,
 }
 
 impl WebXiu {
@@ -130,7 +130,7 @@ impl WebXiu {
             input: None,
             placed: None,
             toggle: Toggle::new(1.0),
-            read_only: false,
+            writable: Follow::new(true),
         }
     }
 
@@ -241,14 +241,7 @@ impl WebXiu {
         shell.resize(cols, rows);
         web_input::take(&self.queue, shell);
         let overlay = shell.overlay();
-        // read-only while the text is hidden: nothing gets into the textarea (keys still come,
-        // for the shortcut), and a phone's on-screen keyboard closes
-        if let Some(input) = &self.input
-            && self.read_only == overlay
-        {
-            input.set_read_only(!overlay);
-            self.read_only = !overlay;
-        }
+        follow(self.input.as_ref(), &mut self.writable, overlay, false);
         let view = shell.view();
         #[cfg(feature = "probe")]
         web_input::probe_drawn(overlay, view.rows.len(), view.cursor.is_some());
@@ -289,15 +282,21 @@ impl WebXiu {
         }
     }
 
-    /// Shows or hides the shell's text (the circle; the shortcut comes through the textarea's
-    /// queue, or here when the canvas has the keys).
+    /// Shows or hides the shell's text: a click or a tap on the circle, or the shortcut when the
+    /// canvas has the keys (the textarea's comes through its queue). What the textarea queued
+    /// before it is given to the shell first (`browser::give_then_toggle`: the pointer's events
+    /// come at once, the textarea's wait for the next frame), and the textarea follows at once.
     fn toggle_overlay(&mut self) {
-        if let Some(shell) = &mut self.shell {
-            let effect = shell.toggle_overlay();
-            let shown = if shell.overlay() { "shown" } else { "hidden" };
-            log::info!("the overlay is {shown}");
-            self.after(effect);
-        }
+        let Some(shell) = &mut self.shell else { return };
+        let changed = web_input::toggle(&self.queue, shell);
+        let shown = shell.overlay();
+        log::info!("the overlay is {}", if shown { "shown" } else { "hidden" });
+        follow(self.input.as_ref(), &mut self.writable, shown, true);
+        self.after(if changed {
+            Effect::Redraw
+        } else {
+            Effect::None
+        });
     }
 
     fn after(&mut self, effect: Effect) {
@@ -352,7 +351,7 @@ impl ApplicationHandler for WebXiu {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-                if is_overlay_shortcut(event.physical_key, self.modifiers) {
+                if is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers) {
                     if !event.repeat {
                         self.toggle_overlay();
                     }
@@ -388,6 +387,26 @@ impl ApplicationHandler for WebXiu {
             }
             _ => {}
         }
+    }
+}
+
+/// The textarea follows the shell's text: read-only while it is hidden, so nothing gets into it
+/// (keys still come, for the shortcut) and a phone's on-screen keyboard closes. Shown again by
+/// the circle (`refocus`) while it has the focus, it is focused anew within that click or tap,
+/// so a phone's keyboard can open at the tap that shows the text, not only at the next one.
+fn follow(input: Option<&HtmlTextAreaElement>, writable: &mut Follow, shown: bool, refocus: bool) {
+    let Some(input) = input else { return };
+    let Some(shown) = writable.now(shown) else {
+        return;
+    };
+    input.set_read_only(!shown);
+    let focused = input
+        .owner_document()
+        .and_then(|d| d.active_element())
+        .is_some_and(|e| e == ***input);
+    if shown && refocus && focused {
+        let _ = input.blur();
+        let _ = input.focus();
     }
 }
 

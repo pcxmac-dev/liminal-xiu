@@ -12,7 +12,7 @@
 //! the input method had it). Tab is kept in Xiu, as a terminal keeps it (0.22.2): its default
 //! would move the focus off the page.
 
-use crate::shell::Key;
+use crate::shell::{Effect, Key, Shell};
 
 /// The keyCode an input method's keys carry.
 pub const IME_KEY_CODE: u32 = 229;
@@ -139,6 +139,48 @@ pub enum Typed {
     /// The overlay's shortcut (0.22.4, [`crate::overlay::is_shortcut`]): the shell's text shown
     /// or hidden, in its place among what was typed (what came before it is typed first).
     ToggleOverlay,
+}
+
+/// Gives `shell` what came from the textarea, oldest first (the overlay's shortcut in its place:
+/// what came after it while the text is hidden reaches nothing); `seen` is told of each, before
+/// the shell gets it. Whether anything changed what the shell shows.
+pub fn give(
+    typed: impl IntoIterator<Item = Typed>,
+    shell: &mut Shell,
+    mut seen: impl FnMut(&Typed),
+) -> bool {
+    let mut changed = false;
+    for t in typed {
+        seen(&t);
+        let effect = match t {
+            Typed::Key(key) => shell.key(key),
+            Typed::Text(text) => shell.paste(&text),
+            Typed::Preedit(text) => shell.set_preedit(&text),
+            Typed::ToggleOverlay => shell.toggle_overlay(),
+        };
+        changed |= effect != Effect::None;
+    }
+    changed
+}
+
+/// A click or a tap on the overlay's circle in a browser (0.22.4, the review's race): the
+/// overlay is toggled behind what the textarea queued before it. A page's keys and text wait in
+/// the queue for the next frame while the pointer's events come at once, so a toggle that went
+/// first would give a key typed while the text was hidden to the shell the click shows again,
+/// and drop one typed just before a click that hides it. What was queued is given first, then
+/// the toggle, as natively, where every event comes in its order.
+pub fn give_then_toggle(
+    queued: impl IntoIterator<Item = Typed>,
+    shell: &mut Shell,
+    seen: impl FnMut(&Typed),
+) -> bool {
+    give(
+        queued
+            .into_iter()
+            .chain(std::iter::once(Typed::ToggleOverlay)),
+        shell,
+        seen,
+    )
 }
 
 /// One of the textarea's events as plain values (0.22.3): the page's event read in xiu-app's
@@ -623,6 +665,77 @@ impl Textarea {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn browser_shell() -> Shell {
+        let mut s = Shell::new(crate::shell::ShellInfo {
+            version: "0.22.4".into(),
+            renderer: "WebGL".into(),
+            adapter: String::new(),
+            account: "browser".into(),
+            platform: crate::shell::Platform::Browser,
+        });
+        s.resize(40, 10);
+        s
+    }
+
+    fn shown_text(s: &Shell) -> Vec<String> {
+        let rows = s.view().rows.into_iter();
+        rows.map(|r| r.text.trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn a_key_queued_while_hidden_is_not_given_when_a_click_shows_the_text() {
+        // the review's race (a): hidden, Enter queued, the circle clicked within the frame
+        let mut s = browser_shell();
+        give([Typed::Text("echo ab".into())], &mut s, |_| {});
+        s.set_overlay(false);
+        let mut seen = Vec::new();
+        give_then_toggle([Typed::Key(Key::Enter)], &mut s, |t| seen.push(t.clone()));
+        assert!(s.overlay());
+        assert_eq!(
+            s.input(),
+            ("echo ab", 7),
+            "the Enter typed while hidden ran the line"
+        );
+        assert!(
+            !shown_text(&s).iter().any(|r| r == "ab"),
+            "{:?}",
+            shown_text(&s)
+        );
+        assert_eq!(seen, vec![Typed::Key(Key::Enter), Typed::ToggleOverlay]);
+    }
+
+    #[test]
+    fn text_queued_before_a_click_that_hides_reaches_the_shell_first() {
+        // the review's race (b): shown, x typed, the circle clicked within the frame
+        let mut s = browser_shell();
+        give([Typed::Text("echo ".into())], &mut s, |_| {});
+        assert!(give_then_toggle([Typed::Text("x".into())], &mut s, |_| {}));
+        assert!(!s.overlay());
+        assert_eq!(
+            s.input(),
+            ("echo x", 6),
+            "the x typed before the click was lost"
+        );
+        // shown again by the next click, nothing queued: the same line
+        give_then_toggle(Vec::<Typed>::new(), &mut s, |_| {});
+        assert!(s.overlay());
+        assert_eq!(s.input(), ("echo x", 6));
+    }
+
+    #[test]
+    fn the_shortcut_and_a_click_in_one_frame_toggle_twice_in_their_order() {
+        let mut s = browser_shell();
+        give([Typed::Text("ls".into())], &mut s, |_| {});
+        // the shortcut hid it, text came while hidden, then the click shows it again
+        give_then_toggle(
+            [Typed::ToggleOverlay, Typed::Text("zz".into())],
+            &mut s,
+            |_| {},
+        );
+        assert!(s.overlay());
+        assert_eq!(s.input(), ("ls", 2));
+    }
 
     #[test]
     fn keys_that_type_nothing_are_taken_at_keydown() {

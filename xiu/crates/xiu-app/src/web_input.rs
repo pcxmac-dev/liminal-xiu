@@ -24,8 +24,10 @@ use web_sys::{
     KeyboardEvent,
 };
 use winit::window::Window;
-use xiu_core::browser::{InputInfo, Reaction, Textarea, TextareaEvent, Typed};
-use xiu_core::shell::{Effect, Shell};
+use xiu_core::browser::{
+    InputInfo, Reaction, Textarea, TextareaEvent, Typed, give, give_then_toggle,
+};
+use xiu_core::shell::Shell;
 
 /// The textarea's class (its look is in xiu.css: out of sight, nothing of its own shown).
 pub const INPUT_CLASS: &str = "xiu-input";
@@ -50,21 +52,28 @@ pub type Queue = Rc<RefCell<Vec<Typed>>>;
 /// the text is hidden reaches nothing); whether anything changed what it shows.
 pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
     let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
-    let mut changed = false;
-    for t in typed {
-        #[cfg(feature = "probe")]
-        probe::given(&t);
-        let effect = match t {
-            Typed::Key(key) => shell.key(key),
-            Typed::Text(text) => shell.paste(&text),
-            Typed::Preedit(text) => shell.set_preedit(&text),
-            Typed::ToggleOverlay => shell.toggle_overlay(),
-        };
-        changed |= effect != Effect::None;
-    }
+    let changed = give(typed, shell, given);
     #[cfg(feature = "probe")]
     probe::line(shell.input().0);
     changed
+}
+
+/// A click or a tap on the overlay's circle (0.22.4): what came before it is given to the shell
+/// first, then the overlay is toggled ([`give_then_toggle`]), so nothing typed while the text was
+/// hidden reaches the shell that click shows, and nothing typed just before a click that hides
+/// it is lost. Whether anything changed what the shell shows.
+pub fn toggle(queue: &Queue, shell: &mut Shell) -> bool {
+    let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
+    let changed = give_then_toggle(typed, shell, given);
+    #[cfg(feature = "probe")]
+    probe::line(shell.input().0);
+    changed
+}
+
+/// What the shell is given, for a check's probe (`--features probe`; nothing otherwise).
+fn given(_typed: &Typed) {
+    #[cfg(feature = "probe")]
+    probe::given(_typed);
 }
 
 /// Makes the textarea beside the canvas, gives it the focus, and listens to it; `window` is asked
@@ -343,7 +352,7 @@ mod probe {
         let line = LINE.with(|l| quote(&l.borrow()));
         let (overlay, rows, cursor) = DRAWN.with(|d| *d.borrow());
         format!(
-            "{{\"events\":[{events}],\"queued\":[{queued}],\"given\":[{given}],\"line\":{line},             \"overlay\":{overlay},\"rows\":{rows},\"cursor\":{cursor}}}"
+            "{{\"events\":[{events}],\"queued\":[{queued}],\"given\":[{given}],\"line\":{line},\"overlay\":{overlay},\"rows\":{rows},\"cursor\":{cursor}}}"
         )
     }
 

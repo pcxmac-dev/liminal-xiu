@@ -65,8 +65,16 @@ pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersS
 }
 
 /// Whether a key pressed is the overlay's shortcut, Ctrl+Shift+` (0.22.4): by its physical key,
-/// the key left of 1 whatever the layout puts there ([`overlay::is_shortcut`]).
-pub fn is_overlay_shortcut(physical: PhysicalKey, modifiers: ModifiersState) -> bool {
+/// the key left of 1 whatever the layout puts there ([`overlay::is_shortcut`]). A key the OS's
+/// input method has (`logical` is Process) is not, as in a browser (keyCode 229, "Process").
+pub fn is_overlay_shortcut(
+    physical: PhysicalKey,
+    logical: &WinitKey,
+    modifiers: ModifiersState,
+) -> bool {
+    if matches!(logical, WinitKey::Named(NamedKey::Process)) {
+        return false;
+    }
     let code = match physical {
         PhysicalKey::Code(KeyCode::Backquote) => overlay::SHORTCUT_CODE,
         _ => "",
@@ -210,15 +218,40 @@ mod tests {
     fn ctrl_shift_and_the_key_left_of_1_is_the_overlay_s_shortcut_on_any_layout() {
         let both = ModifiersState::CONTROL | ModifiersState::SHIFT;
         let backquote = PhysicalKey::Code(KeyCode::Backquote);
-        assert!(is_overlay_shortcut(backquote, both));
-        assert!(!is_overlay_shortcut(backquote, ModifiersState::CONTROL));
-        assert!(!is_overlay_shortcut(backquote, ModifiersState::SHIFT));
-        assert!(!is_overlay_shortcut(backquote, both | ModifiersState::ALT));
+        let tilde = WinitKey::Character("~".into());
+        // German: the key left of 1 is a dead key (^)
+        let dead = WinitKey::Dead(Some('^'));
+        assert!(is_overlay_shortcut(backquote, &tilde, both));
+        assert!(is_overlay_shortcut(backquote, &dead, both));
         assert!(!is_overlay_shortcut(
             backquote,
+            &tilde,
+            ModifiersState::CONTROL
+        ));
+        assert!(!is_overlay_shortcut(
+            backquote,
+            &tilde,
+            ModifiersState::SHIFT
+        ));
+        assert!(!is_overlay_shortcut(
+            backquote,
+            &tilde,
+            both | ModifiersState::ALT
+        ));
+        assert!(!is_overlay_shortcut(
+            backquote,
+            &tilde,
             both | ModifiersState::SUPER
         ));
-        assert!(!is_overlay_shortcut(PhysicalKey::Code(KeyCode::KeyO), both));
+        let o = WinitKey::Character("O".into());
+        assert!(!is_overlay_shortcut(
+            PhysicalKey::Code(KeyCode::KeyO),
+            &o,
+            both
+        ));
+        // a key the input method has (on a JIS keyboard that key is 半角/全角) is not it
+        let process = WinitKey::Named(NamedKey::Process);
+        assert!(!is_overlay_shortcut(backquote, &process, both));
         // and the shortcut types nothing at the prompt
         assert_eq!(
             shell_key(&WinitKey::Character("~".into()), Some("~"), both),
@@ -293,10 +326,8 @@ mod tests {
     fn a_tap_on_the_circle_toggles_it_and_the_hover_is_reported_once() {
         let mut t = Toggle::new(2.0);
         let c = t.circle();
-        assert_eq!(
-            pointer(&mut t, &touch(TouchPhase::Started, 4, c.x, c.y)).map(|o| o.taken),
-            Some(true)
-        );
+        assert!(pointer(&mut t, &touch(TouchPhase::Started, 4, c.x, c.y)).is_some());
+        assert!(t.held());
         pointer(&mut t, &touch(TouchPhase::Moved, 4, c.x + 2.0, c.y));
         assert!(
             pointer(&mut t, &touch(TouchPhase::Ended, 4, c.x + 2.0, c.y))

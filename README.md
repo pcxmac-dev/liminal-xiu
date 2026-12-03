@@ -53,14 +53,21 @@ unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it 
 
 In the upper-left corner a circle (28 px across at scale 1, 6 px from the edges, in the banner's blue) shows or hides
 the terminal overlay, the shell's text layer: the banner, the prompt, what commands printed and the cursor (0.22.4).
-Click or tap it, press Ctrl+Shift+` (the key left of 1, whatever the layout puts there), or enter `overlay off`. It is
+Click or tap it, press Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method
+has that key, so on a Japanese keyboard, where it is 半角/全角, the circle or the command), or enter `overlay off`. It is
 filled while the text is shown and a ring while it is hidden; the pointer turns to a hand over it, a finger has 6 px
 more room around it, and the text starts below it, so nothing is ever drawn under it. The animation behind stays.
 While the text is hidden nothing typed reaches the shell (keys, text, pastes, an input method's composition, the
 wheel): natively the input method is off, and in a browser Xiu's textarea is read-only, so it holds no text and a
-phone's on-screen keyboard closes. Shown again, the shell is as it was: the line being typed and its cursor, the
-scroll, the history (a composition in progress when it was hidden is dropped, as Enter drops one). The state is the
-window's or the page's own and is not kept: the next start (or a reload) shows the text.
+phone's on-screen keyboard closes. In a browser what was typed just before a click or a tap on the circle (keys wait
+for the next frame there, a click comes at once) is given to the shell before the click's toggle, so nothing typed
+before a hiding click is lost and nothing typed while hidden reaches the shell a click shows again. Shown again, the
+shell is as it was: the line being typed and its cursor, the scroll, the history. A composition in progress when the
+text is hidden is dropped natively (as Enter drops one); in a browser a click or a tap on the circle first takes the
+focus from the textarea at the press, which types the composition into the line as a click anywhere else does, and the
+line keeps it. Shown again by a tap, the textarea is focused anew within that tap, so a phone's keyboard can open
+there (not tried on a phone). The state is the window's or the page's own and is not kept: the next start (or a
+reload) shows the text.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, each `--type`
 typed and Enter pressed after it (`--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation

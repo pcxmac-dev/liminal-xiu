@@ -27,7 +27,7 @@ use xiu_core::frame::{
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
-use xiu_core::overlay::Toggle;
+use xiu_core::overlay::{Follow, Toggle};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -75,8 +75,8 @@ struct Xiu {
     occluded: bool,
     /// The overlay's circle: the pointer over it, a press or a touch that began on it.
     toggle: Toggle,
-    /// Whether the input method was last allowed (off while the shell's text is hidden).
-    ime_allowed: bool,
+    /// The input method, allowed while the shell's text is shown and off while it is hidden.
+    ime: Follow,
 }
 
 impl Xiu {
@@ -101,7 +101,7 @@ impl Xiu {
             started: Instant::now(),
             occluded: false,
             toggle: Toggle::new(1.0),
-            ime_allowed: true,
+            ime: Follow::new(true),
         }
     }
 
@@ -271,10 +271,9 @@ impl Xiu {
     fn follow_overlay(&mut self) {
         let shown = self.shell.as_ref().is_none_or(Shell::overlay);
         if let Some(window) = &self.window
-            && shown != self.ime_allowed
+            && let Some(allowed) = self.ime.now(shown)
         {
-            window.set_ime_allowed(shown);
-            self.ime_allowed = shown;
+            window.set_ime_allowed(allowed);
         }
     }
 
@@ -491,7 +490,7 @@ impl ApplicationHandler for Xiu {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-                if is_overlay_shortcut(event.physical_key, self.modifiers) {
+                if is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers) {
                     // held down, it does not flicker: a repeat does nothing
                     if !event.repeat {
                         self.toggle_overlay(event_loop);

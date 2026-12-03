@@ -27,7 +27,10 @@ pub const TOUCH_SLOP_PX: f64 = 6.0;
 
 /// The shortcut that shows or hides the overlay: Ctrl+Shift and the key left of 1 (its physical
 /// key, `KeyboardEvent.code` "Backquote": ` on a US keyboard, wherever a layout puts its own
-/// letter there). Nothing at the prompt uses Ctrl+Shift, and no browser takes this one.
+/// letter there). Nothing at the prompt uses Ctrl+Shift, and no browser takes this one. A key an
+/// input method has is never the shortcut (natively and in a browser alike). On a Japanese (JIS)
+/// keyboard that key is 半角/全角, which switches the input method itself, so there the shortcut
+/// may not reach Xiu: the circle and the `overlay` command still do.
 pub const SHORTCUT_CODE: &str = "Backquote";
 
 /// The shortcut as `help` names it.
@@ -88,8 +91,31 @@ pub struct Outcome {
     /// The pointer came onto the circle (true: show the hand) or left it (false: the default
     /// pointer); none when that did not change.
     pub hover: Option<bool>,
-    /// The circle took this press: the shell gets nothing of it.
-    pub taken: bool,
+}
+
+/// A gate that follows whether the overlay is shown (0.22.4): a browser's textarea read-only
+/// while the text is hidden, the OS's input method off natively. What to set, only when it
+/// changes, however the overlay changed (the circle, its shortcut, the `overlay` command).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Follow {
+    /// Whether the gate is set as for a shown overlay now.
+    applied: bool,
+}
+
+impl Follow {
+    /// A gate set as for `shown` already (as the window or the textarea was made).
+    pub fn new(shown: bool) -> Self {
+        Follow { applied: shown }
+    }
+
+    /// The overlay is `shown` now: `Some(shown)` when the gate is to be set to it, none when it
+    /// is set so already.
+    pub fn now(&mut self, shown: bool) -> Option<bool> {
+        (shown != self.applied).then(|| {
+            self.applied = shown;
+            shown
+        })
+    }
 }
 
 /// The circle's pointer: where the mouse is, whether a press began on the circle, and the finger
@@ -135,6 +161,11 @@ impl Toggle {
         self.hovering
     }
 
+    /// Whether a press or a finger that began on the circle is held now (its release decides).
+    pub fn held(&self) -> bool {
+        self.armed || self.finger.is_some()
+    }
+
     fn on_circle(&self, (x, y): (f64, f64), slop_px: f64) -> bool {
         self.circle().hit(x, y, slop_px * self.scale)
     }
@@ -169,10 +200,7 @@ impl Toggle {
     /// The main button was pressed where the mouse is.
     pub fn pressed(&mut self) -> Outcome {
         self.armed = self.at.is_some_and(|at| self.on_circle(at, 0.0));
-        Outcome {
-            taken: self.armed,
-            ..Outcome::default()
-        }
+        Outcome::default()
     }
 
     /// The main button was released where the mouse is: a press that began on the circle and
@@ -182,7 +210,6 @@ impl Toggle {
         let ends_here = self.at.is_some_and(|at| self.on_circle(at, 0.0));
         Outcome {
             toggle: began_here && ends_here,
-            taken: began_here,
             ..Outcome::default()
         }
     }
@@ -192,10 +219,6 @@ impl Toggle {
     pub fn touch_started(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
         if self.finger.is_none() && self.on_circle((x, y), TOUCH_SLOP_PX) {
             self.finger = Some(finger);
-            return Outcome {
-                taken: true,
-                ..Outcome::default()
-            };
         }
         Outcome::default()
     }
@@ -208,7 +231,6 @@ impl Toggle {
         self.finger = None;
         Outcome {
             toggle: self.on_circle((x, y), TOUCH_SLOP_PX),
-            taken: true,
             ..Outcome::default()
         }
     }
@@ -277,9 +299,10 @@ mod tests {
                 (c.x - c.r + 0.5, c.y),
             ] {
                 t.moved(x, y);
-                assert!(t.pressed().taken, "{s} {x},{y}");
+                t.pressed();
+                assert!(t.held(), "{s} {x},{y}");
                 let up = t.released();
-                assert!(up.toggle && up.taken, "{s} {x},{y}");
+                assert!(up.toggle && !t.held(), "{s} {x},{y}");
             }
             // just past its edge, in its square's corner, on the text below, far away
             for (x, y) in [
@@ -289,7 +312,8 @@ mod tests {
                 (500.0 * s, 300.0 * s),
             ] {
                 t.moved(x, y);
-                assert!(!t.pressed().taken, "{s} {x},{y}");
+                t.pressed();
+                assert!(!t.held(), "{s} {x},{y}");
                 assert_eq!(t.released(), Outcome::default(), "{s} {x},{y}");
             }
         }
@@ -313,15 +337,17 @@ mod tests {
         let mut t = toggle_at(1.0);
         t.moved(20.0, 20.0);
         t.pressed();
+        assert!(t.held());
         t.moved(200.0, 200.0);
         let up = t.released();
         assert!(
-            !up.toggle && up.taken,
+            !up.toggle && !t.held(),
             "the circle's press, ended elsewhere"
         );
         // pressed elsewhere, released on the circle
         t.moved(200.0, 200.0);
-        assert!(!t.pressed().taken);
+        t.pressed();
+        assert!(!t.held());
         t.moved(20.0, 20.0);
         assert_eq!(t.released(), Outcome::default());
         // pressed on it, the mouse left the surface, came back and was released on it
@@ -331,7 +357,8 @@ mod tests {
         assert!(!t.released().toggle);
         // a press before the mouse ever moved is nowhere
         let mut fresh = toggle_at(1.0);
-        assert!(!fresh.pressed().taken && !fresh.released().toggle);
+        fresh.pressed();
+        assert!(!fresh.held() && !fresh.released().toggle);
     }
 
     #[test]
@@ -362,17 +389,21 @@ mod tests {
             t.moved(x, y);
             t.pressed();
             assert!(!t.released().toggle, "{s}");
-            assert!(t.touch_started(1, x, y).taken, "{s}");
-            // a second finger elsewhere and on the circle is not followed
-            assert!(!t.touch_started(2, c.x, c.y).taken);
+            t.touch_started(1, x, y);
+            assert!(t.held(), "{s}");
+            // a second finger on the circle is not followed: its lift does nothing
+            t.touch_started(2, c.x, c.y);
             assert_eq!(t.touch_ended(2, c.x, c.y), Outcome::default());
+            assert!(t.held(), "{s}");
             assert!(t.touch_ended(1, c.x, c.y).toggle, "{s}");
+            assert!(!t.held(), "{s}");
             // a tap whose finger slid off
             t.touch_started(3, c.x, c.y);
             let off = t.touch_ended(3, c.x + c.r + 10.0 * s, c.y);
-            assert!(!off.toggle && off.taken, "{s}");
+            assert!(!off.toggle && !t.held(), "{s}");
             // a tap past the slop
-            assert!(!t.touch_started(4, c.x + c.r + 7.0 * s, c.y).taken, "{s}");
+            t.touch_started(4, c.x + c.r + 7.0 * s, c.y);
+            assert!(!t.held(), "{s}");
             assert!(!t.touch_ended(4, c.x, c.y).toggle, "{s}");
         }
     }
@@ -383,8 +414,21 @@ mod tests {
         t.touch_started(7, 20.0, 20.0);
         assert_eq!(t.touch_cancelled(7), Outcome::default());
         assert!(!t.touch_ended(7, 20.0, 20.0).toggle);
-        assert!(t.touch_started(8, 20.0, 20.0).taken);
+        t.touch_started(8, 20.0, 20.0);
+        assert!(t.held());
         assert!(t.touch_ended(8, 20.0, 20.0).toggle);
+    }
+
+    #[test]
+    fn a_gate_follows_the_overlay_and_is_set_only_when_it_changes() {
+        let mut f = Follow::new(true);
+        assert_eq!(f.now(true), None, "made as for a shown overlay");
+        assert_eq!(f.now(false), Some(false));
+        assert_eq!(f.now(false), None, "set once, not at every frame");
+        assert_eq!(f.now(true), Some(true));
+        assert_eq!(f.now(true), None);
+        let mut hidden = Follow::new(false);
+        assert_eq!(hidden.now(true), Some(true));
     }
 
     #[test]
