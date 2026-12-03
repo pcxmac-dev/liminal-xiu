@@ -101,7 +101,11 @@ mod web_input_source {
         assert!(SOURCE.contains(
             "fn listen(target: &web_sys::EventTarget, name: &str, act: impl FnMut(Event) + 'static)"
         ));
-        assert!(SOURCE.contains("\"input\" | \"change\" => {"));
+        assert!(SOURCE.contains("\"input\" => {"));
+        // a change is read as nobody's input, and a blur and the take's timer are listened to
+        assert!(SOURCE.contains("\"change\" => state.on(TextareaEvent::Change),"));
+        assert!(SOURCE.contains("\"blur\",\r\n") || SOURCE.contains("\"blur\",\n"));
+        assert!(SOURCE.contains("set_timeout_with_callback_and_timeout_and_arguments_0"));
         assert!(
             SOURCE.contains(".dyn_ref::<InputEvent>()\n")
                 || SOURCE.contains(".dyn_ref::<InputEvent>()\r\n")

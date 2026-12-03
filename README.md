@@ -114,11 +114,15 @@ reads it there; Enter, Backspace, Delete, the arrows, Home, End, PageUp and Page
 Xiu, as a terminal keeps it (it types nothing yet); to leave the page by keyboard use the browser's own keys (F6, or
 Ctrl+L). A key an input method had (keyCode 229, as Safari sends the Enter that ends a composition) is the input
 method's. A browser's replacement of text (an autocorrection) is not taken: Xiu keeps the textarea empty. Text that
-gets into the textarea without a `beforeinput` Xiu could take (a script that sets its value and sends `input`, as an
-automated browser's form fill does, or an on-screen keyboard's insertText that cannot be cancelled) is read from it at
-`input` and typed once (0.22.3): what Xiu took at a `beforeinput` or a paste is taken off what the textarea holds at the
-`input` of the same task, and a composition left with no end (the focus moved) holds nothing up after a blur or the
-next key.
+gets into the textarea without a `beforeinput` Xiu could take (a script that sets its value and sends a plain `input`,
+or an on-screen keyboard's insertText that cannot be cancelled) is read from it at `input` and typed once (0.22.3): what
+Xiu took at a `beforeinput` or a paste is taken off what the textarea holds only at the `input` that follows it right
+away, of the take's own type, and a `change` (a browser sends its own as the focus leaves) is nobody's input. Nothing
+that reaches the textarea is dropped: text held while an input method may be composing is shown at the cursor and typed
+in order at the composition's end, at a blur or before the next key, and a composition left at a blur with no end is
+typed as a browser's own field keeps it. This was checked in headless Edge on a stand-in page (typed keys, insertText, a
+Japanese composition, a paste event, form fills, blurs, a hidden page, paused timers); Safari, Firefox and a real OS
+input method were not tried.
 
 Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; the layout's own V on a Latin layout,
 the V key where the layout has no Latin letters): each complete line of what is pasted is typed and entered, as if Enter

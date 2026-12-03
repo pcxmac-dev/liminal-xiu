@@ -7,7 +7,8 @@
 //!
 //! Every event is received as a DOM `Event` and turned into plain values here (`read`); what Xiu
 //! does about it is `xiu_core::browser::Textarea::on`, tested without a browser (0.22.3). An
-//! `input` or `change` that is no InputEvent (a script's) is read too, as one with no type.
+//! `input` that is no InputEvent (a script's) is read too, as one with no type; a `change` (a
+//! browser sends its own as the focus leaves) is read as nobody's input.
 //!
 //! The canvas keeps its place for focus: a click on it, or a Tab into it, gives the focus to the
 //! textarea at once.
@@ -23,7 +24,7 @@ use web_sys::{
     KeyboardEvent,
 };
 use winit::window::Window;
-use xiu_core::browser::{Reaction, Textarea, TextareaEvent, Typed};
+use xiu_core::browser::{InputInfo, Reaction, Textarea, TextareaEvent, Typed};
 use xiu_core::shell::{Effect, Shell};
 
 /// The textarea's class (its look is in xiu.css: out of sight, nothing of its own shown).
@@ -50,6 +51,8 @@ pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
     let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
     let mut changed = false;
     for t in typed {
+        #[cfg(feature = "probe")]
+        probe::given(&t);
         let effect = match t {
             Typed::Key(key) => shell.key(key),
             Typed::Text(text) => shell.paste(&text),
@@ -57,6 +60,8 @@ pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
         };
         changed |= effect != Effect::None;
     }
+    #[cfg(feature = "probe")]
+    probe::line(shell.input().0);
     changed
 }
 
@@ -88,10 +93,14 @@ pub fn attach(
             let (queue, window, area, state) =
                 (queue.clone(), window.clone(), input.clone(), state.clone());
             move |event: Event| {
+                #[cfg(feature = "probe")]
+                let before = area.value();
                 let reaction = read(name, &event, &area, &mut state.borrow_mut());
                 if let Some(reaction) = reaction {
                     act(reaction, &event, &area, &queue, &window, &state);
                 }
+                #[cfg(feature = "probe")]
+                probe::seen(name, &event, &before, &area.value());
             }
         });
     }
@@ -117,7 +126,7 @@ fn read(
     let reaction = match name {
         "keydown" => {
             let event = event.dyn_ref::<KeyboardEvent>()?;
-            let key = event.key();
+            let (key, value) = (event.key(), area.value());
             state.on(TextareaEvent::Keydown {
                 key: &key,
                 key_code: event.key_code(),
@@ -125,6 +134,7 @@ fn read(
                 ctrl: event.ctrl_key(),
                 alt: event.alt_key(),
                 meta: event.meta_key(),
+                value: &value,
             })
         }
         "beforeinput" => {
@@ -156,18 +166,23 @@ fn read(
                 TextareaEvent::CompositionUpdate(&text)
             })
         }
-        // an InputEvent's type and isComposing; a plain Event (a script's) has neither
-        "input" | "change" => {
+        // an InputEvent's type, data and isComposing; a plain Event (a script's) has none
+        "input" => {
             let typed = event
                 .dyn_ref::<InputEvent>()
-                .map(|e| (e.input_type(), e.is_composing()));
+                .map(|e| (e.input_type(), e.data(), e.is_composing()));
             let value = area.value();
             state.on(TextareaEvent::Input {
-                input_event: typed.as_ref().map(|(t, c)| (t.as_str(), *c)),
+                input_event: typed.as_ref().map(|(t, d, c)| InputInfo {
+                    input_type: t,
+                    data: d.as_deref(),
+                    is_composing: *c,
+                }),
                 value: &value,
             })
         }
-        "blur" => state.on(TextareaEvent::Blur),
+        "change" => state.on(TextareaEvent::Change),
+        "blur" => state.on(TextareaEvent::Blur(&area.value())),
         _ => return None,
     };
     Some(reaction)
@@ -186,6 +201,8 @@ fn act(
         event.prevent_default();
     }
     if !reaction.typed.is_empty() {
+        #[cfg(feature = "probe")]
+        reaction.typed.iter().for_each(probe::queued);
         queue.borrow_mut().extend(reaction.typed);
         window.request_redraw();
     }
@@ -193,8 +210,8 @@ fn act(
         area.set_value("");
     }
     if let Some(n) = reaction.end_of_task {
-        // a timeout of 0 runs once the page's current task (the beforeinput's, and the input that
-        // follows it in the same task) has ended
+        // a 0 ms timer ends the take if no event did first (it can run late: a busy page, or a
+        // hidden one whose timers are throttled; the event right after the take decides first)
         let state = state.clone();
         let end = Closure::once_into_js(move || {
             state.borrow_mut().on(TextareaEvent::TaskEnd(n));
@@ -215,6 +232,108 @@ fn listen(target: &web_sys::EventTarget, name: &str, act: impl FnMut(Event) + 's
     {
         // the page's listeners live as long as the page
         handler.forget();
+    }
+}
+
+/// What a check in a browser reads (`--features probe`, never in the build xiu/build_web.py makes):
+/// every event the textarea got (with what it held before and after Xiu acted), what the shell was
+/// given, and the line at its prompt, as JSON from the module's export `xiuProbe` (`xiuProbeClear`
+/// forgets the events and what was given). Nothing of it is in the page Xiu serves.
+#[cfg(feature = "probe")]
+mod probe {
+    use std::cell::RefCell;
+
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use web_sys::{CompositionEvent, Event, InputEvent, KeyboardEvent};
+    use xiu_core::browser::Typed;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static GIVEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static QUEUED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static LINE: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    fn quote(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('"');
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    pub fn seen(name: &str, event: &Event, before: &str, after: &str) {
+        let mut fields = vec![
+            format!("\"event\":{}", quote(name)),
+            format!("\"before\":{}", quote(before)),
+            format!("\"after\":{}", quote(after)),
+            format!("\"cancelable\":{}", event.cancelable()),
+            format!("\"prevented\":{}", event.default_prevented()),
+            format!("\"trusted\":{}", event.is_trusted()),
+        ];
+        if let Some(e) = event.dyn_ref::<InputEvent>() {
+            fields.push(format!("\"inputType\":{}", quote(&e.input_type())));
+            fields.push(format!("\"data\":{}", quote(&e.data().unwrap_or_default())));
+            fields.push(format!("\"isComposing\":{}", e.is_composing()));
+        } else if let Some(e) = event.dyn_ref::<KeyboardEvent>() {
+            fields.push(format!("\"key\":{}", quote(&e.key())));
+            fields.push(format!("\"keyCode\":{}", e.key_code()));
+            fields.push(format!("\"isComposing\":{}", e.is_composing()));
+        } else if let Some(e) = event.dyn_ref::<CompositionEvent>() {
+            fields.push(format!("\"data\":{}", quote(&e.data().unwrap_or_default())));
+        } else {
+            fields.push("\"plain\":true".to_string());
+        }
+        EVENTS.with(|e| e.borrow_mut().push(format!("{{{}}}", fields.join(","))));
+    }
+
+    fn typed(typed: &Typed) -> String {
+        let (kind, text) = match typed {
+            Typed::Key(key) => ("key", format!("{key:?}")),
+            Typed::Text(text) => ("text", text.clone()),
+            Typed::Preedit(text) => ("preedit", text.clone()),
+        };
+        format!("[{},{}]", quote(kind), quote(&text))
+    }
+
+    /// Queued for the shell at an event (it is given them at the next frame).
+    pub fn queued(t: &Typed) {
+        QUEUED.with(|q| q.borrow_mut().push(typed(t)));
+    }
+
+    /// Given to the shell at a frame.
+    pub fn given(t: &Typed) {
+        GIVEN.with(|g| g.borrow_mut().push(typed(t)));
+    }
+
+    pub fn line(text: &str) {
+        LINE.with(|l| *l.borrow_mut() = text.to_string());
+    }
+
+    #[wasm_bindgen(js_name = xiuProbe)]
+    pub fn xiu_probe() -> String {
+        let events = EVENTS.with(|e| e.borrow().join(","));
+        let given = GIVEN.with(|g| g.borrow().join(","));
+        let queued = QUEUED.with(|q| q.borrow().join(","));
+        let line = LINE.with(|l| quote(&l.borrow()));
+        format!(
+            "{{\"events\":[{events}],\"queued\":[{queued}],\"given\":[{given}],\"line\":{line}}}"
+        )
+    }
+
+    #[wasm_bindgen(js_name = xiuProbeClear)]
+    pub fn xiu_probe_clear() {
+        EVENTS.with(|e| e.borrow_mut().clear());
+        GIVEN.with(|g| g.borrow_mut().clear());
+        QUEUED.with(|q| q.borrow_mut().clear());
     }
 }
 

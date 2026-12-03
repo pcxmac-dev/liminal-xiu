@@ -11,6 +11,11 @@ repository.workspace = true
 name = "liminal-xiu"
 path = "src/main.rs"
 
+[features]
+# a browser check's view of the textarea's events and of what the shell was given (web_input.rs's `probe`): built only
+# for a check's own page, never by xiu/build_web.py
+probe = []
+
 [dependencies]
 xiu-core.workspace = true
 xiu-render.workspace = true

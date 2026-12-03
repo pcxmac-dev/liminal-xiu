@@ -4,11 +4,10 @@
 
 Text that reaches Xiu's textarea in a browser without a `beforeinput` Xiu could take is typed once (the failed-tasks
 log's "Xiu in the browser" entry: 0.22.1 read beforeinput, paste and composition events from Rust; these were the
-ways still left out). Fixed in code and tested natively (the event logic as pure functions); not yet tried in a
-browser.
-- **A script's value** (`xiu_core::browser::after_input`): a page script or an automated browser that sets the
-  textarea's value and sends a plain `input` (or `change`) event, no InputEvent and no `beforeinput` (a form fill), is
-  typed at that event. 0.22.2's `input` listener took only an InputEvent, so a plain Event never reached it and the
+ways still left out). The event logic is tested natively, and the wasm build was checked in headless Edge on a
+stand-in page (below); Safari, Firefox and a real OS input method were not tried.
+- **A script's value** (`xiu_core::browser::after_input`): a page script that sets the textarea's value and sends a
+  plain `input` event, no InputEvent and no `beforeinput` (a form fill done that way), is typed at that event. 0.22.2's `input` listener took only an InputEvent, so a plain Event never reached it and the
   text stayed in the textarea.
 - **A `beforeinput` that cannot be cancelled** (some on-screen keyboards' insertText): its text is not taken there
   (`before_input` now takes `cancelable`) but read from the textarea at `input`. 0.22.2 typed such text once, at
@@ -20,19 +19,37 @@ browser.
   ends and deletions (keys, taken at `beforeinput`), undo, redo and formatting. The textarea is emptied after every
   such event as before. Native builds are unchanged.
 - **Typed once, kept track of** (`xiu_core::browser::Textarea`): the text Xiu takes at a `beforeinput` or a `paste` is
-  noted until the page's task ends (a timeout of 0) and taken off what the textarea holds at an `input` of that task,
-  so text that gets there although its default was prevented (a browser's or an input method's quirk, a script that
-  sends `input` whatever defaultPrevented says) is not typed a second time; an `input` of a later task reads the
-  textarea whole.
+  noted as a take, and taken off what the textarea holds at the `input` that follows it, so text that gets there
+  although its default was prevented (a browser's or an input method's quirk, a script that sends `input` whatever
+  defaultPrevented says) is not typed a second time. The take is matched by sequence: only the textarea's very next
+  event, and only an InputEvent of the take's own type (and data) is its follow-up; any other event drops it. A 0 ms
+  timer set at the take drops it too, but that timer can run late (a busy page; a hidden one whose timers are
+  throttled), so a script's plain `input` that comes before it (a form fill after a test's insertText) is never cut.
 - **The composing flag lets go**: besides `compositionend`, it goes down at a `blur`, at a `keydown` no input method
   had (isComposing false, keyCode not 229, key not "Process") and at an `input` no input method sends (a script's plain
   event, a paste, a yank), so a composition that ends with no `compositionend` in the textarea (the focus moved) no
-  longer holds the textarea's input up; a blur also takes a composition's text off the cursor.
-- **One pure function for every textarea event** (`Textarea::on`): web_input.rs receives each as a DOM `Event`, reads
-  it into plain values (an `input` that is no InputEvent as one with no type) and does what `on` returns; the
-  composing state it works out is the one `after_input` gets (web_input.rs's own early return is gone). Its tests run
-  natively, and a native test pins web_input.rs's source to receiving `input` and `change` as plain Events, as no test
-  of the repo runs in a browser.
+  longer holds the textarea's input up. Both the event's own isComposing and the flag keep an `input` from being typed.
+- **A `change` is nobody's input**: a browser sends its own as the focus leaves a field whose value changed (a
+  composition's text still there, say), so Xiu types nothing at it and its composing flag stays as it was; what the
+  textarea holds is typed at the next key, input or blur.
+- **Nothing held is dropped**: while the flag is up, an insertText with isComposing false (WebKit's commit before
+  `compositionend`, or an on-screen keyboard's text with the flag stuck) is held, shown at the cursor and left in the
+  textarea; at `compositionend` it is typed in order before the composed text (once: a held commit is the composed
+  text), and when the flag lets go (a blur, a key, an input no input method sends) everything the textarea holds is
+  typed before what came. A composition still in the textarea at a blur is typed as committed, as a browser's own
+  field keeps it; a `compositionend` for it right after the blur types nothing more.
+- **One state machine for every textarea event** (`Textarea::on`): web_input.rs receives each as a DOM `Event`, reads
+  it into plain values (an `input` that is no InputEvent as one with no type, a `change` as nobody's input) and does
+  what `on` returns. Its tests run natively, and a native test pins web_input.rs's source to receiving `input` as a
+  plain Event, listening to `blur` and setting the take's timer.
+- **Checked in headless Edge**: built for wasm32 with the `probe` feature (web_input.rs: what the textarea got and the
+  shell was given, read through the module's `xiuProbe` export; never in build_web.py's build) on a stand-in page,
+  over CDP: typed keys, Input.insertText, a Japanese composition (Input.imeSetComposition), a paste event, form fills
+  (input and change, change alone), a composition and typed text at a blur, a hidden page, the flag stuck with held
+  text (a blur, a composition, a key after it), and paused timers (CDP virtual time): each typed once, 14 of 14. With
+  the logic before this round's fixes 4 of those fail (held text lost at a blur and at `compositionend`, typed out of
+  order at a key, a form fill cut to its last letter under a timer that has not run). In that Edge the hidden page's
+  0 ms timer was not throttled, so the paused timers stand in for a late one.
 
 ## 0.22.2 (2026-12-02)
 
