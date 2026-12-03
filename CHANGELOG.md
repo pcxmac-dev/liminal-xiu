@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.22.3 (2026-12-02)
+
+Text that reaches Xiu's textarea in a browser without a `beforeinput` Xiu could take is typed once (the failed-tasks
+log's "Xiu in the browser" entry: 0.22.1 read beforeinput, paste and composition events from Rust; these were the
+ways still left out).
+- **A script's value** (`xiu_core::browser::after_input`): a page script or an automated browser that sets the
+  textarea's value and sends a plain `input` (or `change`) event, no InputEvent and no `beforeinput` (a form fill), is
+  typed at that event; 0.22.2 ignored the plain event and left the text in the textarea.
+- **A `beforeinput` that cannot be cancelled** (some on-screen keyboards' insertText): its text is not taken there
+  (`before_input` now takes `cancelable`) but read from the textarea at `input`, so it is typed once, not twice.
+- Insertions not taken at `beforeinput` (insertFromPaste with no `paste` event first, insertFromYank) are read at
+  `input` too. Never read there: a composition (isComposing, or between Xiu's own compositionstart and compositionend,
+  as WebKit's last `input` of one comes before its end) and its input types, a replacement (an autocorrection), line
+  ends and deletions (keys, taken at `beforeinput`), undo, redo and formatting. The textarea is emptied after every
+  such event as before. Native builds are unchanged.
+
 ## 0.22.2 (2026-12-02)
 
 The review of 0.22.1's fixes (its findings judged real, and those judged not real that still held).

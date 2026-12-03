@@ -8,7 +8,7 @@
 //! The canvas keeps its place for focus: a click on it, or a Tab into it, gives the focus to the
 //! textarea at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ use web_sys::{
     KeyboardEvent,
 };
 use winit::window::Window;
-use xiu_core::browser::{Input, Keydown, before_input, keydown};
+use xiu_core::browser::{Input, Keydown, after_input, before_input, keydown};
 use xiu_core::shell::{Effect, Key, Shell};
 
 /// The textarea's class (its look is in xiu.css: out of sight, nothing of its own shown).
@@ -108,7 +108,11 @@ pub fn attach(
     // text inserted (a key's character, insertText, an on-screen keyboard), line ends, deletions
     listen(&input, "beforeinput", {
         let push = push.clone();
-        move |event: InputEvent| match before_input(&event.input_type(), event.data().as_deref()) {
+        move |event: InputEvent| match before_input(
+            &event.input_type(),
+            event.data().as_deref(),
+            event.cancelable(),
+        ) {
             Some(Input::Text(text)) => {
                 event.prevent_default();
                 push(Typed::Text(text));
@@ -134,13 +138,21 @@ pub fn attach(
             }
         }
     });
+    // whether an input method composes: between compositionstart and compositionend (WebKit's last
+    // input of a composition comes before its compositionend, with isComposing false)
+    let composing = Rc::new(Cell::new(false));
+    listen(&input, "compositionstart", {
+        let composing = composing.clone();
+        move |_: CompositionEvent| composing.set(true)
+    });
     listen(&input, "compositionupdate", {
         let push = push.clone();
         move |event: CompositionEvent| push(Typed::Preedit(event.data().unwrap_or_default()))
     });
     listen(&input, "compositionend", {
-        let (push, area) = (push.clone(), input.clone());
+        let (push, area, composing) = (push.clone(), input.clone(), composing.clone());
         move |event: CompositionEvent| {
+            composing.set(false);
             push(Typed::Preedit(String::new()));
             let text = event.data().unwrap_or_default();
             if !text.is_empty() {
@@ -149,15 +161,25 @@ pub fn attach(
             area.set_value("");
         }
     });
-    // what the browser left in the textarea (a composition's text) never stays there
-    listen(&input, "input", {
-        let area = input.clone();
-        move |event: InputEvent| {
-            if !event.is_composing() {
+    // what got into the textarea with no beforeinput taken (a script's value and its plain input
+    // event, a beforeinput that could not be cancelled) is typed once (0.22.3); a composition's
+    // text stays until compositionend; nothing else ever stays there
+    for name in ["input", "change"] {
+        listen(&input, name, {
+            let (push, area, composing) = (push.clone(), input.clone(), composing.clone());
+            move |event: Event| {
+                let typed = event.dyn_ref::<InputEvent>();
+                if composing.get() || typed.is_some_and(|e| e.is_composing()) {
+                    return;
+                }
+                let kind = typed.map(|e| e.input_type());
+                if let Some(text) = after_input(kind.as_deref(), &area.value(), false) {
+                    push(Typed::Text(text));
+                }
                 area.set_value("");
             }
-        }
-    });
+        });
+    }
     // the canvas's focus is the textarea's: a click or a Tab on the canvas types here
     listen(canvas, "focus", {
         let area = input.clone();

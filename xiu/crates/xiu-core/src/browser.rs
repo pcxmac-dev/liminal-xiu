@@ -79,10 +79,14 @@ pub enum Input {
 /// What a `beforeinput` of `input_type` with `data` brings, and whether it is taken (its default
 /// action then prevented, so the textarea stays empty). A composition's text is not taken here:
 /// it comes with the composition's own events. A paste is read from its `paste` event.
-pub fn before_input(input_type: &str, data: Option<&str>) -> Option<Input> {
+///
+/// Text is taken only from a `beforeinput` that can be cancelled (0.22.3): one that cannot (some
+/// on-screen keyboards' insertText) puts its text in the textarea whatever Xiu does, so it is read
+/// from there at `input` (`after_input`) and typed once, not here and there both.
+pub fn before_input(input_type: &str, data: Option<&str>, cancelable: bool) -> Option<Input> {
     match input_type {
         "insertReplacementText" => Some(Input::Drop),
-        "insertText" | "insertFromDrop" => data
+        "insertText" | "insertFromDrop" if cancelable => data
             .filter(|d| !d.is_empty())
             .map(|d| Input::Text(d.to_string())),
         "insertLineBreak" | "insertParagraph" => Some(Input::Key(Key::Enter)),
@@ -90,6 +94,36 @@ pub fn before_input(input_type: &str, data: Option<&str>) -> Option<Input> {
         "deleteContentForward" => Some(Input::Key(Key::Delete)),
         _ => None,
     }
+}
+
+/// What the textarea holds at an `input` (or `change`) event that is to be typed (0.22.3): text
+/// that got there with no `beforeinput` Xiu took. A script that sets the field's value and sends
+/// a plain `input` event (an automated browser's form fill: `input_type` None, as the event is no
+/// InputEvent), a `beforeinput` that could not be cancelled, an insertion Xiu does not take at
+/// `beforeinput` (insertFromPaste where no `paste` event came first, insertFromYank). The textarea
+/// is emptied after every such event whatever this says, so nothing is ever typed twice from it.
+///
+/// Not typed: anything while an input method composes (`composing`: the event's isComposing, or
+/// Xiu's own note that a composition started and has not ended; its text comes at
+/// `compositionend`, and WebKit's last `input` of a composition can come before that); the
+/// composition's own input types; a replacement (an autocorrection: its word was typed already);
+/// line ends and deletions (keys, taken at `beforeinput`); undo, redo and formatting.
+pub fn after_input(input_type: Option<&str>, value: &str, composing: bool) -> Option<String> {
+    if composing || value.is_empty() {
+        return None;
+    }
+    let typed = match input_type {
+        None | Some("") => true,
+        Some(
+            "insertReplacementText"
+            | "insertCompositionText"
+            | "insertFromComposition"
+            | "insertLineBreak"
+            | "insertParagraph",
+        ) => false,
+        Some(other) => other.starts_with("insert"),
+    };
+    typed.then(|| value.to_string())
 }
 
 #[cfg(test)]
@@ -163,39 +197,117 @@ mod tests {
     #[test]
     fn inserted_text_and_line_ends_come_from_beforeinput() {
         assert_eq!(
-            before_input("insertText", Some("修 paste test")),
+            before_input("insertText", Some("修 paste test"), true),
             Some(Input::Text("修 paste test".into()))
         );
         // a replacement of text the empty textarea never held is dropped, never typed twice
         assert_eq!(
-            before_input("insertReplacementText", Some("x")),
+            before_input("insertReplacementText", Some("x"), true),
             Some(Input::Drop)
         );
-        assert_eq!(before_input("insertText", Some("")), None);
-        assert_eq!(before_input("insertText", None), None);
+        assert_eq!(before_input("insertText", Some(""), true), None);
+        assert_eq!(before_input("insertText", None, true), None);
         assert_eq!(
-            before_input("insertLineBreak", None),
+            before_input("insertLineBreak", None, true),
             Some(Input::Key(Key::Enter))
         );
         assert_eq!(
-            before_input("insertParagraph", None),
+            before_input("insertParagraph", None, true),
             Some(Input::Key(Key::Enter))
         );
         assert_eq!(
-            before_input("deleteContentBackward", None),
+            before_input("deleteContentBackward", None, true),
             Some(Input::Key(Key::Backspace))
         );
         assert_eq!(
-            before_input("deleteContentForward", None),
+            before_input("deleteContentForward", None, true),
             Some(Input::Key(Key::Delete))
         );
     }
 
     #[test]
     fn a_composition_and_a_paste_are_not_taken_from_beforeinput() {
-        assert_eq!(before_input("insertCompositionText", Some("し")), None);
-        assert_eq!(before_input("insertFromComposition", Some("修")), None);
-        assert_eq!(before_input("insertFromPaste", Some("x")), None);
-        assert_eq!(before_input("historyUndo", None), None);
+        assert_eq!(
+            before_input("insertCompositionText", Some("し"), true),
+            None
+        );
+        assert_eq!(
+            before_input("insertFromComposition", Some("修"), true),
+            None
+        );
+        assert_eq!(before_input("insertFromPaste", Some("x"), true), None);
+        assert_eq!(before_input("historyUndo", None, true), None);
+    }
+
+    #[test]
+    fn text_from_a_beforeinput_that_cannot_be_cancelled_is_left_to_input() {
+        // the browser puts it in the textarea whatever Xiu does: read there, it is typed once
+        assert_eq!(before_input("insertText", Some("a"), false), None);
+        assert_eq!(before_input("insertFromDrop", Some("a"), false), None);
+        assert_eq!(
+            after_input(Some("insertText"), "a", false),
+            Some("a".into())
+        );
+        // keys and a replacement are still taken (the textarea is empty: nothing to undo there)
+        assert_eq!(
+            before_input("deleteContentBackward", None, false),
+            Some(Input::Key(Key::Backspace))
+        );
+        assert_eq!(
+            before_input("insertLineBreak", None, false),
+            Some(Input::Key(Key::Enter))
+        );
+        assert_eq!(
+            before_input("insertReplacementText", Some("x"), false),
+            Some(Input::Drop)
+        );
+    }
+
+    #[test]
+    fn what_a_script_left_in_the_textarea_is_typed_at_input() {
+        // a form fill: the value set and a plain input event (no InputEvent, so no type)
+        assert_eq!(
+            after_input(None, "修 inserted\nls", false),
+            Some("修 inserted\nls".into())
+        );
+        assert_eq!(after_input(Some(""), "x", false), Some("x".into()));
+        // insertions Xiu does not take at beforeinput
+        assert_eq!(
+            after_input(Some("insertFromPaste"), "p", false),
+            Some("p".into())
+        );
+        assert_eq!(
+            after_input(Some("insertFromYank"), "y", false),
+            Some("y".into())
+        );
+        // an empty textarea (what Xiu took at beforeinput never got there) types nothing
+        assert_eq!(after_input(None, "", false), None);
+        assert_eq!(after_input(Some("insertText"), "", false), None);
+    }
+
+    #[test]
+    fn a_composition_line_ends_and_a_replacement_are_never_typed_at_input() {
+        // while composing (the event says so, or Xiu saw compositionstart and no end yet)
+        assert_eq!(after_input(None, "し", true), None);
+        assert_eq!(after_input(Some("insertText"), "し", true), None);
+        // WebKit's last input of a composition, before compositionend, isComposing false
+        assert_eq!(
+            after_input(Some("insertFromComposition"), "修", false),
+            None
+        );
+        assert_eq!(
+            after_input(Some("insertCompositionText"), "修", false),
+            None
+        );
+        // an autocorrection's word was typed already; line ends and deletions are keys
+        assert_eq!(
+            after_input(Some("insertReplacementText"), "word", false),
+            None
+        );
+        assert_eq!(after_input(Some("insertLineBreak"), "\n", false), None);
+        assert_eq!(after_input(Some("insertParagraph"), "\n", false), None);
+        assert_eq!(after_input(Some("deleteContentBackward"), "a", false), None);
+        assert_eq!(after_input(Some("historyUndo"), "a", false), None);
+        assert_eq!(after_input(Some("formatBold"), "a", false), None);
     }
 }
