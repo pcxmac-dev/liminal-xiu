@@ -31,6 +31,9 @@ pub fn typed_shell(
 ) -> Shell {
     let mut shell = Shell::new(info);
     shell.set_animation(animation);
+    // the schemes compiled in, as the window has them: a typed `scheme set` chooses among them
+    let schemes = crate::schemes::registry();
+    shell.set_schemes(&schemes.names(), schemes.default_name());
     shell.resize(grid.0, grid.1);
     for line in typed {
         shell.key(Key::Text(line.clone()));
@@ -70,6 +73,11 @@ pub fn run(args: &Snapshot) -> i32 {
     // the shell, kept for a bench's frames: each asks it again, as the window does
     let kept: std::cell::RefCell<Option<Shell>> = std::cell::RefCell::new(None);
     let drawn = snapshot(
+        crate::schemes::registry(),
+        || {
+            let kept = kept.borrow();
+            kept.as_ref().and_then(|s| s.scheme().map(str::to_string))
+        },
         &order,
         args.size,
         args.scale,
@@ -217,6 +225,22 @@ mod tests {
         assert!(!typed_shell(info(), &off, (80, 24), true).animation());
         let on = vec!["mystify on".to_string()];
         assert!(typed_shell(info(), &on, (80, 24), false).animation());
+    }
+
+    #[test]
+    fn a_snapshot_has_the_schemes_and_a_typed_scheme_set_chooses_one() {
+        let shell = typed_shell(info(), &[], (80, 24), true);
+        assert_eq!(shell.scheme(), Some("mystify"));
+        let typed = vec![
+            "scheme list".to_string(),
+            "scheme set mystify".to_string(),
+            "scheme set nothing".to_string(),
+        ];
+        let shell = typed_shell(info(), &typed, (80, 24), true);
+        assert_eq!(shell.scheme(), Some("mystify"));
+        let said: Vec<&str> = shell.lines().map(|l| l.text.as_str()).collect();
+        assert!(said.iter().any(|l| l.starts_with("* mystify ")), "{said:?}");
+        assert!(said.contains(&"scheme: no scheme called nothing (scheme list lists them)"));
     }
 
     #[test]

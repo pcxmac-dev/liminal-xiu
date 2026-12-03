@@ -4,8 +4,9 @@
 //! scale (devicePixelRatio) as natively. The only JavaScript is wasm-bindgen's generated loader
 //! that starts this module; everything the page does is Rust calling the browser through web-sys.
 //!
-//! Behind the text the animation moves (`xiu_core::mystify`): while it runs each presented frame
-//! asks for the next through winit's redraw, which is the browser's requestAnimationFrame.
+//! Behind the text the scheme chosen moves (`crate::schemes`, `scheme set`; on and off as
+//! `xiu_core::mystify` says): while it runs each presented frame asks for the next through
+//! winit's redraw, which is the browser's requestAnimationFrame.
 //!
 //! Typed text, pastes and an input method's composition come through a textarea of Xiu's own
 //! beside the canvas (`web_input.rs`), which holds the keyboard's focus.
@@ -187,6 +188,9 @@ impl WebXiu {
                     platform: Platform::Browser,
                 });
                 shell.set_animation(self.animation);
+                // the schemes compiled in (crate::schemes): the first drawn until `scheme set`
+                let schemes = crate::schemes::registry();
+                shell.set_schemes(&schemes.names(), schemes.default_name());
                 self.shell = Some(shell);
                 // the page's scale may have changed while the renderer was starting (a
                 // ScaleFactorChanged then found no renderer): the text at the scale it is now
@@ -194,6 +198,7 @@ impl WebXiu {
                 if let Some(window) = &self.window {
                     renderer.set_scale(window.scale_factor());
                 }
+                renderer.set_schemes(schemes);
                 self.renderer = Some(renderer);
             }
             Err(e) => self.fail(&no_renderer_message(&e.failures)),
@@ -238,6 +243,10 @@ impl WebXiu {
                 web_input::place(input, at.0 as f64, at.1 as f64, at.2 as f64);
                 self.placed = Some(at);
             }
+        }
+        // the scheme the shell has chosen (`scheme set`), drawn from this frame on
+        if let Some(name) = shell.scheme() {
+            renderer.set_scheme(name);
         }
         let animation = shell
             .animation()

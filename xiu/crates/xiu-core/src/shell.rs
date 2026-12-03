@@ -157,6 +157,10 @@ pub struct Shell {
     input_changes: u64,
     /// Whether "the line is full" was said for the line being typed.
     full_said: bool,
+    /// The background schemes the app draws from (`scheme list`): each one's name and what it
+    /// draws, in the app's order; and the one drawn (`scheme set`, for this session only).
+    schemes: Vec<(String, String)>,
+    scheme: Option<String>,
     rows: RefCell<Rows>,
 }
 
@@ -189,6 +193,8 @@ impl Shell {
             scrollback_changes: 0,
             input_changes: 0,
             full_said: false,
+            schemes: Vec::new(),
+            scheme: None,
             rows: RefCell::new(Rows::default()),
             info,
         };
@@ -211,6 +217,24 @@ impl Shell {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// The background schemes the app draws from (0.22.5), each one's name and what it draws, in
+    /// its order, and the one it draws now: what `scheme list` lists and `scheme set` chooses
+    /// from. A `current` that is not among them is taken as none.
+    pub fn set_schemes(&mut self, schemes: &[(&str, &str)], current: Option<&str>) {
+        self.schemes = schemes
+            .iter()
+            .map(|(name, what)| (name.to_string(), what.to_string()))
+            .collect();
+        self.scheme = current
+            .filter(|c| schemes.iter().any(|(name, _)| name == c))
+            .map(str::to_string);
+    }
+
+    /// The scheme to draw behind the text (`scheme set` changes it); none when the app gave none.
+    pub fn scheme(&self) -> Option<&str> {
+        self.scheme.as_deref()
     }
 
     /// Whether the animation behind the text runs ([`crate::mystify`]).
@@ -450,6 +474,7 @@ impl Shell {
                 LineKind::Output,
             ),
             "whoami" => self.push(self.info.account.clone(), LineKind::Output),
+            "scheme" => self.scheme_command(rest.trim()),
             "mystify" => {
                 let on = match rest.trim() {
                     "" => Some(!self.animation),
@@ -486,6 +511,75 @@ impl Shell {
             ),
         }
         Effect::Redraw
+    }
+
+    /// `scheme`: the scheme drawn behind the text; `scheme list`: every scheme the app has, the one
+    /// drawn marked; `scheme set NAME`: draw NAME from now on (this session only; the name as
+    /// listed, in any case).
+    fn scheme_command(&mut self, args: &str) {
+        // while the animation is off nothing is drawn behind the text, whichever scheme it is
+        let off = if self.animation {
+            ""
+        } else {
+            " (the animation is off: mystify on shows it)"
+        };
+        let mut words = args.split_whitespace();
+        match (words.next(), words.next(), words.next()) {
+            (None, ..) => {
+                let text = match &self.scheme {
+                    Some(name) => format!("scheme: {name}{off}"),
+                    None => "scheme: none (this Xiu has no schemes)".to_string(),
+                };
+                self.push(text, LineKind::Output);
+            }
+            (Some("list"), None, _) => {
+                if self.schemes.is_empty() {
+                    self.push(
+                        "no schemes: nothing is drawn behind the text".into(),
+                        LineKind::Output,
+                    );
+                }
+                let width = self
+                    .schemes
+                    .iter()
+                    .map(|(name, _)| name.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                for (name, what) in self.schemes.clone() {
+                    let mark = if self.scheme.as_deref() == Some(name.as_str()) {
+                        '*'
+                    } else {
+                        ' '
+                    };
+                    self.push(format!("{mark} {name:<width$}  {what}"), LineKind::Output);
+                }
+            }
+            (Some("set"), Some(wanted), None) => {
+                let found = self
+                    .schemes
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(name, _)| name.clone());
+                match found {
+                    Some(name) => {
+                        self.push(format!("scheme: {name}{off}"), LineKind::Output);
+                        self.scheme = Some(name);
+                    }
+                    None => self.push(
+                        format!("scheme: no scheme called {wanted} (scheme list lists them)"),
+                        LineKind::Error,
+                    ),
+                }
+            }
+            (Some("set"), None, _) => self.push(
+                "scheme set: say which (scheme list lists them)".into(),
+                LineKind::Error,
+            ),
+            _ => self.push(
+                "scheme: say list, set NAME, or nothing to see the one drawn".into(),
+                LineKind::Error,
+            ),
+        }
     }
 
     /// The prompt's line as shown: the prompt, the text before the cursor, what an input method
@@ -679,7 +773,7 @@ pub fn banner(info: &ShellInfo) -> String {
 }
 
 /// The built-in commands and what each does, as `help` lists them.
-pub fn commands(platform: Platform) -> [(&'static str, &'static str); 8] {
+pub fn commands(platform: Platform) -> [(&'static str, &'static str); 9] {
     let (whoami, exit) = match platform {
         Platform::Native => (
             "the account Xiu runs as on this computer",
@@ -701,8 +795,12 @@ pub fn commands(platform: Platform) -> [(&'static str, &'static str); 8] {
         ("version", "Xiu's version"),
         ("whoami", whoami),
         (
+            "scheme",
+            "the scheme behind the text: list, set NAME, or the one drawn",
+        ),
+        (
             "mystify",
-            "the moving lines behind the text: on, off, or switched",
+            "the animation behind the text: on, off, or switched",
         ),
         ("exit", exit),
     ]
@@ -1045,6 +1143,106 @@ mod tests {
         );
         s.set_animation(false);
         assert!(!s.animation());
+    }
+
+    #[test]
+    fn scheme_names_the_one_drawn_lists_them_and_sets_one_for_the_session() {
+        let mut s = shell();
+        s.set_schemes(
+            &[
+                ("mystify", "lines, and a ball in a box"),
+                ("plasma", "colours"),
+            ],
+            Some("mystify"),
+        );
+        assert_eq!(s.scheme(), Some("mystify"));
+        assert_eq!(type_line(&mut s, "scheme"), Effect::Redraw);
+        type_line(&mut s, "scheme list");
+        assert_eq!(type_line(&mut s, "scheme set plasma"), Effect::Redraw);
+        assert_eq!(s.scheme(), Some("plasma"));
+        type_line(&mut s, "scheme list");
+        // a name as listed, in any case
+        type_line(&mut s, "  scheme   set   MYSTIFY ");
+        assert_eq!(s.scheme(), Some("mystify"));
+        // while the animation is off, a word on why nothing shows
+        type_line(&mut s, "mystify off");
+        type_line(&mut s, "scheme");
+        assert_eq!(
+            outputs(&s)[1..],
+            [
+                "scheme: mystify",
+                "* mystify  lines, and a ball in a box",
+                "  plasma   colours",
+                "scheme: plasma",
+                "  mystify  lines, and a ball in a box",
+                "* plasma   colours",
+                "scheme: mystify",
+                "mystify: off",
+                "scheme: mystify (the animation is off: mystify on shows it)",
+            ]
+        );
+    }
+
+    #[test]
+    fn scheme_refuses_what_it_cannot_do_and_keeps_the_one_drawn() {
+        let mut s = shell();
+        s.set_schemes(&[("mystify", "lines")], Some("mystify"));
+        for line in [
+            "scheme set nothing",
+            "scheme set",
+            "scheme sideways",
+            "scheme set a b",
+            "scheme list all",
+        ] {
+            assert_eq!(type_line(&mut s, line), Effect::Redraw);
+        }
+        assert_eq!(s.scheme(), Some("mystify"));
+        let errors: Vec<String> = s
+            .lines()
+            .filter(|l| l.kind == LineKind::Error)
+            .map(|l| l.text.clone())
+            .collect();
+        let say = "scheme: say list, set NAME, or nothing to see the one drawn";
+        assert_eq!(
+            errors,
+            [
+                "scheme: no scheme called nothing (scheme list lists them)",
+                "scheme set: say which (scheme list lists them)",
+                say,
+                say,
+                say,
+            ]
+        );
+        // none given by the app: nothing to list or to set
+        let mut bare = shell();
+        assert_eq!(bare.scheme(), None);
+        type_line(&mut bare, "scheme");
+        type_line(&mut bare, "scheme list");
+        type_line(&mut bare, "scheme set mystify");
+        assert_eq!(
+            outputs(&bare)[1..],
+            [
+                "scheme: none (this Xiu has no schemes)",
+                "no schemes: nothing is drawn behind the text",
+                "scheme: no scheme called mystify (scheme list lists them)",
+            ]
+        );
+        // a current one the app does not list is none
+        bare.set_schemes(&[("mystify", "lines")], Some("other"));
+        assert_eq!(bare.scheme(), None);
+    }
+
+    #[test]
+    fn help_lists_scheme() {
+        let mut s = shell();
+        type_line(&mut s, "help");
+        assert!(
+            outputs(&s)
+                .iter()
+                .any(|l| l.starts_with("scheme ") && l.contains("set NAME")),
+            "{:?}",
+            outputs(&s)
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/xiu-core", "crates/xiu-scheme", "crates/xiu-render", "crates/xiu-app"]
 
 [workspace.package]
-version = "0.22.3"
+version = "0.22.5"
 edition = "2024"
 # the newest floor in the locked graph: cosmic-text 0.19 (through glyphon 0.12) needs 1.89 (CI's xiu-msrv job)
 rust-version = "1.89"
@@ -14,6 +14,9 @@ repository = "https://github.com/pcxmac-dev/liminal-xiu"
 xiu-core = { path = "crates/xiu-core" }
 xiu-render = { path = "crates/xiu-render" }
 xiu-scheme = { path = "crates/xiu-scheme" }
+# The background schemes compiled in (0.22.5): plugin-xiu-demos at a commit of its own (xiu-app's src/schemes.rs adds
+# them to the registry). It implements crates/xiu-scheme as liminal-xiu has it: the [patch] below.
+xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev = "883e27f30ce5f3acd692026986039f69b284ffa3" }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 pollster = "0.4"
@@ -33,3 +36,10 @@ web-sys = "0.3"
 
 [profile.release]
 lto = "thin"
+
+# plugin-xiu-demos names xiu-scheme by a commit of this repository: built here it gets this workspace's own
+# crates/xiu-scheme instead, so the plug-in's schemes implement the very trait Xiu's host calls (one copy of it in
+# the build, whatever commit the plug-in names). Its DESIGN.md says what changes in both repositories when the
+# trait does.
+[patch."https://github.com/pcxmac-dev/liminal-xiu"]
+xiu-scheme = { path = "crates/xiu-scheme" }

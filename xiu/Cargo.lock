@@ -2960,7 +2960,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "0.22.3"
+version = "0.22.5"
 dependencies = [
  "arboard",
  "env_logger",
@@ -2972,12 +2972,14 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "xiu-core",
+ "xiu-demos",
  "xiu-render",
+ "xiu-scheme",
 ]
 
 [[package]]
 name = "xiu-core"
-version = "0.22.3"
+version = "0.22.5"
 dependencies = [
  "log",
  "unicode-segmentation",
@@ -2986,8 +2988,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-demos"
+version = "0.1.0"
+source = "git+https://github.com/pcxmac-dev/plugin-xiu-demos?rev=883e27f30ce5f3acd692026986039f69b284ffa3#883e27f30ce5f3acd692026986039f69b284ffa3"
+dependencies = [
+ "log",
+ "wgpu",
+ "xiu-scheme",
+]
+
+[[package]]
 name = "xiu-render"
-version = "0.22.3"
+version = "0.22.5"
 dependencies = [
  "glyphon",
  "log",
@@ -2996,11 +3008,12 @@ dependencies = [
  "web-sys",
  "wgpu",
  "xiu-core",
+ "xiu-scheme",
 ]
 
 [[package]]
 name = "xiu-scheme"
-version = "0.22.3"
+version = "0.22.5"
 dependencies = [
  "log",
  "wgpu",

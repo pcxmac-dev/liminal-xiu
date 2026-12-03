@@ -11,7 +11,9 @@ Python app in `src/`, which it replaces in time.
 `xiu/` is a Cargo workspace: `xiu-core` (where the window opens, where its place is kept, the renderer order, the
 title, and the text shell: its line editing, history, scrollback, commands and UTF-8 widths; tested without a window),
 `xiu-render` (the drawing surface and the shell's text on it: wgpu on Vulkan with OpenGL as the fallback, or in a
-browser WebGPU with WebGL as the fallback; no DirectX or Metal is compiled in; the text through glyphon) and `xiu-app`
+browser WebGPU with WebGL as the fallback; no DirectX or Metal is compiled in; the text through glyphon), `xiu-scheme`
+(what a background scheme drawn behind the text implements, the registry of those compiled in and the host that runs
+the one chosen; the schemes themselves come from plug-ins, plugin-xiu-demos first, as Cargo dependencies) and `xiu-app`
 (the executable, `liminal-xiu`, also built for a browser).
 
 ### In a terminal
@@ -26,14 +28,14 @@ Then, from any terminal:
 
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
-liminal-xiu --no-animation         # the same, without the lines moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.3
+liminal-xiu --no-animation         # the same, without the scheme moving behind the text
+liminal-xiu --version              # liminal-xiu 0.22.5
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
 liminal-xiu --snapshot shot.png --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window's first line names Xiu and its renderer ("Liminal 修 0.22.3 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window's first line names Xiu and its renderer ("Liminal 修 0.22.5 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -42,12 +44,17 @@ the window, as its close button does); anything else is answered in one line. Th
 Consolas on Windows, with Microsoft YaHei or Yu Gothic for CJK; DejaVu Sans Mono or Noto on Linux; a character no font
 has is a hollow box), at the monitor's DPI.
 
-Behind the text an animation moves, Xiu's own take on the old "Mystify" screensaver's style (nothing of Windows'
-copied): three closed polygons of four corners, each corner bouncing off the edges at its own speed, each polygon
-trailing six fading copies of itself, its colour turning slowly through the hues. It is drawn in a pass of its own
-before the text's, dim (brightness and alpha capped) so the text stays easy to read; its motion is a function of the
-time and a fixed seed, so it moves at the same speed at any frame rate. While it runs every frame presented asks for the
-next, paced to the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
+Behind the text a background scheme moves, drawn in a pass of its own before the text's (0.22.5): the schemes are
+compiled in from plug-ins (plugin-xiu-demos first, through `xiu-scheme`: no JavaScript, nothing loaded at run time);
+`scheme list` lists them, the one drawn marked, `scheme set NAME` draws another for the session, and `scheme` names the
+one drawn. The first and the default, `mystify`, is Xiu's own take on the old "Mystify" screensaver's style (nothing of
+Windows' copied: three closed polygons of four corners bouncing off the edges, each trailing six fading copies of
+itself, their colours turning slowly through the hues, dim so the text stays easy to read), as Xiu drew it itself from
+0.22.0 to 0.22.3; behind the window, a box whose front face is the window itself, its edges faint lines in
+perspective, with a stitched leather soccer ball bouncing about inside it and a slight grid rippling out on each face it
+hits. Its motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves it on
+by more than 0.1 s, so it waits while nothing is drawn. While it runs every frame presented asks for the next, paced to
+the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, each `--type`

@@ -177,7 +177,7 @@ impl Xiu {
             glyphs,
             window.scale_factor(),
         ) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
                 window.set_title(&window_title(Some((
                     renderer.backend(),
                     renderer.adapter_name(),
@@ -190,6 +190,10 @@ impl Xiu {
                     platform: Platform::Native,
                 });
                 shell.set_animation(self.animation);
+                // the schemes compiled in (crate::schemes): the first drawn until `scheme set`
+                let schemes = crate::schemes::registry();
+                shell.set_schemes(&schemes.names(), schemes.default_name());
+                renderer.set_schemes(schemes);
                 self.shell = Some(shell);
                 log::info!(
                     "the first frame at {}x{} (maximised {})",
@@ -215,11 +219,15 @@ impl Xiu {
         self.try_first_frame(event_loop);
     }
 
-    /// The shell's view for the grid the surface holds now.
+    /// The shell's view for the grid the surface holds now; the renderer draws the scheme the
+    /// shell has chosen (`scheme set`) from this frame on.
     fn view(&mut self) -> Option<View> {
-        let (renderer, shell) = (self.renderer.as_ref()?, self.shell.as_mut()?);
+        let (renderer, shell) = (self.renderer.as_mut()?, self.shell.as_mut()?);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
+        if let Some(name) = shell.scheme() {
+            renderer.set_scheme(name);
+        }
         Some(shell.view())
     }
 

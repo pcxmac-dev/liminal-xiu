@@ -53,7 +53,7 @@ pub fn help_text(version: &str) -> String {
 
 Usage:
   liminal-xiu                open the window
-  liminal-xiu --no-animation open it without the lines moving behind the text
+  liminal-xiu --no-animation open it without the scheme moving behind the text
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
@@ -66,7 +66,7 @@ Usage:
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second), and print what they cost
 
-The shell's commands: help, clear, echo, backend, version, whoami, mystify, exit.
+The shell's commands: help, clear, echo, backend, version, whoami, scheme, mystify, exit.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -217,7 +217,7 @@ mod tests {
         assert!(help.starts_with("liminal-xiu 0.22.0"));
         assert!(help.contains("--snapshot FILE.png [--size WxH]"));
         assert!(help.contains("--no-animation") && help.contains("--time T"));
-        assert!(help.contains("mystify"));
+        assert!(help.contains("mystify") && help.contains("scheme"));
     }
 
     #[test]

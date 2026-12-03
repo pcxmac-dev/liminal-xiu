@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use xiu_core::RenderBackend;
 use xiu_core::grid::fit_surface;
 use xiu_core::shell::View;
+use xiu_scheme::Registry;
 
 use crate::glyphs::GlyphSource;
 use crate::paint::Painter;
@@ -154,11 +155,14 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Draws a snapshot of `size` (within the device's largest texture) at `scale`: the first
 /// renderer of `order` that gives an adapter and a device draws the view that `view_for` makes,
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
 /// animation runs behind it: then drawn as it is `time` seconds in (the same picture each time).
 pub fn snapshot(
+    schemes: Registry,
+    chosen: impl FnOnce() -> Option<String>,
     order: &[RenderBackend],
     size: (u32, u32),
     scale: f64,
@@ -193,6 +197,12 @@ pub fn snapshot(
     let mut painter = Painter::new(&device, &queue, FORMAT, glyphs, scale);
     let (view, animated) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);
+    // behind the text (0.22.5): the schemes' first, or the one `chosen` names now that the view
+    // is made (a typed `scheme set`)
+    painter.set_schemes(&device, &queue, schemes);
+    if let Some(name) = chosen() {
+        painter.set_scheme(&device, &queue, &name);
+    }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("liminal-xiu snapshot"),
         size: wgpu::Extent3d {
