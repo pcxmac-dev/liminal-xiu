@@ -60,8 +60,8 @@ impl Margins {
 }
 
 /// The grid's margins at `scale` (0.22.4): [`margin_px`] on the left, right and bottom, and on
-/// top the band the overlay's circle and its target sit in ([`crate::overlay::text_top_px`]: 31
-/// at scale 1), so no text is drawn under either.
+/// top the band the overlay's circle and its target sit in ([`crate::overlay::text_top_px`]: 35
+/// at scale 1, 0.22.5), so no text is drawn under either.
 pub fn margins(scale: f64) -> Margins {
     let margin = margin_px(scale);
     Margins {
@@ -138,19 +138,19 @@ mod tests {
             m,
             Margins {
                 left: 6,
-                top: 31,
+                top: 35,
                 right: 6,
                 bottom: 6
             }
         );
-        // 540 - 31 - 6 = 503 → 23 rows; the columns as before
+        // 540 - 35 - 6 = 499 → 23 rows; the columns as before
         assert_eq!(grid_size((960, 540), cell, m), (105, 23));
-        assert_eq!(cell_origin(0, 0, cell, m), (6, 31));
+        assert_eq!(cell_origin(0, 0, cell, m), (6, 35));
         assert_eq!(
             margins(2.0),
             Margins {
                 left: 12,
-                top: 62,
+                top: 70,
                 right: 12,
                 bottom: 12
             }

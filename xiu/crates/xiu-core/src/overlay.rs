@@ -1,4 +1,4 @@
-//! The circle in the upper-left corner of Xiu's surface (0.22.4): clicked, tapped, or reached by
+//! The circle in the upper-left corner of Xiu's surface (0.22.4; 0.22.5 its place): clicked, tapped, or reached by
 //! its shortcut, it shows or hides the terminal overlay, the shell's text layer (the banner, the
 //! prompt, what commands printed, the cursor); the animation behind it stays. It is always drawn,
 //! as macOS draws a window's red close button: red while the overlay is shown, grey while it is
@@ -23,12 +23,18 @@ pub const SHOWN_AT_START: bool = false;
 /// macOS's close button.
 pub const DIAMETER_PX: f64 = 12.0;
 
-/// How far the circle's centre is from the surface's top and from its left edge at scale 1: half
-/// the reference's 20 (the user: "50% closer to the corner").
-pub const CENTRE_PX: f64 = 10.0;
+/// How far the circle's centre is from the surface's left edge at scale 1: half the reference's
+/// 20 (0.22.4, the user: "50% closer to the corner"). 0.22.5 kept it: "More from the top only".
+pub const CENTRE_X_PX: f64 = 10.0;
+
+/// How far the circle's centre is from the surface's top at scale 1 (0.22.5): 4 px further down
+/// than from the left, as the user asked looking at 0.22.4 in a browser ("the dot should be padded
+/// from the side horizontally and vertically the same, needs more vertical padding", then "More
+/// from the top only"), so it does not sit as close to the top edge as it looked.
+pub const CENTRE_Y_PX: f64 = 14.0;
 
 /// The side of the invisible square, centred on the circle, that a click or a tap hits, at scale
-/// 1 (clamped to the surface: from its top-left corner to 25,25). A 12 px circle is a small
+/// 1 (clamped to the surface: from its top-left corner to 25,29). A 12 px circle is a small
 /// target; the square is a finger's.
 pub const TARGET_PX: f64 = 30.0;
 
@@ -88,18 +94,18 @@ impl Circle {
 pub fn circle(scale: f64) -> Circle {
     let s = scale_of(scale);
     Circle {
-        x: CENTRE_PX * s,
-        y: CENTRE_PX * s,
+        x: CENTRE_X_PX * s,
+        y: CENTRE_Y_PX * s,
         r: DIAMETER_PX / 2.0 * s,
         half: TARGET_PX / 2.0 * s,
     }
 }
 
 /// Where the text's first row starts at `scale`, in physical pixels: below the circle's target
-/// square and a gap (31 at scale 1, 62 at 2), so no text is ever drawn under the circle or where
+/// square and a gap (35 at scale 1, 70 at 2), so no text is ever drawn under the circle or where
 /// a click on it lands (also when the view is scrolled).
 pub fn text_top_px(scale: f64) -> u32 {
-    ((CENTRE_PX + TARGET_PX / 2.0 + GAP_PX) * scale_of(scale)).round() as u32
+    ((CENTRE_Y_PX + TARGET_PX / 2.0 + GAP_PX) * scale_of(scale)).round() as u32
 }
 
 /// Whether a key pressed is the overlay's shortcut: the physical key `code` (KeyboardEvent.code,
@@ -278,18 +284,18 @@ mod tests {
     const SCALES: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 
     #[test]
-    fn the_circle_is_12_logical_pixels_across_its_centre_10_from_the_top_and_the_left() {
+    fn the_circle_is_12_logical_pixels_across_its_centre_10_from_the_left_and_14_from_the_top() {
         for s in SCALES {
             let c = circle(s);
             assert!((c.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s}");
             assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}");
-            assert!((c.y - 10.0 * s).abs() < 1e-9, "{s}");
+            assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}");
             // the target: a 30 px square centred on it, clamped to the surface's corner
             assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s}");
             let (l, t, r, b) = c.target();
             assert_eq!((l, t), (0.0, 0.0), "{s}");
             assert!(
-                (r - 25.0 * s).abs() < 1e-9 && (b - 25.0 * s).abs() < 1e-9,
+                (r - 25.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
                 "{s}"
             );
             // the text starts below the target and a 6 px gap: never under either
@@ -297,27 +303,43 @@ mod tests {
             assert!(top >= b + 5.5 * s, "{s}: {top}");
             assert!(top <= b + 6.5 * s, "{s}: {top}, no more room than the gap");
         }
-        assert_eq!(text_top_px(1.0), 31);
-        assert_eq!(text_top_px(2.0), 62);
-        assert_eq!(text_top_px(1.25), 39);
+        assert_eq!(text_top_px(1.0), 35);
+        assert_eq!(text_top_px(2.0), 70);
+        assert_eq!(text_top_px(1.25), 44);
         // a scale that is not a number is taken as 1
         assert_eq!(circle(f64::NAN), circle(1.0));
         assert_eq!(circle(0.0), circle(1.0));
-        assert_eq!(text_top_px(-2.0), 31);
+        assert_eq!(text_top_px(-2.0), 35);
+    }
+
+    #[test]
+    fn the_circle_sits_lower_than_it_is_far_from_the_left_and_the_text_stays_below_it() {
+        // 0.22.5, the user: "More from the top only": 14 down, 10 across, at every scale
+        for s in [1.0, 1.25, 2.0, 3.0] {
+            let c = circle(s);
+            assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}: x {}", c.x);
+            assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}: y {}", c.y);
+            assert!(c.y > c.x, "{s}: further from the top than from the left");
+            // the text never starts above the target's bottom and the gap
+            let (_, _, _, bottom) = c.target();
+            let top = f64::from(text_top_px(s));
+            assert!(top >= bottom + GAP_PX * s, "{s}: {top} < {bottom} + gap");
+            assert!(top >= c.y + c.r, "{s}: the text under the circle");
+        }
     }
 
     #[test]
     fn a_point_hits_the_target_square_and_nothing_past_it() {
-        let c = circle(1.0); // centre 10,10, radius 6; the target 0,0 to 25,25
-        assert!(c.hit(10.0, 10.0));
+        let c = circle(1.0); // centre 10,14, radius 6; the target 0,0 to 25,29
+        assert!(c.hit(10.0, 14.0));
         assert!(c.hit(0.0, 0.0), "the surface's corner is the target's");
-        assert!(c.hit(25.0, 25.0) && c.hit(25.0, 0.0) && c.hit(0.0, 25.0));
+        assert!(c.hit(25.0, 29.0) && c.hit(25.0, 0.0) && c.hit(0.0, 29.0));
         // a square: its corner beyond the circle is still in it
-        assert!(c.hit(24.0, 24.0));
-        assert!(!c.hit(25.5, 10.0) && !c.hit(10.0, 25.5));
-        assert!(!c.hit(-0.5, 10.0) && !c.hit(10.0, -0.5), "off the surface");
-        let c2 = circle(2.0); // centre 20,20; the target to 50,50
-        assert!(c2.hit(50.0, 50.0) && !c2.hit(50.5, 20.0));
+        assert!(c.hit(24.0, 28.0));
+        assert!(!c.hit(25.5, 14.0) && !c.hit(10.0, 29.5));
+        assert!(!c.hit(-0.5, 14.0) && !c.hit(10.0, -0.5), "off the surface");
+        let c2 = circle(2.0); // centre 20,28; the target to 50,58
+        assert!(c2.hit(50.0, 58.0) && !c2.hit(50.5, 28.0) && !c2.hit(20.0, 58.5));
     }
 
     fn toggle_at(s: f64) -> Toggle {
@@ -330,7 +352,7 @@ mod tests {
             let c = circle(s);
             let mut t = toggle_at(s);
             // on the circle, in the target's far corner, at the surface's corner
-            for (x, y) in [(c.x, c.y), (24.5 * s, 24.5 * s), (0.0, 0.0), (c.x, 1.0)] {
+            for (x, y) in [(c.x, c.y), (24.5 * s, 28.5 * s), (0.0, 0.0), (c.x, 1.0)] {
                 t.moved(x, y);
                 t.pressed();
                 assert!(t.held(), "{s} {x},{y}");
@@ -340,7 +362,7 @@ mod tests {
             // just past the target, on the text's first row, far away
             for (x, y) in [
                 (25.0 * s + 1.0, c.y),
-                (c.x, 25.0 * s + 1.0),
+                (c.x, 29.0 * s + 1.0),
                 (c.x, f64::from(text_top_px(s)) + 2.0),
                 (500.0 * s, 300.0 * s),
             ] {
@@ -354,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_click_at_scale_1_s_place_misses_at_scale_1_and_hits_at_2_where_the_target_is_larger() {
-        // 40,40 is past the target at scale 1 (to 25) and inside it at 2 (to 50)
+        // 40,40 is past the target at scale 1 (to 25,29) and inside it at 2 (to 50,58)
         let mut t = toggle_at(1.0);
         t.moved(40.0, 40.0);
         t.pressed();

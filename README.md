@@ -27,13 +27,13 @@ Then, from any terminal:
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
 liminal-xiu --no-animation         # the same, without the lines moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.4
+liminal-xiu --version              # liminal-xiu 0.22.5
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --overlay --type "echo 修 mixed" --type whoami
 liminal-xiu --snapshot shot.png --overlay --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.4 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.5 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -52,13 +52,14 @@ next, paced to the display (vsync; in a browser requestAnimationFrame); minimise
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.
 
 In the upper-left corner a circle drawn as macOS's red close button (12 px across at scale 1, its centre 10 px from the
-top and the left) shows or hides the terminal overlay, the shell's text layer: the banner, the prompt, what commands
-printed and the cursor (0.22.4). Xiu starts with it hidden: the circle grey (#D0D0D0, rim #B8B8B8) over the backdrop
-alone; shown, the circle is red (#FF5F57, rim #E0443E) and the shell's banner and prompt are there as they were. Click
+left and 14 px from the top, 0.22.5) shows or hides the terminal overlay, the shell's text layer: the banner, the
+prompt, what commands printed and the cursor (0.22.4). Xiu starts with it hidden: the circle grey (#D0D0D0, rim
+#B8B8B8) over the backdrop alone; shown, the circle is red (#FF5F57, rim #E0443E) and the shell's banner and prompt are
+there as they were. Click
 or tap it (an invisible square 30 px across centred on it, clamped to the corner, takes the click), or press
 Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method has that key, so on a
 Japanese keyboard, where it is 半角/全角, the circle); while the text is shown, `overlay off` hides it too. The pointer
-turns to a hand over the square, and the text starts below it (31 px down at scale 1), so nothing is ever drawn under
+turns to a hand over the square, and the text starts below it (35 px down at scale 1), so nothing is ever drawn under
 the circle or where a click on it lands. The animation behind stays.
 While the text is hidden nothing typed reaches the shell (keys, text, pastes, an input method's composition, the
 wheel): natively the input method is off, and in a browser Xiu's textarea is read-only, so it holds no text and a

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.22.5 (2026-12-03)
+
+The user, looking at Xiu 0.22.4 in a browser: "the dot should be padded from the side horizontally and vertically the
+same, needs more vertical padding", and then, of the ways offered, "More from the top only". Natively and in a browser
+alike:
+- **The circle sits lower**: its centre is 14 logical px from the top of Xiu's surface (was 10) and still 10 px from the
+  left (`xiu_core::overlay::CENTRE_Y_PX` and `CENTRE_X_PX`, which replace `CENTRE_PX`), scaled as before (28 and 20 at
+  scale 2). Nothing else about it changed: 12 px across, red (#FF5F57, rim #E0443E) while the text is shown, grey
+  (#D0D0D0, rim #B8B8B8) while it is hidden, hidden at start.
+- **Its target and the text follow it**: the invisible 30 px square centred on it, clamped to the surface, now reaches
+  25,29 at scale 1 (was 25,25), and the text's first row, below the target and the 6 px gap, starts 35 px down at scale
+  1 (was 31; 70 at scale 2, 44 at 1.25), so a 540 px tall surface still has 23 rows of 21 px.
+- Tested: the centre's place at scales 1, 1.25, 2 and 3 (x 10·s, y 14·s, further from the top than from the left) and
+  the text never starting above the target's bottom and the gap; the hits, clicks and taps at the new place; the grid's
+  margins (35, 70); the circle's pixels in native snapshots at scales 1 and 2, hidden and shown. Putting the centre back
+  at 10 from the top fails the tests.
+
 ## 0.22.4 (2026-12-03)
 
 The user's ask: "in the upper left hand corner of xiu, have a circle that can be clicked, that enables and disables the
