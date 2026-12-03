@@ -21,35 +21,58 @@ stand-in page (below); Safari, Firefox and a real OS input method were not tried
 - **Typed once, kept track of** (`xiu_core::browser::Textarea`): the text Xiu takes at a `beforeinput` or a `paste` is
   noted as a take, and taken off what the textarea holds at the `input` that follows it, so text that gets there
   although its default was prevented (a browser's or an input method's quirk, a script that sends `input` whatever
-  defaultPrevented says) is not typed a second time. The take is matched by sequence: only the textarea's very next
-  event, and only an InputEvent of the take's own type (and data) is its follow-up; any other event drops it. A 0 ms
-  timer set at the take drops it too, but that timer can run late (a busy page; a hidden one whose timers are
-  throttled), so a script's plain `input` that comes before it (a form fill after a test's insertText) is never cut.
+  defaultPrevented says) is not typed a second time (while nothing composes: with text held, it is). The take is
+  matched by sequence: only an InputEvent of the take's own type (and, for insertText, its data) that comes right after
+  it is its follow-up; every other event drops it, but for a `change`, a paste's own `beforeinput` and another take's
+  timer, which may come between. A 0 ms timer set at the take drops it too, but that timer can run late (a busy page; a
+  hidden one whose timers are throttled), so a script's plain `input` that comes before it (a form fill after a test's
+  insertText) is never cut.
 - **The composing flag lets go**: besides `compositionend`, it goes down at a `blur`, at a `keydown` no input method
   had (isComposing false, keyCode not 229, key not "Process") and at an `input` no input method sends (a script's plain
   event, a paste, a yank), so a composition that ends with no `compositionend` in the textarea (the focus moved) no
   longer holds the textarea's input up. Both the event's own isComposing and the flag keep an `input` from being typed.
 - **A `change` is nobody's input**: a browser sends its own as the focus leaves a field whose value changed (a
-  composition's text still there, say), so Xiu types nothing at it and its composing flag stays as it was; what the
-  textarea holds is typed at the next key, input or blur.
-- **Nothing held is dropped**: while the flag is up, an insertText with isComposing false (WebKit's commit before
+  composition's text still there, say), so Xiu types nothing at it and its composing flag stays as it was.
+- **Text left in the textarea is typed first** (review 3): text a script left with only a `change`, or with no event,
+  is typed before what the next event brings: a key no input method had, a `beforeinput` or `paste` Xiu takes (while
+  nothing composes; the textarea is then emptied), an `input`, a `compositionstart`, or a blur. 0.22.3's first fixes
+  left it at a composition (its `compositionend` emptied the textarea: the review's demo_d3, "pwd" then 修, typed only
+  修) and typed it after a test's insertText or a paste. web_input.rs now reads the textarea's value at
+  `beforeinput`, `paste` and `compositionstart`. At a composition's start the textarea is not emptied (that would upset
+  the input method): what was typed there is its head, read past until the textarea is next emptied.
+- **Held text is typed**: while the flag is up, an insertText with isComposing false (WebKit's commit before
   `compositionend`, or an on-screen keyboard's text with the flag stuck) is held, shown at the cursor and left in the
-  textarea; at `compositionend` it is typed in order before the composed text (once: a held commit is the composed
-  text), and when the flag lets go (a blur, a key, an input no input method sends) everything the textarea holds is
-  typed before what came. A composition still in the textarea at a blur is typed as committed, as a browser's own
-  field keeps it; a `compositionend` for it right after the blur types nothing more.
+  textarea; at `compositionend` it is typed before the composed text (once: held text that ends with the composed text
+  is taken as WebKit's commit of it), at the next `compositionstart` before the new composition (review 3: so held text
+  is never taken for the next composition's commit, the review's demo_d4), and when the flag lets go (a blur, a key, an
+  input no input method sends) everything the textarea holds is typed before what came, the held text before a take's
+  text that landed after it (the review's demo_d6 typed a paste twice). A composition still in the textarea at a blur is
+  typed as committed, as a browser's own field keeps it; a `compositionend` for it right after the blur types nothing
+  more.
+- **Known gaps** (each shown by a native test of `Textarea::on`): while text is held, a paste or a cancelable
+  insertText is typed before the held text; a take whose text lands anyway while text is held is typed twice; an input
+  method's text that comes with no `compositionstart` (after a blur let go of the flag while the engine still composes)
+  is typed only at its `compositionend`, so a composition kept across a blur is typed twice (the review's demo_d8) and
+  text a script left in front of it is lost. Never typed from the textarea, by design: a replacement (its word was typed
+  already), line ends and deletions.
 - **One state machine for every textarea event** (`Textarea::on`): web_input.rs receives each as a DOM `Event`, reads
   it into plain values (an `input` that is no InputEvent as one with no type, a `change` as nobody's input) and does
   what `on` returns. Its tests run natively, and a native test pins web_input.rs's source to receiving `input` as a
   plain Event, listening to `blur` and setting the take's timer.
-- **Checked in headless Edge**: built for wasm32 with the `probe` feature (web_input.rs: what the textarea got and the
-  shell was given, read through the module's `xiuProbe` export; never in build_web.py's build) on a stand-in page,
-  over CDP: typed keys, Input.insertText, a Japanese composition (Input.imeSetComposition), a paste event, form fills
-  (input and change, change alone), a composition and typed text at a blur, a hidden page, the flag stuck with held
-  text (a blur, a composition, a key after it), and paused timers (CDP virtual time): each typed once, 14 of 14. With
-  the logic before this round's fixes 4 of those fail (held text lost at a blur and at `compositionend`, typed out of
-  order at a key, a form fill cut to its last letter under a timer that has not run). In that Edge the hidden page's
-  0 ms timer was not throttled, so the paused timers stand in for a late one.
+- **Checked in headless Edge, with no port**: built for wasm32 with the `probe` feature (web_input.rs: what the
+  textarea got and the shell was given, read through the module's `xiuProbe` export; never in build_web.py's build) on
+  a stand-in page. Edge was driven over CDP on its process pipes (--remote-debugging-pipe), and the page and the wasm
+  were served from memory for a made-up https origin (CDP's Fetch domain), every other request failed. With Edge's
+  implicit sign-in, data-protection and media-router features turned off (without them this Edge held two TLS
+  connections to a Microsoft address and bound UDP 5353), netstat, read about once a second while the cases ran and
+  again after Edge ended, showed no socket of Edge's process tree. Cases: typed keys, Input.insertText, a Japanese
+  composition (Input.imeSetComposition), a paste event, form fills (input and change; change alone, then a blur, a
+  composition, an insertText, a paste or a key), a composition and typed text at a blur, a hidden page, the flag stuck
+  with held text (a blur, a composition, a key after it), and paused timers (CDP virtual time): each typed once, in
+  order, 18 of 18. With the logic of review 2's commit, the change-only value before a composition, an insertText or a
+  paste is not typed first (before a composition it is lost). An earlier check of review 2 used a loopback page server
+  and a debugging port, which the project's rules forbid; it is replaced by this one. In that Edge the hidden page's 0 ms
+  timer was not throttled, so the paused timers stand in for a late one.
 
 ## 0.22.2 (2026-12-02)
 

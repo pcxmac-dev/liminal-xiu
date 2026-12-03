@@ -117,12 +117,20 @@ method's. A browser's replacement of text (an autocorrection) is not taken: Xiu 
 gets into the textarea without a `beforeinput` Xiu could take (a script that sets its value and sends a plain `input`,
 or an on-screen keyboard's insertText that cannot be cancelled) is read from it at `input` and typed once (0.22.3): what
 Xiu took at a `beforeinput` or a paste is taken off what the textarea holds only at the `input` that follows it right
-away, of the take's own type, and a `change` (a browser sends its own as the focus leaves) is nobody's input. Nothing
-that reaches the textarea is dropped: text held while an input method may be composing is shown at the cursor and typed
-in order at the composition's end, at a blur or before the next key, and a composition left at a blur with no end is
-typed as a browser's own field keeps it. This was checked in headless Edge on a stand-in page (typed keys, insertText, a
-Japanese composition, a paste event, form fills, blurs, a hidden page, paused timers); Safari, Firefox and a real OS
-input method were not tried.
+away, of the take's own type, and a `change` (a browser sends its own as the focus leaves) is nobody's input. Text a
+script leaves there with only a `change` (or with no event) is typed before what comes next: a key no input method had,
+an insertion or a paste Xiu takes, an `input`, the start of a composition, or a blur. Text held while an input method
+may be composing is shown at the cursor and typed at the composition's end, at the next composition's start, at a blur
+or before the next key; a composition left at a blur with no end is typed as a browser's own field keeps it. Never typed
+from the textarea: a replacement (an autocorrection, whose word was typed already), and line ends and deletions (keys).
+Known gaps, each shown by a native test of the state machine: while text is held, a paste or a cancelable insertText is
+typed before the held text; a taken insertion whose text lands in the textarea anyway while text is held is typed twice;
+an input method's text that comes with no `compositionstart` (after a blur let go of the composing flag) is typed only at
+its `compositionend`, so a composition kept across a blur is typed twice and text a script left in front of it is lost.
+This was checked in headless Edge driven over its process pipes, with no port open, on a stand-in page served from
+memory (typed keys, insertText, a Japanese composition, a paste event, form fills, a change-only value before a blur, a
+composition, an insertion, a paste and a key, blurs, a hidden page, paused timers); Safari, Firefox and a real OS input
+method were not tried.
 
 Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; the layout's own V on a Latin layout,
 the V key where the layout has no Latin letters): each complete line of what is pasted is typed and entered, as if Enter

@@ -87,7 +87,9 @@ fn main() {
 /// web_input.rs is built for wasm32 only, and the repo runs no test in a browser: what its
 /// listeners are declared to receive is pinned here by its source, natively (0.22.3). A listener
 /// typed as InputEvent drops a script's plain `input` Event (0.22.2's form-fill bug), so every
-/// textarea event is received as a DOM `Event`, and `input` and `change` are read by `dyn_ref`.
+/// textarea event is received as a DOM `Event`, an `input` is read by `dyn_ref` (a plain one as
+/// no InputEvent), a `change` as nobody's input, and a composition's start with what the
+/// textarea holds.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod web_input_source {
     const SOURCE: &str = include_str!("web_input.rs");
@@ -104,6 +106,15 @@ mod web_input_source {
         assert!(SOURCE.contains("\"input\" => {"));
         // a change is read as nobody's input, and a blur and the take's timer are listened to
         assert!(SOURCE.contains("\"change\" => state.on(TextareaEvent::Change),"));
+        // what the textarea holds is read at a composition's start, a beforeinput and a paste:
+        // text left there is typed before what they bring
+        assert!(SOURCE.contains(
+            "\"compositionstart\" => state.on(TextareaEvent::CompositionStart(&area.value())),"
+        ));
+        assert!(SOURCE.contains(
+            "let (input_type, data, value) = (event.input_type(), event.data(), area.value());"
+        ));
+        assert!(SOURCE.contains("text: &text,") && SOURCE.contains("value: &area.value(),"));
         assert!(SOURCE.contains("\"blur\",\r\n") || SOURCE.contains("\"blur\",\n"));
         assert!(SOURCE.contains("set_timeout_with_callback_and_timeout_and_arguments_0"));
         assert!(

@@ -139,11 +139,12 @@ fn read(
         }
         "beforeinput" => {
             let event = event.dyn_ref::<InputEvent>()?;
-            let (input_type, data) = (event.input_type(), event.data());
+            let (input_type, data, value) = (event.input_type(), event.data(), area.value());
             state.on(TextareaEvent::BeforeInput {
                 input_type: &input_type,
                 data: data.as_deref(),
                 cancelable: event.cancelable(),
+                value: &value,
             })
         }
         "paste" => {
@@ -152,9 +153,12 @@ fn read(
                 .clipboard_data()
                 .and_then(|d| d.get_data("text/plain").ok())
                 .unwrap_or_default();
-            state.on(TextareaEvent::Paste(&text))
+            state.on(TextareaEvent::Paste {
+                text: &text,
+                value: &area.value(),
+            })
         }
-        "compositionstart" => state.on(TextareaEvent::CompositionStart),
+        "compositionstart" => state.on(TextareaEvent::CompositionStart(&area.value())),
         "compositionupdate" | "compositionend" => {
             let text = event
                 .dyn_ref::<CompositionEvent>()?
