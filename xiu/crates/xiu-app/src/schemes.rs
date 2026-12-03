@@ -6,12 +6,18 @@
 //! and a padded soccer ball bouncing in an invisible cube behind the window that ripples where it
 //! hits.
 
+use xiu_render::paint::TextShown;
 use xiu_scheme::Registry;
 
 /// Every scheme this Xiu has, the one drawn first first.
 pub fn registry() -> Registry {
     Registry::new().with(xiu_demos::register)
 }
+
+/// The plug-ins told before every frame whether the shell's text is shown over their schemes
+/// (0.22.6): xiu-scheme at the commit they build against has no word for it, so each takes it
+/// through a function of its own. plugin-xiu-demos dims its ball and its ripples under the text.
+pub const TEXT_LISTENERS: &[TextShown] = &[xiu_demos::set_text_shown];
 
 #[cfg(test)]
 mod tests {
@@ -24,5 +30,14 @@ mod tests {
         let made = (r.entries()[0].make)(xiu_scheme::SEED);
         assert_eq!(made.name(), "mystify");
         assert_eq!(made.description(), r.entries()[0].description);
+    }
+
+    #[test]
+    fn plugin_xiu_demos_hears_whether_the_text_is_shown() {
+        // what the painter does before every frame (xiu_render::paint::tell_text_shown)
+        xiu_render::paint::tell_text_shown(super::TEXT_LISTENERS, true);
+        assert!(xiu_demos::text_shown());
+        xiu_render::paint::tell_text_shown(super::TEXT_LISTENERS, false);
+        assert!(!xiu_demos::text_shown());
     }
 }

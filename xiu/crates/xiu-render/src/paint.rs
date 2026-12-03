@@ -23,6 +23,21 @@ use crate::toggle;
 /// A colour as sRGB bytes.
 pub type Rgb = (u8, u8, u8);
 
+/// A plug-in's own way of hearing whether the shell's text is shown over its schemes (0.22.6):
+/// xiu-scheme's interface has no word for it at the commit the plug-ins build against (7519b3e),
+/// so each plug-in that cares has a function of its own (`xiu_demos::set_text_shown`), which the
+/// app hands the painter ([`Painter::set_text_listeners`]) and the painter calls before every
+/// frame it draws.
+pub type TextShown = fn(bool);
+
+/// Tells each of `listeners` whether the shell's text is shown (`shown`), as every frame does
+/// before the scheme is moved on and prepared.
+pub fn tell_text_shown(listeners: &[TextShown], shown: bool) {
+    for tell in listeners {
+        tell(shown);
+    }
+}
+
 /// The background.
 pub const BACKGROUND: Rgb = (0, 0, 0);
 /// The cursor's box; the character it stands on is drawn in the background's colour.
@@ -214,6 +229,9 @@ pub struct Painter {
     host: Host,
     /// Xiu's own shapes over the scheme: the overlay's circle.
     backdrop: Backdrop,
+    /// Told before every frame whether the shell's text is shown (0.22.6): none until the app
+    /// hands them over ([`Painter::set_text_listeners`]).
+    text_listeners: Vec<TextShown>,
     prepared: PrepareCache,
 }
 
@@ -252,6 +270,7 @@ impl Painter {
                 theme(),
             ),
             backdrop: Backdrop::new(device, format),
+            text_listeners: Vec::new(),
             prepared: PrepareCache::default(),
         }
     }
@@ -294,6 +313,12 @@ impl Painter {
             format: self.format,
         };
         self.host = Host::new(&gpu, schemes, SEED, theme());
+    }
+
+    /// The plug-ins' functions to tell, before every frame, whether the shell's text is shown over
+    /// their schemes (0.22.6: the overlay; [`TextShown`]).
+    pub fn set_text_listeners(&mut self, listeners: &[TextShown]) {
+        self.text_listeners = listeners.to_vec();
     }
 
     /// Draws the scheme called `name` from the next frame on; whether there is one by that name.
@@ -393,6 +418,9 @@ impl Painter {
             size,
             scale: self.scale,
         };
+        // the plug-ins hear whether the text is shown over their schemes before they move on and
+        // write their buffers (the ball and its ripples dimmed under the text)
+        tell_text_shown(&self.text_listeners, overlay);
         self.host.frame(&gpu, surface, animation);
         // the overlay's circle, drawn over the scheme in the same pass
         let circle = toggle::triangles(
@@ -619,6 +647,28 @@ mod tests {
         assert!(frame(&mut cache, false));
         assert!(!frame(&mut cache, false));
         assert_eq!(runs.get(), 3);
+    }
+
+    #[test]
+    fn every_listener_is_told_whether_the_text_is_shown() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static HEARD: AtomicU8 = AtomicU8::new(0);
+        static ALSO: AtomicU8 = AtomicU8::new(0);
+        let listeners: [TextShown; 2] = [
+            |shown| HEARD.store(1 + u8::from(shown), Ordering::Relaxed),
+            |shown| ALSO.store(1 + u8::from(shown), Ordering::Relaxed),
+        ];
+        tell_text_shown(&listeners, true);
+        assert_eq!(
+            (HEARD.load(Ordering::Relaxed), ALSO.load(Ordering::Relaxed)),
+            (2, 2)
+        );
+        tell_text_shown(&listeners, false);
+        assert_eq!(
+            (HEARD.load(Ordering::Relaxed), ALSO.load(Ordering::Relaxed)),
+            (1, 1)
+        );
+        tell_text_shown(&[], true);
     }
 
     #[test]

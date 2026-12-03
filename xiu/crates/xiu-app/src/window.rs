@@ -204,6 +204,7 @@ impl Xiu {
                 let schemes = crate::schemes::registry();
                 shell.set_schemes(&schemes.names(), schemes.default_name());
                 renderer.set_schemes(schemes);
+                renderer.set_text_listeners(crate::schemes::TEXT_LISTENERS);
                 self.shell = Some(shell);
                 log::info!(
                     "the first frame at {}x{} (maximised {})",

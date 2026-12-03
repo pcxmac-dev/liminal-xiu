@@ -216,6 +216,7 @@ impl WebXiu {
                     renderer.set_scale(window.scale_factor());
                 }
                 renderer.set_schemes(schemes);
+                renderer.set_text_listeners(crate::schemes::TEXT_LISTENERS);
                 self.renderer = Some(renderer);
             }
             Err(e) => self.fail(&no_renderer_message(&e.failures)),

@@ -355,6 +355,12 @@ impl Renderer {
         self.painter.set_schemes(&self.device, &self.queue, schemes);
     }
 
+    /// The plug-ins' functions to tell, before every frame, whether the shell's text is shown over
+    /// their schemes (0.22.6: [`paint::TextShown`]).
+    pub fn set_text_listeners(&mut self, listeners: &[paint::TextShown]) {
+        self.painter.set_text_listeners(listeners);
+    }
+
     /// Draws the scheme called `name` from the next frame on (the shell's `scheme set`); whether
     /// there is one by that name. The one drawn already goes on as it is.
     pub fn set_scheme(&mut self, name: &str) -> bool {

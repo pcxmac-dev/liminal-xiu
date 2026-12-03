@@ -80,6 +80,7 @@ pub fn run(args: &Snapshot) -> i32 {
     let kept: std::cell::RefCell<Option<Shell>> = std::cell::RefCell::new(None);
     let drawn = snapshot(
         crate::schemes::registry(),
+        crate::schemes::TEXT_LISTENERS,
         || {
             let kept = kept.borrow();
             kept.as_ref().and_then(|s| s.scheme().map(str::to_string))

@@ -29,13 +29,13 @@ Then, from any terminal:
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
 liminal-xiu --no-animation         # the same, without the scheme moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.5
+liminal-xiu --version              # liminal-xiu 0.22.6
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --overlay --type "echo 修 mixed" --type whoami
 liminal-xiu --snapshot shot.png --overlay --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.5 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.6 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -54,7 +54,7 @@ itself, their colours turning slowly through the hues, dim so the text stays eas
 0.22.0 to 0.22.3; behind the window, an invisible cube whose front face is the window itself, with a padded soccer
 ball bouncing about inside it (real geometry: pillowed panels, seams in grooves, an outline gently scalloped), and on
 each face it hits the cube's grid of lines lights up in waves running out from the contact point, as a drop of water
-lights a pond, gone in about 1.5 s. While the text is shown the ball is dimmed as Mystify's lines are. Its motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves it on
+lights a pond, gone in about 1.5 s. While the text is shown the ball and its ripples are dimmed to 0.4 (Xiu's painter tells the plug-in before every frame, 0.22.6); hidden, as Xiu starts, they are at full brightness. Its motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves it on
 by more than 0.1 s, so it waits while nothing is drawn. While it runs every frame presented asks for the next, paced to
 the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; `mystify` switches it.

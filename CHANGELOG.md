@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.22.6 (2026-12-03)
+
+xiu-demos merged into the overlay's main (a merge commit: plugin-xiu-demos names its xiu-scheme by 7519b3e, so that
+branch is never rebased), and the scheme told whether the shell's text is shown over it.
+- **The merge**: the scheme drawn first in the background pass, then the overlay's circle (still at 10,14, hidden at
+  start), then the text; `help` lists scheme, mystify and overlay; a snapshot has the schemes and `--overlay`.
+- **The text over the scheme**: before every frame the painter tells the plug-ins whether the shell's text is shown
+  (`xiu_render::paint::TextShown`, `Renderer::set_text_listeners`, `xiu_app::schemes::TEXT_LISTENERS`:
+  `xiu_demos::set_text_shown`), natively, in a browser and in snapshots. Not a field of xiu-scheme's frame: the
+  plug-in builds against xiu-scheme at 7519b3e and could read a new field only by naming a newer liminal-xiu commit,
+  which would tie the two repositories' pushes to each other; its own function needs no interface change.
+- **plugin-xiu-demos 0.1.1** (rev 5f2d6b3): under the text the ball is drawn at 0.4 of its brightness (was 0.55: 2.4
+  to 2.9:1 for the text against it) and the cube's ripples are dimmed the same way; with the text hidden, as Xiu
+  starts, both are at full brightness.
+- **The lines and the edges** (the user, watching Xiu in a browser at device scale 1.25, 1164x1038 CSS px: "where the
+  lines are bouncing, they don't reach the limit of the blackness"): looked for and not found in the code. Mystify's
+  polygons bounce in the size of the surface they are drawn on, in physical pixels, given to the scheme before its
+  first frame and at every resize, and the lines are drawn on that same size; Xiu's own Mystify
+  (`xiu_core::mystify`'s lines, `xiu_render::backdrop`'s) is gone since this merge, the plug-in's the only one. In
+  headless Edge at a real device scale of 1.25 and 1164x1038 CSS px (the canvas 1455x1298), the lines' pixels came
+  within 0 px of all four edges over 60 s with this build, after a resize from 900x600, and with the 0.22.5 build the
+  login serves (WebGPU and WebGL alike; also at 0.859, and under a viewport emulated as a pane does). The "86%" was
+  read from one still frame of the pane, where no corner happened to be at the right edge. plugin-xiu-demos 0.1.1
+  adds the tests that hold the edges (at scales 0.859 to 2, after resizes, in clip space, the cube's front face and
+  the ball's pixel); each fails with the bound made wrong on purpose.
+- Checked: cargo fmt, clippy -D warnings natively and for wasm32, 228 tests (and the plug-in's 57); the login's
+  port-free pytest selection; the web build in headless Edge with no port at 1.25 (the lines' box over time, the grey
+  dot at 10,14, a click showing the text with the ball and the ripples dimmed); native snapshots at 1280x720, scales 1
+  and 2, hidden and shown.
+
 ## 0.22.5 (2026-12-03)
 
 The user, looking at Xiu 0.22.4 in a browser: "the dot should be padded from the side horizontally and vertically the
