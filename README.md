@@ -115,11 +115,11 @@ Xiu, as a terminal keeps it (it types nothing yet); to leave the page by keyboar
 Ctrl+L). A key an input method had (keyCode 229, as Safari sends the Enter that ends a composition) is the input
 method's. A browser's replacement of text (an autocorrection) is not taken: Xiu keeps the textarea empty.
 
-Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; Ctrl with the V key whatever the
-keyboard's layout): each complete line of what is pasted is typed and entered, as if Enter followed it, and a last line
-without a line end is left typed at the prompt; a tab becomes spaces to the next of every 8 columns. A paste takes at
-most 65,536 characters and the line at the prompt holds at most 4,096: what is past either is not taken, and a line in
-the scrollback says so.
+Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; the layout's own V on a Latin layout,
+the V key where the layout has no Latin letters): each complete line of what is pasted is typed and entered, as if Enter
+followed it, and a last line without a line end is left typed at the prompt; a tab becomes spaces to the next of every 8
+columns. A paste takes at most 65,536 characters and the line at the prompt holds at most 4,096: what is past either is
+not taken (whole graphemes only: never half of a flag or a joined emoji), and a line in the scrollback says so.
 
 ## The login app (src/)
 

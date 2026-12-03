@@ -223,8 +223,10 @@ impl Shell {
         self.animation = on;
     }
 
+    /// How far the view is scrolled back, within what there is now (a line dropped from the
+    /// scrollback's top can leave less).
     pub fn scrolled(&self) -> usize {
-        self.scroll
+        self.scroll.min(self.max_scroll())
     }
 
     /// Tells the shell the grid's size (at least one column and one row). The same size again
@@ -295,9 +297,9 @@ impl Shell {
     fn type_text(&mut self, text: &str) -> Effect {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         let room = MAX_LINE_CHARS.saturating_sub(self.editor.text().chars().count());
-        let fits: String = clean.chars().take(room).collect();
+        let fits = cut_at_grapheme(&clean, room);
         let before = self.editor.text().len();
-        self.editor.insert(&fits);
+        self.editor.insert(fits);
         let mut changed = self.editor.text().len() != before;
         if fits.len() < clean.len() && !self.full_said {
             self.full_said = true;
@@ -324,10 +326,7 @@ impl Shell {
     /// more), and a tab becomes spaces to the next of every [`TAB_COLUMNS`] columns of its line.
     pub fn paste(&mut self, text: &str) -> Effect {
         let total = text.chars().count();
-        let text = match text.char_indices().nth(MAX_PASTE_CHARS) {
-            Some((cut, _)) => &text[..cut],
-            None => text,
-        };
+        let text = cut_at_grapheme(text, MAX_PASTE_CHARS);
         let mut effect = self.paste_lines(text);
         if total > MAX_PASTE_CHARS && !self.closed {
             self.push(
@@ -376,6 +375,8 @@ impl Shell {
     /// Scrolls the view back (positive) or forward (negative) by `rows`, within what there is.
     pub fn scroll_by(&mut self, rows: isize) -> Effect {
         let max = self.max_scroll();
+        // from where the view is: the scrollback may have lost rows at its top since
+        self.scroll = self.scroll.min(max);
         let to = if rows >= 0 {
             self.scroll.saturating_add(rows as usize).min(max)
         } else {
@@ -613,6 +614,22 @@ impl Shell {
                 .collect(),
         }
     }
+}
+
+/// The longest start of `text` of whole graphemes holding no more than `max` characters: a cap
+/// never splits a cluster (a flag, a decomposed Hangul syllable, an emoji joined by ZWJ), so no
+/// half of one is typed or joins what follows the cursor.
+pub fn cut_at_grapheme(text: &str, max: usize) -> &str {
+    let mut chars = 0;
+    let mut end = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        chars += g.chars().count();
+        if chars > max {
+            break;
+        }
+        end = i + g.len();
+    }
+    &text[..end]
 }
 
 /// A pasted line with each tab turned into spaces, to the next of every [`TAB_COLUMNS`] columns
@@ -898,6 +915,52 @@ mod tests {
         s.key(Key::Enter);
         s.key(Key::Text("z".repeat(MAX_LINE_CHARS + 1)));
         assert_eq!(full(&s), 2);
+    }
+
+    #[test]
+    fn a_cap_takes_whole_graphemes_only() {
+        let flag = "🇯🇵"; // two regional indicators, one grapheme
+        assert_eq!(cut_at_grapheme(&format!("ab{flag}"), 3), "ab");
+        assert_eq!(
+            cut_at_grapheme(&format!("ab{flag}"), 4),
+            format!("ab{flag}")
+        );
+        let hangul = "\u{1112}\u{1161}\u{11AB}"; // 한, decomposed: three characters
+        assert_eq!(cut_at_grapheme(&format!("x{hangul}"), 3), "x");
+        let family = "👨\u{200D}👩"; // joined by ZWJ
+        assert_eq!(cut_at_grapheme(&format!("x{family}"), 3), "x");
+        assert_eq!(cut_at_grapheme("", 3), "");
+        assert_eq!(cut_at_grapheme("abc", 0), "");
+    }
+
+    #[test]
+    fn the_line_limit_never_types_half_a_grapheme() {
+        for cluster in ["🇯🇵", "\u{1112}\u{1161}\u{11AB}", "👨\u{200D}👩"] {
+            let mut s = shell();
+            s.key(Key::Text("y".repeat(MAX_LINE_CHARS - 1)));
+            s.key(Key::Text(cluster.into()));
+            assert_eq!(s.input().0, "y".repeat(MAX_LINE_CHARS - 1), "{cluster:?}");
+            // typed before text already there, nothing of it joins that text either
+            let mut s = shell();
+            s.key(Key::Text(format!("{}e", "y".repeat(MAX_LINE_CHARS - 2))));
+            s.key(Key::Left);
+            s.key(Key::Text(format!("z{cluster}")));
+            assert!(s.input().0.ends_with("yze"), "{cluster:?}");
+        }
+    }
+
+    #[test]
+    fn a_scroll_left_past_what_there_is_moves_from_where_the_view_is() {
+        let mut s = shell();
+        for i in 0..30 {
+            type_line(&mut s, &format!("echo {i}"));
+        }
+        let max = s.max_scroll();
+        // as when lines dropped from the scrollback's top left the scroll above the most there is
+        s.scroll = max + 50;
+        assert_eq!(s.scrolled(), max);
+        assert_eq!(s.key(Key::PageDown), Effect::Redraw);
+        assert_eq!(s.scrolled(), max - (s.grid.1 - 1));
     }
 
     #[test]

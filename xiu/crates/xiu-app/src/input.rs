@@ -52,8 +52,12 @@ pub fn shell_key(logical: &WinitKey, text: Option<&str>, modifiers: ModifiersSta
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersState) -> bool {
     let only = |held: ModifiersState| modifiers == held;
-    let v = matches!(logical, WinitKey::Character(c) if c.eq_ignore_ascii_case("v"))
-        || physical == PhysicalKey::Code(KeyCode::KeyV);
+    // a Latin layout's own V wherever it is (Dvorak's V is not on the V key); the V key only
+    // when the layout gives no ASCII letter there (Cyrillic, Greek...)
+    let v = match logical {
+        WinitKey::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case("v"),
+        _ => physical == PhysicalKey::Code(KeyCode::KeyV),
+    };
     (v && only(ModifiersState::CONTROL))
         || (matches!(logical, WinitKey::Named(NamedKey::Insert)) && only(ModifiersState::SHIFT))
 }
@@ -128,6 +132,16 @@ mod tests {
         assert!(!is_paste(&em, key_v, ModifiersState::empty()));
         let key_m = PhysicalKey::Code(KeyCode::KeyM);
         assert!(!is_paste(&em, key_m, ModifiersState::CONTROL));
+    }
+
+    #[test]
+    fn on_a_latin_layout_that_moves_v_its_own_v_pastes_and_the_v_key_does_not() {
+        // Dvorak: the V key gives k, and v is where the US keyboard has the period
+        let k = WinitKey::Character("k".into());
+        let v = WinitKey::Character("v".into());
+        let ctrl = ModifiersState::CONTROL;
+        assert!(!is_paste(&k, PhysicalKey::Code(KeyCode::KeyV), ctrl));
+        assert!(is_paste(&v, PhysicalKey::Code(KeyCode::Period), ctrl));
     }
     use winit::dpi::PhysicalPosition;
     use xiu_core::shell::{Platform, ShellInfo};

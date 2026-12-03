@@ -11,14 +11,18 @@ The review of 0.22.1's fixes (its findings judged real, and those judged not rea
 - **insertReplacementText is dropped**, not typed: the textarea is kept empty, so a replacement's range means nothing
   there and its text would be added a second time.
 - **Limits**: a paste (or a browser's insertText) takes at most 65,536 characters and the prompt's line holds at most
-  4,096; what is past either is not taken and a line in the scrollback says so (the line's once until it is
-  entered). A pasted tab becomes spaces to the next of every 8 columns of its line, not dropped.
+  4,096, each counted in whole graphemes: a cap never splits a cluster (a flag, a decomposed Hangul syllable, an emoji
+  joined by ZWJ), so no half of one is typed or joins the text after the cursor; what is past either is not taken and a
+  line in the scrollback says so (the line's once until it is entered). A pasted tab becomes spaces to the next of every
+  8 columns of its line, not dropped.
 - **Rows kept between frames** (`Shell`): the scrollback's rows are wrapped again only when a line is added or the
   scrollback cleared, the prompt's only when it changes, both when the width changes; `resize` to the same size does
-  nothing; at the line's end the cursor's place comes from the one wrapping. A frame with nothing changed wraps
-  nothing. The history keeps its lines in a VecDeque (the oldest dropped without moving the rest).
-- **Native Ctrl+V on any layout**: the physical V key with Ctrl alone pastes too (on a Cyrillic layout the logical
-  key is м).
+  nothing; at the line's end the cursor's place comes from the one wrapping. A frame with nothing changed wraps nothing.
+  Where a line dropped from the scrollback's top leaves less to scroll back over, `scrolled` and the next scroll start
+  from where the view is. The history keeps its lines in a VecDeque (the oldest dropped without moving the rest).
+- **Native Ctrl+V on any layout**: a Latin layout's own V pastes wherever it is (on Dvorak Ctrl with the V key gives k
+  and does not paste); where the layout gives no ASCII letter (Cyrillic, Greek) the physical V key with Ctrl alone
+  pastes (м).
 - **After the renderer fails in a browser** the textarea is removed and its queue emptied: the focus is not held by
   a field whose keys go nowhere.
 - **The cache through `PrepareCache::frame`**, which Painter::paint draws every frame through and a test drives: a
