@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/xiu-core", "crates/xiu-render", "crates/xiu-app"]
+members = ["crates/xiu-core", "crates/xiu-scheme", "crates/xiu-render", "crates/xiu-app"]
 
 [workspace.package]
 version = "0.22.3"
@@ -13,6 +13,7 @@ repository = "https://github.com/pcxmac-dev/liminal-xiu"
 [workspace.dependencies]
 xiu-core = { path = "crates/xiu-core" }
 xiu-render = { path = "crates/xiu-render" }
+xiu-scheme = { path = "crates/xiu-scheme" }
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 pollster = "0.4"

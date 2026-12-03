@@ -75,7 +75,7 @@ jobs:
             cargo install wasm-bindgen-cli --version "$v" --locked --force
           fi
           wasm-bindgen --version
-      - run: cargo clippy -p xiu-core -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo clippy -p xiu-core -p xiu-scheme -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       - run: python xiu/build_web.py
       # each check its own command under set -e (a `test` inside an && list that is not the last command fails nothing)

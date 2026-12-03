@@ -2999,6 +2999,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-scheme"
+version = "0.22.3"
+dependencies = [
+ "log",
+ "wgpu",
+]
+
+[[package]]
 name = "xkbcommon-dl"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
