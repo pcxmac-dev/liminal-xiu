@@ -15,6 +15,9 @@ description = """\
 """
 readme = "README.md"
 requires-python = ">=3.10"
+# Licence: 0BSD (LICENSE; LICENSE.md lists the terms of every part, D21). No `license` field yet: PEP 639's
+# license = "0BSD" needs setuptools 77 or later, the build asks only for setuptools>=68, and no setuptools is
+# installed in the app's venv to build against.
 # the apps' frame and the login client (liminal_libs.apps), outgoing mail (liminal_libs.mail), its plugins' kind (1.92.0:
 # LoginPlugin), a request a front handed on told from this machine's own (1.98.0: web.from_this_machine, peer,
 # forwarded_https; on an older library the login answers nothing but that it needs this one: app.py's LIBS_FLOOR,

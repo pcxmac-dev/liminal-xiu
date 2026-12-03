@@ -1,0 +1,105 @@
+# Licence requirements: liminal-xiu
+
+## This repository's code
+
+Everything in this repository is Liminal's own code, released under the **BSD Zero Clause License (0BSD)**: the Python
+login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-render, xiu-app). The full text is
+in [LICENSE](LICENSE). You may use, copy, modify and distribute it for any purpose, with or without a fee, and nothing
+is asked of you in return: no notice to keep, no credit to give, no conditions. It comes with no warranty. (Until
+2026-12-03 the Rust workspace said `license = "MIT"`; it now says `0BSD`.)
+
+The copyright holder (the Liminal authors, pcxmac-dev) may release *future* versions under a stricter licence if that is
+ever needed. Every version already released stays 0BSD: a copy you have under 0BSD stays yours under 0BSD.
+Contributions from outside are accepted only under 0BSD terms that keep that freedom: by offering one, you license it
+under 0BSD, so it can go on with the code whatever licence a later version takes.
+
+## Third-party parts in this repository
+
+None in the tracked files: every file here is Liminal's own.
+
+Generated, not tracked: `xiu/build_web.py` writes `src/liminal_login/static/xiu/liminal_xiu_bg.wasm` and its loader
+`liminal_xiu.js` (wasm-bindgen's output, MIT OR Apache-2.0). They are compiled from the crates listed below, and the
+package-data glob `static/xiu/*` puts them in a wheel built after a web build, so their notice duties (below) apply to
+such a wheel and to the login app serving them at `/xiu/`.
+
+## Dependencies (installed, not included)
+
+None of these is in this repository: pip and cargo fetch them.
+
+### The login app (Python)
+
+- **liminal-libs** (>=1.98.0): Liminal's own library (pcxmac-dev/liminal-libs), 0BSD under the same decision (D21).
+  It brings pandas, numpy, requests, plotly, tzdata, exchange_calendars, duckdb and pymongo and a few third-party files,
+  all listed in its own LICENSE.md; among them **certifi** (MPL-2.0, see below).
+- **cryptography** (>=42; 50.0.2 here): Apache-2.0 OR BSD-3-Clause. Its wheels include **OpenSSL** (4.0.3 here, named
+  in the wheel's SBOM; OpenSSL 3 and later are Apache-2.0, to confirm for 4.0.3) and bring **cffi** (MIT-0) and
+  **pycparser** (BSD-3-Clause).
+- Tests only (`dev` extra): **pytest** (MIT).
+
+These are notice-only: installing and using them asks nothing of you, and whoever redistributes them keeps their
+licence and notice files with them. The exception is **certifi** (through requests): **MPL-2.0**, a file-level copyleft;
+unchanged it only needs its notice kept, a changed copy of its files would have to be offered under MPL-2.0.
+
+### Xiu (Rust, `xiu/Cargo.lock`)
+
+Direct dependencies: winit 0.30.13 (Apache-2.0), wgpu 30.0.2 (MIT OR Apache-2.0), glyphon 0.12.0 (MIT OR Apache-2.0
+OR Zlib), log, env_logger, unicode-width, unicode-segmentation, png, arboard, windows-sys, wasm-bindgen, wasm-bindgen-
+futures and web-sys (all MIT OR Apache-2.0), pollster (Apache-2.0/MIT).
+
+The lock file holds 312 entries: 3 are ours and 309 third-party crates. Their licence families, as each crate declares
+them (counted on 2026-12-03): MIT OR Apache-2.0 in its spellings (186), MIT (64), Apache-2.0 (11), Unlicense OR MIT
+(9), choices including Zlib (14), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (4), Zlib (3), BSD-3-Clause (2), BSD-2-Clause (1), ISC (1), BSL-1.0 (2: clipboard-win and
+error-code, Windows), Apache-2.0 AND MIT (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1: unicode-ident, Unicode data),
+choices offering BSD or 0BSD (5), and two that offer a copyleft choice beside a permissive one: **self_cell**
+(Apache-2.0 OR GPL-2.0-only: Liminal takes Apache-2.0) and **r-efi** (MIT OR Apache-2.0 OR LGPL-2.1-or-later: built
+for UEFI targets only, never here). Three are UNKNOWN (to check): **objc2-app-kit**, **objc2-core-graphics** and
+**objc2-io-surface** 0.3.2, macOS-only (through arboard) and never built here.
+
+All of these are notice-only for us: a distributed Xiu executable or `.wasm` must carry each crate's copyright notice
+and licence text (Apache-2.0 also asks for any NOTICE file; none of these crates has one). Some crates ship no licence
+text (harfrust, profiling, spirv, clipboard-win, gl_generator, khronos_api), so a notices file takes their texts from
+upstream. **Release builds of Xiu carry a generated third-party notices file, `THIRD-PARTY-NOTICES.md`, with every
+compiled crate's licence and notice.** It is still to do: no notices tool (cargo-about or similar) is installed here,
+so it was not generated yet, and nothing should hand out a Xiu binary or a wheel with the `.wasm` before it is.
+
+Two parts compiled into **Linux builds only** are not notice-only:
+
+- **Cantarell-Regular.ttf**, embedded by sctk-adwaita through winit's default `wayland-csd-adwaita` feature to draw
+  title bars: **OFL-1.1**. Asks of a distributed Linux binary: include the font's copyright and the OFL-1.1 text, do not
+  sell the font on its own, keep any changed font under OFL. It does not reach our code. Under D21 it is to be dropped
+  (winit without `wayland-csd-adwaita`, or with `wayland-csd-adwaita-notitle`).
+- **wayland-protocols-plasma** 0.3.12, through winit's `wayland` feature: the crate says MIT, but 17 of the KDE protocol
+  files it compiles say LGPL-2.1-or-later. What that asks of a binary (at least keeping their LGPL notice) is to
+  confirm.
+
+Build tools, not shipped: the Rust toolchain (MIT OR Apache-2.0); **wasm-bindgen-cli** 0.2.130 (MIT OR Apache-2.0,
+with ring (Apache-2.0 AND ISC) and rustls inside it, nothing of which reaches the output); on Windows the MSVC linker
+and runtime (Microsoft's terms: a Windows binary handed to others needs Microsoft's Visual C++ redistributable, under
+Microsoft's redistribution terms).
+
+At run time Xiu loads the user's own GPU driver, Vulkan loader, OpenGL and window-system libraries, and draws with the
+system's or the browser's fonts. None of them is shipped: each is under its maker's terms on the user's machine.
+
+CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout`, `actions/setup-python` and the Rust toolchain on
+GitHub's runners.
+
+## Software and services it drives
+
+Separate programs, images and services the user installs (or the user's Docker pulls) and whose terms the user accepts.
+Liminal does not ship, bundle or re-publish any of them, so their licences put no duty on Liminal or on anyone who copies
+this repository; duties such as a GPL source offer fall on whoever redistributes them.
+
+- **The remote login's containers** (`docker/`): the image built from `python:3.13-slim` (Debian: GPL-2.0, GPL-3.0 and
+  LGPL packages; CPython under the PSF licence) and **Caddy** `caddy:2.10-alpine` (Caddy Apache-2.0; Alpine's packages
+  mixed, GPL-2.0 among them). Built and run locally they ask nothing. Pushing a built image to a registry would be
+  distribution: the GPL packages' sources must then be offered and the notices kept, and the image would also carry
+  liminal-libs' GSHHG tiles with their LGPL-3.0 notices.
+- **The mail server container** `liminal-login server` runs, from the image the user's login file names (the README's
+  example is `foxcpp/maddy`; maddy is GPL-3.0, to confirm), on **Docker Engine** (Apache-2.0) or **Docker Desktop**
+  (Docker's subscription terms, which bind that user).
+- **Mail** through the user's own SMTP and IMAP provider (sign-up codes): the provider's account terms.
+- **nslookup** (the domain's mail record), **Windows' Credential Manager** and **Git** (GPL-2.0-only, the Codebase
+  view): the system's own terms.
+- **SQLite** (public domain, through Python's `sqlite3`).
+
+Liminal's master licence summary: https://github.com/pcxmac-dev/liminal/blob/main/LICENSES.md
