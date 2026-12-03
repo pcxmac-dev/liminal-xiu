@@ -204,6 +204,11 @@ impl WebXiu {
         log::error!("{}", text.replace('\n', " "));
         self.failed = true;
         self.renderer = None;
+        // nothing is typed any more: the textarea goes, and with it the focus it held
+        if let Some(input) = self.input.take() {
+            input.remove();
+        }
+        self.queue.borrow_mut().clear();
         show_failure(text);
     }
 

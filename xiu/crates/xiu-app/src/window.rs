@@ -453,7 +453,7 @@ impl ApplicationHandler for Xiu {
                 if event.state != ElementState::Pressed {
                     return;
                 }
-                if is_paste(&event.logical_key, self.modifiers) {
+                if is_paste(&event.logical_key, event.physical_key, self.modifiers) {
                     let effect = match (clipboard_text(), &mut self.shell) {
                         (Some(text), Some(shell)) => shell.paste(&text),
                         _ => Effect::None,

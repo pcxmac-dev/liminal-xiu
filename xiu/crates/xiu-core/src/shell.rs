@@ -3,17 +3,31 @@
 //! it ([`Shell::view`]). The window (or the browser's canvas) hands it keys and draws its view;
 //! everything here is plain Rust, the same natively and in a browser, and tested without either.
 
+use std::borrow::Cow;
+use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
 
 use crate::line::{History, LineEditor};
-use crate::text::wrap;
+use crate::text::{grapheme_width, wrap};
 use crate::title::APP_TITLE;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// What the prompt shows before the line typed: Liminal's sign.
 pub const PROMPT: &str = "λ ";
 
 /// The most lines the scrollback keeps; the oldest goes first.
 pub const SCROLLBACK_LINES: usize = 5000;
+
+/// The most characters the line at the prompt holds (0.22.2): what is typed or pasted past it is
+/// not taken, and a line says so.
+pub const MAX_LINE_CHARS: usize = 4096;
+
+/// The most characters one paste (or a browser's insertText) brings (0.22.2): the rest is not
+/// taken, and a line says so.
+pub const MAX_PASTE_CHARS: usize = 65_536;
+
+/// A tab in pasted text becomes spaces to the next multiple of this many columns of its line.
+pub const TAB_COLUMNS: usize = 8;
 
 /// Where the shell runs, for what `whoami` and `exit` do there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +151,27 @@ pub struct Shell {
     closed: bool,
     /// Whether the moving lines behind the text are drawn (`mystify`; on unless turned off).
     animation: bool,
+    /// Counts each change to the scrollback, and to the prompt's line (its text, cursor,
+    /// composition, or the session closing): the rows wrapped for each are kept until it moves.
+    scrollback_changes: u64,
+    input_changes: u64,
+    /// Whether "the line is full" was said for the line being typed.
+    full_said: bool,
+    rows: RefCell<Rows>,
+}
+
+/// Every row there is to show, wrapped to the grid's width, kept between frames (0.22.2): the
+/// scrollback's rows until a line is added or the scrollback cleared, the prompt's until it
+/// changes, both until the width changes. A frame with nothing changed wraps nothing.
+#[derive(Clone, Debug, Default)]
+struct Rows {
+    scrollback_for: Option<(u64, usize)>,
+    scrollback: Vec<ViewRow>,
+    input_for: Option<(u64, usize)>,
+    input: Vec<ViewRow>,
+    /// The cursor and the underlines, their rows counted from the prompt's first row.
+    cursor: Option<Cursor>,
+    underlines: Vec<Underline>,
 }
 
 impl Shell {
@@ -151,6 +186,10 @@ impl Shell {
             grid: (80, 24),
             closed: false,
             animation: true,
+            scrollback_changes: 0,
+            input_changes: 0,
+            full_said: false,
+            rows: RefCell::new(Rows::default()),
             info,
         };
         shell.push(banner(&shell.info), LineKind::Banner);
@@ -188,9 +227,14 @@ impl Shell {
         self.scroll
     }
 
-    /// Tells the shell the grid's size (at least one column and one row).
+    /// Tells the shell the grid's size (at least one column and one row). The same size again
+    /// (every frame asks) does nothing.
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        self.grid = (cols.max(1), rows.max(1));
+        let grid = (cols.max(1), rows.max(1));
+        if grid == self.grid {
+            return;
+        }
+        self.grid = grid;
         self.scroll = self.scroll.min(self.max_scroll());
     }
 
@@ -206,12 +250,9 @@ impl Shell {
             _ if self.closed => return Effect::None,
             _ => {}
         }
+        self.input_changes += 1;
         let changed = match key {
-            Key::Text(text) => {
-                let before = self.editor.text().len();
-                self.editor.insert(&text);
-                self.editor.text().len() != before
-            }
+            Key::Text(text) => return self.type_text(&text),
             Key::Backspace => self.editor.backspace(),
             Key::Delete => self.editor.delete(),
             Key::Left => self.editor.left(),
@@ -249,16 +290,63 @@ impl Shell {
         }
     }
 
+    /// Types `text` at the cursor, as far as the line holds ([`MAX_LINE_CHARS`]); what does not
+    /// fit is not taken, and the first time on this line a line says so.
+    fn type_text(&mut self, text: &str) -> Effect {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let room = MAX_LINE_CHARS.saturating_sub(self.editor.text().chars().count());
+        let fits: String = clean.chars().take(room).collect();
+        let before = self.editor.text().len();
+        self.editor.insert(&fits);
+        let mut changed = self.editor.text().len() != before;
+        if fits.len() < clean.len() && !self.full_said {
+            self.full_said = true;
+            self.push(
+                format!("the line is full: it holds {MAX_LINE_CHARS} characters, and the rest was not typed"),
+                LineKind::Error,
+            );
+            changed = true;
+        }
+        if changed {
+            self.scroll = 0;
+            Effect::Redraw
+        } else {
+            Effect::None
+        }
+    }
+
     /// Types text that came all at once (a paste, a browser's insertText, an input method's
     /// commit): each complete line is typed and entered, as if Enter followed it, and the last
     /// line, not ended, is left typed at the prompt. Line ends are `\n`, `\r\n` or `\r`. An
     /// `exit` among the lines ends it there (the native window closes; the rest is not typed).
+    ///
+    /// No more than [`MAX_PASTE_CHARS`] characters are taken (a line says so when there were
+    /// more), and a tab becomes spaces to the next of every [`TAB_COLUMNS`] columns of its line.
     pub fn paste(&mut self, text: &str) -> Effect {
+        let total = text.chars().count();
+        let text = match text.char_indices().nth(MAX_PASTE_CHARS) {
+            Some((cut, _)) => &text[..cut],
+            None => text,
+        };
+        let mut effect = self.paste_lines(text);
+        if total > MAX_PASTE_CHARS && !self.closed {
+            self.push(
+                format!("pasted {total} characters: only the first {MAX_PASTE_CHARS} were taken"),
+                LineKind::Error,
+            );
+            if effect == Effect::None {
+                effect = Effect::Redraw;
+            }
+        }
+        effect
+    }
+
+    fn paste_lines(&mut self, text: &str) -> Effect {
         let mut effect = Effect::None;
         let mut lines = split_lines(text).peekable();
         while let Some(line) = lines.next() {
             let ended = lines.peek().is_some();
-            let typed = self.key(Key::Text(line.to_string()));
+            let typed = self.key(Key::Text(expand_tabs(line).into_owned()));
             if typed != Effect::None {
                 effect = Effect::Redraw;
             }
@@ -279,6 +367,7 @@ impl Shell {
         if self.closed || clean == self.preedit {
             return Effect::None;
         }
+        self.input_changes += 1;
         self.preedit = clean;
         self.scroll = 0;
         Effect::Redraw
@@ -305,6 +394,7 @@ impl Shell {
     }
 
     fn push(&mut self, text: String, kind: LineKind) {
+        self.scrollback_changes += 1;
         if self.lines.len() == SCROLLBACK_LINES {
             self.lines.pop_front();
         }
@@ -315,6 +405,7 @@ impl Shell {
     fn enter(&mut self) -> Effect {
         // what an input method was composing is dropped, as a terminal does
         self.preedit.clear();
+        self.full_said = false;
         let line = self.editor.take();
         self.push(format!("{PROMPT}{line}"), LineKind::Input);
         self.history.push(&line);
@@ -339,6 +430,8 @@ impl Shell {
                 }
             }
             "clear" => {
+                // the entered line's push counted already; counted here too, so clear stands alone
+                self.scrollback_changes += 1;
                 self.lines.clear();
                 self.scroll = 0;
             }
@@ -378,6 +471,7 @@ impl Shell {
             "exit" => match self.info.platform {
                 Platform::Native => return Effect::Exit,
                 Platform::Browser => {
+                    self.input_changes += 1;
                     self.closed = true;
                     self.push(
                         "The session is closed. Reload the page to start a new one.".into(),
@@ -408,30 +502,47 @@ impl Shell {
         (shown, preedit.clone(), preedit.end)
     }
 
-    /// Every row there is to show, wrapped to the grid's width, with the cursor's and the
-    /// underlines' places among them.
-    fn all_rows(&self) -> (Vec<ViewRow>, Option<Cursor>, Vec<Underline>) {
-        let cols = self.grid.0;
-        let mut rows = Vec::new();
-        for line in &self.lines {
-            for text in wrap(&line.text, cols).rows {
-                rows.push(ViewRow {
-                    text,
-                    kind: line.kind,
-                });
+    /// The rows wrapped to the grid's width, made again only for what changed since.
+    fn rows(&self) -> Ref<'_, Rows> {
+        {
+            let mut rows = self.rows.borrow_mut();
+            let cols = self.grid.0;
+            if rows.scrollback_for != Some((self.scrollback_changes, cols)) {
+                rows.scrollback.clear();
+                for line in &self.lines {
+                    for text in wrap(&line.text, cols).rows {
+                        rows.scrollback.push(ViewRow {
+                            text,
+                            kind: line.kind,
+                        });
+                    }
+                }
+                rows.scrollback_for = Some((self.scrollback_changes, cols));
+            }
+            if rows.input_for != Some((self.input_changes, cols)) {
+                let (input, cursor, underlines) = self.input_rows(cols);
+                rows.input = input;
+                rows.cursor = cursor;
+                rows.underlines = underlines;
+                rows.input_for = Some((self.input_changes, cols));
             }
         }
+        self.rows.borrow()
+    }
+
+    /// The prompt's rows, wrapped to `cols`, with the cursor's and the underlines' places among
+    /// them (rows counted from the prompt's first); none once the session is closed.
+    fn input_rows(&self, cols: usize) -> (Vec<ViewRow>, Option<Cursor>, Vec<Underline>) {
         if self.closed {
-            return (rows, None, Vec::new());
+            return (Vec::new(), None, Vec::new());
         }
         let (shown, preedit, cursor_at) = self.prompt_line();
         let wrapped = wrap(&shown, cols);
-        let first = rows.len();
         let mut underlines = Vec::new();
         for p in &wrapped.placed {
             if p.start >= preedit.start && p.end <= preedit.end {
                 underlines.push(Underline {
-                    row: first + p.row,
+                    row: p.row,
                     col: p.col,
                     width: p.width,
                 });
@@ -442,51 +553,87 @@ impl Shell {
         // text before the cursor ends, which is where the next insert is drawn
         let cursor = match wrapped.placed.iter().find(|p| p.start == cursor_at) {
             Some(p) => Cursor {
-                row: first + p.row,
+                row: p.row,
                 col: p.col,
                 width: p.width,
             },
             None => {
-                let (row, col) = wrap(&shown[..cursor_at], cols).end;
-                Cursor {
-                    row: first + row,
-                    col,
-                    width: 1,
-                }
+                // at the end the whole line's end is known already: no second wrapping
+                let (row, col) = if cursor_at == shown.len() {
+                    wrapped.end
+                } else {
+                    wrap(&shown[..cursor_at], cols).end
+                };
+                Cursor { row, col, width: 1 }
             }
         };
         let input_rows = wrapped.rows.len().max(wrapped.end.0 + 1);
         let mut texts = wrapped.rows.into_iter();
-        for _ in 0..input_rows {
-            rows.push(ViewRow {
+        let rows = (0..input_rows)
+            .map(|_| ViewRow {
                 text: texts.next().unwrap_or_default(),
                 kind: LineKind::Input,
-            });
-        }
+            })
+            .collect();
         (rows, Some(cursor), underlines)
     }
 
     fn max_scroll(&self) -> usize {
-        self.all_rows().0.len().saturating_sub(self.grid.1)
+        let rows = self.rows();
+        (rows.scrollback.len() + rows.input.len()).saturating_sub(self.grid.1)
     }
 
     /// What the grid shows now: the last rows that fit, less what it is scrolled back by.
     pub fn view(&self) -> View {
-        let (rows, cursor, underlines) = self.all_rows();
+        let rows = self.rows();
+        let above = rows.scrollback.len();
+        let total = above + rows.input.len();
         let height = self.grid.1;
-        let scroll = self.scroll.min(rows.len().saturating_sub(height));
-        let end = rows.len() - scroll;
+        let scroll = self.scroll.min(total.saturating_sub(height));
+        let end = total - scroll;
         let start = end.saturating_sub(height);
         let in_sight = |row: usize| (start..end).contains(&row).then(|| row - start);
         View {
-            cursor: cursor.and_then(|c| in_sight(c.row).map(|row| Cursor { row, ..c })),
-            underlines: underlines
-                .into_iter()
-                .filter_map(|u| in_sight(u.row).map(|row| Underline { row, ..u }))
+            cursor: rows
+                .cursor
+                .and_then(|c| in_sight(above + c.row).map(|row| Cursor { row, ..c })),
+            underlines: rows
+                .underlines
+                .iter()
+                .filter_map(|u| in_sight(above + u.row).map(|row| Underline { row, ..*u }))
                 .collect(),
-            rows: rows[start..end].to_vec(),
+            rows: (start..end)
+                .map(|i| {
+                    if i < above {
+                        rows.scrollback[i].clone()
+                    } else {
+                        rows.input[i - above].clone()
+                    }
+                })
+                .collect(),
         }
     }
+}
+
+/// A pasted line with each tab turned into spaces, to the next of every [`TAB_COLUMNS`] columns
+/// of the line (wide characters counted as two).
+pub fn expand_tabs(line: &str) -> Cow<'_, str> {
+    if !line.contains('\t') {
+        return Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + TAB_COLUMNS);
+    let mut col = 0;
+    for g in line.graphemes(true) {
+        if g == "\t" {
+            let spaces = TAB_COLUMNS - col % TAB_COLUMNS;
+            out.extend(std::iter::repeat_n(' ', spaces));
+            col += spaces;
+        } else {
+            out.push_str(g);
+            col += grapheme_width(g);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// `text` cut at its line ends (`\r\n`, `\n` or `\r`): a text ending in one gives an empty
@@ -691,7 +838,11 @@ mod tests {
         assert_eq!(s.input(), ("", 0));
         // nothing, or control characters alone, change nothing
         assert_eq!(shell().paste(""), Effect::None);
-        assert_eq!(shell().paste("\t"), Effect::None);
+        assert_eq!(shell().paste("\u{7}"), Effect::None);
+        // a tab alone is spaces now (0.22.2)
+        let mut s = shell();
+        s.paste("\t");
+        assert_eq!(s.input().0, " ".repeat(TAB_COLUMNS));
     }
 
     #[test]
@@ -699,6 +850,94 @@ mod tests {
         let mut s = shell();
         assert_eq!(s.paste("echo first\nexit\necho never\n"), Effect::Exit);
         assert!(s.lines().all(|l| !l.text.contains("never")));
+    }
+
+    #[test]
+    fn a_paste_takes_no_more_than_its_limit_and_says_so() {
+        let mut s = shell();
+        let big = "x".repeat(MAX_PASTE_CHARS + 10);
+        assert_eq!(s.paste(&big), Effect::Redraw);
+        let said = s
+            .lines()
+            .filter(|l| l.kind == LineKind::Error)
+            .map(|l| l.text.clone());
+        let said: Vec<String> = said.collect();
+        assert!(
+            said.iter()
+                .any(|t| t.contains(&format!("pasted {} characters", MAX_PASTE_CHARS + 10))),
+            "{said:?}"
+        );
+        // the line itself holds no more than its own limit
+        assert_eq!(s.input().0.chars().count(), MAX_LINE_CHARS);
+        // what comes after the limit is never typed, nor its lines entered
+        let mut s = shell();
+        s.paste(&format!("{}\necho beyond\n", "x".repeat(MAX_PASTE_CHARS)));
+        assert!(s.lines().all(|l| l.text != "beyond"));
+        assert_eq!(s.input().0.chars().count(), MAX_LINE_CHARS);
+        // a paste within the limit says nothing of it
+        let mut s = shell();
+        s.paste("echo fine\n");
+        assert!(s.lines().all(|l| l.kind != LineKind::Error));
+    }
+
+    #[test]
+    fn the_line_at_the_prompt_holds_no_more_than_its_limit_and_says_so_once() {
+        let mut s = shell();
+        s.key(Key::Text("y".repeat(MAX_LINE_CHARS - 1)));
+        assert_eq!(s.key(Key::Text("ab".into())), Effect::Redraw);
+        assert_eq!(s.input().0.chars().count(), MAX_LINE_CHARS);
+        assert!(s.input().0.ends_with('a'));
+        assert_eq!(s.key(Key::Text("c".into())), Effect::None);
+        let full = |s: &Shell| {
+            s.lines()
+                .filter(|l| l.text.starts_with("the line is full"))
+                .count()
+        };
+        assert_eq!(full(&s), 1);
+        // a new line may be full again, and is said again
+        s.key(Key::Enter);
+        s.key(Key::Text("z".repeat(MAX_LINE_CHARS + 1)));
+        assert_eq!(full(&s), 2);
+    }
+
+    #[test]
+    fn pasted_tabs_become_spaces_to_the_next_tab_stop() {
+        assert_eq!(expand_tabs("a\tb"), "a       b");
+        assert_eq!(expand_tabs("\tx"), "        x");
+        assert_eq!(expand_tabs("修\tz"), "修      z");
+        assert_eq!(expand_tabs("12345678\t9"), "12345678        9");
+        assert!(matches!(expand_tabs("plain"), Cow::Borrowed(_)));
+        let mut s = shell();
+        s.paste("echo\tone\ttwo\n");
+        // "echo" then spaces to column 8, "one" then spaces to column 16; echo drops one space
+        assert_eq!(outputs(&s)[1], "   one     two");
+    }
+
+    #[test]
+    fn rows_are_wrapped_again_only_when_something_changed() {
+        let mut s = shell();
+        let first = s.view();
+        let wrapped_for = |s: &Shell| {
+            let rows = s.rows.borrow();
+            (rows.scrollback_for, rows.input_for)
+        };
+        let before = wrapped_for(&s);
+        // a frame asks for the same size and the view again: nothing is wrapped again
+        s.resize(40, 10);
+        assert_eq!(s.view(), first);
+        assert_eq!(wrapped_for(&s), before);
+        // typing wraps the prompt again, not the scrollback
+        s.key(Key::Text("x".into()));
+        let _ = s.view();
+        let after = wrapped_for(&s);
+        assert_eq!(after.0, before.0);
+        assert_ne!(after.1, before.1);
+        // a line entered, a narrower grid: each wraps again what it changed
+        type_line(&mut s, "echo z");
+        let _ = s.view();
+        assert_ne!(wrapped_for(&s).0, after.0);
+        s.resize(20, 10);
+        assert_eq!(s.view().rows[0].text, "Liminal 修 0.22.0 · ");
     }
 
     #[test]

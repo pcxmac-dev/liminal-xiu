@@ -19,7 +19,7 @@ use web_sys::{
     KeyboardEvent,
 };
 use winit::window::Window;
-use xiu_core::browser::{Input, before_input, keydown};
+use xiu_core::browser::{Input, Keydown, before_input, keydown};
 use xiu_core::shell::{Effect, Key, Shell};
 
 /// The textarea's class (its look is in xiu.css: out of sight, nothing of its own shown).
@@ -89,14 +89,19 @@ pub fn attach(
         move |event: KeyboardEvent| {
             let key = keydown(
                 &event.key(),
+                event.key_code(),
                 event.is_composing(),
                 event.ctrl_key(),
                 event.alt_key(),
                 event.meta_key(),
             );
-            if let Some(key) = key {
-                event.prevent_default();
-                push(Typed::Key(key));
+            match key {
+                Some(Keydown::Key(key)) => {
+                    event.prevent_default();
+                    push(Typed::Key(key));
+                }
+                Some(Keydown::Keep) => event.prevent_default(),
+                None => {}
             }
         }
     });
@@ -112,6 +117,7 @@ pub fn attach(
                 event.prevent_default();
                 push(Typed::Key(key));
             }
+            Some(Input::Drop) => event.prevent_default(),
             None => {}
         }
     });

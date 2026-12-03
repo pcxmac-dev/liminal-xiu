@@ -2,7 +2,7 @@
 //! in a browser (winit gives both the same events).
 
 use winit::event::{Ime, MouseScrollDelta};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use xiu_core::shell::{Effect, Key, Shell};
 
 /// How many rows one notch of the wheel scrolls.
@@ -45,16 +45,17 @@ pub fn shell_key(logical: &WinitKey, text: Option<&str>, modifiers: ModifiersSta
     Some(key)
 }
 
-/// Whether a key pressed pastes: Ctrl+V, or Shift+Insert (with no other modifier). Natively
-/// only: in a browser the browser pastes, into Xiu's textarea (web_input.rs).
+/// Whether a key pressed pastes: Ctrl+V, or Shift+Insert (with no other modifier). The V is
+/// also the key where V is on a US keyboard (its physical key): on a layout of another script
+/// the logical key is that layout's letter (0.22.2). Natively only: in a browser the browser
+/// pastes, into Xiu's textarea (web_input.rs).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub fn is_paste(logical: &WinitKey, modifiers: ModifiersState) -> bool {
+pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersState) -> bool {
     let only = |held: ModifiersState| modifiers == held;
-    match logical {
-        WinitKey::Character(c) => c.eq_ignore_ascii_case("v") && only(ModifiersState::CONTROL),
-        WinitKey::Named(NamedKey::Insert) => only(ModifiersState::SHIFT),
-        _ => false,
-    }
+    let v = matches!(logical, WinitKey::Character(c) if c.eq_ignore_ascii_case("v"))
+        || physical == PhysicalKey::Code(KeyCode::KeyV);
+    (v && only(ModifiersState::CONTROL))
+        || (matches!(logical, WinitKey::Named(NamedKey::Insert)) && only(ModifiersState::SHIFT))
 }
 
 /// What an input method's event does to the shell: text composed is shown underlined until it
@@ -103,21 +104,30 @@ mod tests {
         let v = WinitKey::Character("v".into());
         let big_v = WinitKey::Character("V".into());
         let insert = WinitKey::Named(NamedKey::Insert);
-        assert!(is_paste(&v, ModifiersState::CONTROL));
-        assert!(is_paste(&big_v, ModifiersState::CONTROL));
-        assert!(is_paste(&insert, ModifiersState::SHIFT));
-        assert!(!is_paste(&v, ModifiersState::empty()));
-        assert!(!is_paste(&v, ModifiersState::CONTROL | ModifiersState::ALT));
-        assert!(!is_paste(
-            &v,
-            ModifiersState::CONTROL | ModifiersState::SHIFT
-        ));
-        assert!(!is_paste(&insert, ModifiersState::empty()));
-        assert!(!is_paste(&insert, ModifiersState::CONTROL));
-        assert!(!is_paste(
-            &WinitKey::Character("c".into()),
-            ModifiersState::CONTROL
-        ));
+        let key_v = PhysicalKey::Code(KeyCode::KeyV);
+        let ins = PhysicalKey::Code(KeyCode::Insert);
+        let ctrl = ModifiersState::CONTROL;
+        assert!(is_paste(&v, key_v, ctrl));
+        assert!(is_paste(&big_v, key_v, ctrl));
+        assert!(is_paste(&insert, ins, ModifiersState::SHIFT));
+        assert!(!is_paste(&v, key_v, ModifiersState::empty()));
+        assert!(!is_paste(&v, key_v, ctrl | ModifiersState::ALT));
+        assert!(!is_paste(&v, key_v, ctrl | ModifiersState::SHIFT));
+        assert!(!is_paste(&insert, ins, ModifiersState::empty()));
+        assert!(!is_paste(&insert, ins, ctrl));
+        let c = WinitKey::Character("c".into());
+        assert!(!is_paste(&c, PhysicalKey::Code(KeyCode::KeyC), ctrl));
+    }
+
+    #[test]
+    fn ctrl_and_the_v_key_paste_on_a_layout_of_another_script() {
+        // Russian: the V key's letter is м
+        let em = WinitKey::Character("м".into());
+        let key_v = PhysicalKey::Code(KeyCode::KeyV);
+        assert!(is_paste(&em, key_v, ModifiersState::CONTROL));
+        assert!(!is_paste(&em, key_v, ModifiersState::empty()));
+        let key_m = PhysicalKey::Code(KeyCode::KeyM);
+        assert!(!is_paste(&em, key_m, ModifiersState::CONTROL));
     }
     use winit::dpi::PhysicalPosition;
     use xiu_core::shell::{Platform, ShellInfo};

@@ -42,10 +42,33 @@ pub fn typed_shell(
     shell
 }
 
+/// How often a bench types at the prompt: a character every this many frames (six a second at
+/// 60), so some frames prepare the text and most draw the text prepared before, as when typing.
+pub const BENCH_TYPING_EVERY: usize = 10;
+
+/// A bench's frame `frame`: the shell resized to the grid and asked for its view, as the window
+/// asks it every frame; a character typed every [`BENCH_TYPING_EVERY`] frames, and the line
+/// started again once it is long.
+pub fn bench_frame(shell: &mut Shell, frame: usize, grid: (usize, usize)) -> xiu_core::shell::View {
+    shell.resize(grid.0, grid.1);
+    if frame > 0 && frame.is_multiple_of(BENCH_TYPING_EVERY) {
+        if shell.input().0.chars().count() >= 60 {
+            for _ in 0..60 {
+                shell.key(Key::Backspace);
+            }
+        } else {
+            shell.key(Key::Text("x".into()));
+        }
+    }
+    shell.view()
+}
+
 /// Draws the snapshot and writes it; the process's exit code.
 pub fn run(args: &Snapshot) -> i32 {
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
     let glyphs = Box::new(SystemGlyphs::new(args.scale));
+    // the shell, kept for a bench's frames: each asks it again, as the window does
+    let kept: std::cell::RefCell<Option<Shell>> = std::cell::RefCell::new(None);
     let drawn = snapshot(
         &order,
         args.size,
@@ -61,12 +84,21 @@ pub fn run(args: &Snapshot) -> i32 {
                 platform: Platform::Native,
             };
             let shell = typed_shell(info, &args.typed, grid, args.animation);
-            (shell.view(), shell.animation())
+            let first = (shell.view(), shell.animation());
+            *kept.borrow_mut() = Some(shell);
+            first
         },
-        args.bench.map(|seconds| Bench {
-            seconds,
-            hz: 60.0,
-            cpu: crate::os::process_cpu_time,
+        args.bench.map(|seconds| {
+            let bench = Bench {
+                seconds,
+                hz: 60.0,
+                cpu: crate::os::process_cpu_time,
+            };
+            (bench, |frame, grid| {
+                let mut kept = kept.borrow_mut();
+                let shell = kept.as_mut().expect("the snapshot's shell is made first");
+                bench_frame(shell, frame, grid)
+            })
         }),
     );
     let picture = match drawn {
@@ -152,6 +184,22 @@ mod tests {
             ]
         );
         assert!(view.cursor.is_some());
+    }
+
+    #[test]
+    fn a_bench_types_every_few_frames_and_asks_the_view_each_frame() {
+        let mut shell = typed_shell(info(), &[], (80, 24), true);
+        let mut changed = 0;
+        let mut last = shell.view();
+        for frame in 0..100 {
+            let view = bench_frame(&mut shell, frame, (80, 24));
+            if view != last {
+                changed += 1;
+            }
+            last = view;
+        }
+        assert_eq!(changed, 99 / BENCH_TYPING_EVERY);
+        assert_eq!(shell.input().0, "x".repeat(99 / BENCH_TYPING_EVERY));
     }
 
     #[test]

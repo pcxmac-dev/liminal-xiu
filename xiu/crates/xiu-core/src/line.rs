@@ -5,6 +5,8 @@
 //! flag), never a byte or half of one. [`History`] gives the lines entered before with Up and
 //! Down, and keeps the line being typed while they are looked through.
 
+use std::collections::VecDeque;
+
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The line at the prompt and where its cursor is (a byte offset at a grapheme boundary).
@@ -137,7 +139,7 @@ pub const HISTORY_LINES: usize = 1000;
 /// The lines entered before, oldest first, and where Up and Down are among them.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    lines: Vec<String>,
+    lines: VecDeque<String>,
     /// The line shown from the history (none: the line being typed).
     at: Option<usize>,
     /// The line being typed when Up was first pressed, given back by Down past the newest.
@@ -149,7 +151,7 @@ impl History {
         Self::default()
     }
 
-    pub fn lines(&self) -> &[String] {
+    pub fn lines(&self) -> &VecDeque<String> {
         &self.lines
     }
 
@@ -158,13 +160,13 @@ impl History {
     pub fn push(&mut self, line: &str) {
         self.at = None;
         self.draft.clear();
-        if line.trim().is_empty() || self.lines.last().is_some_and(|l| l == line) {
+        if line.trim().is_empty() || self.lines.back().is_some_and(|l| l == line) {
             return;
         }
         if self.lines.len() == HISTORY_LINES {
-            self.lines.remove(0);
+            self.lines.pop_front();
         }
-        self.lines.push(line.to_string());
+        self.lines.push_back(line.to_string());
     }
 
     /// The line before the one shown (Up), given the line being typed now; None at the oldest.
@@ -323,7 +325,7 @@ mod tests {
         h.push("a");
         h.push("b");
         h.push("a");
-        assert_eq!(h.lines(), ["a", "b", "a"]);
+        assert_eq!(*h.lines(), ["a", "b", "a"]);
     }
 
     #[test]

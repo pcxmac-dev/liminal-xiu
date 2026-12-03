@@ -133,6 +133,26 @@ impl PrepareCache {
     pub fn forget(&mut self) {
         self.last = None;
     }
+
+    /// A frame's text: `prepare` runs only when the text must be prepared, and when it fails the
+    /// next frame tries again. Whether it ran. (Painter::paint draws every frame through this.)
+    pub fn frame<E: std::fmt::Display>(
+        &mut self,
+        view: &View,
+        size: (u32, u32),
+        scale: f64,
+        prepare: impl FnOnce() -> Result<(), E>,
+    ) -> bool {
+        if !self.wants(view, size, scale) {
+            return false;
+        }
+        if let Err(e) = prepare() {
+            log::warn!("the text could not all be prepared ({e}): drawn as far as it was");
+            // tried again at the next frame
+            self.forget();
+        }
+        true
+    }
 }
 
 /// What glyphon draws with, made for one texture format.
@@ -246,7 +266,7 @@ impl Painter {
         queue: &wgpu::Queue,
         size: (u32, u32),
         view: &View,
-    ) {
+    ) -> Result<(), glyphon::PrepareError> {
         self.drawn = lay_out(view, self.cell(), self.margin(), self.scale, &mut self.ids);
         self.viewport.update(
             queue,
@@ -290,21 +310,19 @@ impl Painter {
                 })
             },
         );
-        if let Err(e) = prepared {
-            log::warn!("the text could not all be prepared ({e}): drawn as far as it was");
-            // tried again at the next frame
-            self.prepared.forget();
-        }
+        prepared?;
         log::debug!(
             "{} boxes prepared at {}x{}",
             self.drawn.len(),
             size.0,
             size.1
         );
+        Ok(())
     }
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
-    /// behind it the animation as it is `animation` seconds in, or none.
+    /// behind it the animation as it is `animation` seconds in, or none. Whether the text was
+    /// prepared for it (false: the text prepared before was drawn again).
     pub fn paint(
         &mut self,
         device: &wgpu::Device,
@@ -313,17 +331,18 @@ impl Painter {
         size: (u32, u32),
         view: &View,
         animation: Option<f64>,
-    ) {
+    ) -> bool {
         let lines = match animation {
             Some(t) => self.mystify.frame(t, size),
             None => Vec::new(),
         };
         let width = LINE_PX * self.scale.clamp(1.0, 4.0) as f32;
         self.backdrop.prepare(device, queue, &lines, width, size);
-        let changed = self.prepared.wants(view, size, self.scale);
-        if changed {
-            self.prepare(device, queue, size, view);
-        }
+        let mut cache = std::mem::take(&mut self.prepared);
+        let changed = cache.frame(view, size, self.scale, || {
+            self.prepare(device, queue, size, view)
+        });
+        self.prepared = cache;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
@@ -378,6 +397,7 @@ impl Painter {
             self.text.atlas.trim();
         }
         log::debug!("the frame is submitted");
+        changed
     }
 
     /// The boxes the last view was laid out as (for tests and logs).
@@ -502,6 +522,37 @@ mod tests {
         assert!(!cache.wants(&moved, (801, 600), 1.5));
         cache.forget();
         assert!(cache.wants(&moved, (801, 600), 1.5));
+    }
+
+    #[test]
+    fn a_frame_prepares_only_a_changed_text_and_tries_a_failed_one_again() {
+        let mut cache = PrepareCache::default();
+        let view = View {
+            rows: vec![row("λ ", LineKind::Input)],
+            cursor: None,
+            underlines: vec![],
+        };
+        let runs = std::cell::Cell::new(0);
+        let frame = |cache: &mut PrepareCache, fail: bool| {
+            cache.frame(&view, (640, 480), 1.0, || {
+                runs.set(runs.get() + 1);
+                if fail {
+                    Err("the atlas is full")
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        assert!(frame(&mut cache, false));
+        assert!(!frame(&mut cache, false));
+        assert!(!frame(&mut cache, false));
+        assert_eq!(runs.get(), 1);
+        // a failed prepare is tried again at the next frame, and then no more
+        cache.forget();
+        assert!(frame(&mut cache, true));
+        assert!(frame(&mut cache, false));
+        assert!(!frame(&mut cache, false));
+        assert_eq!(runs.get(), 3);
     }
 
     #[test]

@@ -27,13 +27,13 @@ Then, from any terminal:
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
 liminal-xiu --no-animation         # the same, without the lines moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.1
+liminal-xiu --version              # liminal-xiu 0.22.2
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --type "echo 修 mixed" --type whoami
 liminal-xiu --snapshot shot.png --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window's first line names Xiu and its renderer ("Liminal 修 0.22.1 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window's first line names Xiu and its renderer ("Liminal 修 0.22.2 · Vulkan", or OpenGL), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -110,10 +110,16 @@ focus (a click or a Tab on the canvas gives it the focus); Rust reads its events
 its own (0.22.1). Through it come a paste (Ctrl+V, Shift+Insert or the browser's menu), an input method's composition
 (shown underlined at the cursor, then typed: CJK can be typed in a browser too) and text a browser inserts by other
 means (an on-screen keyboard, dictation). A key that types a character is typed once: the browser inserts it and Xiu
-reads it there; Enter, Backspace, Delete, the arrows, Home, End, PageUp and PageDown are taken as keys.
+reads it there; Enter, Backspace, Delete, the arrows, Home, End, PageUp and PageDown are taken as keys. Tab stays in
+Xiu, as a terminal keeps it (it types nothing yet); to leave the page by keyboard use the browser's own keys (F6, or
+Ctrl+L). A key an input method had (keyCode 229, as Safari sends the Enter that ends a composition) is the input
+method's. A browser's replacement of text (an autocorrection) is not taken: Xiu keeps the textarea empty.
 
-Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard): each complete line of what is pasted
-is typed and entered, as if Enter followed it, and a last line without a line end is left typed at the prompt.
+Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; Ctrl with the V key whatever the
+keyboard's layout): each complete line of what is pasted is typed and entered, as if Enter followed it, and a last line
+without a line end is left typed at the prompt; a tab becomes spaces to the next of every 8 columns. A paste takes at
+most 65,536 characters and the line at the prompt holds at most 4,096: what is past either is not taken, and a line in
+the scrollback says so.
 
 ## The login app (src/)
 

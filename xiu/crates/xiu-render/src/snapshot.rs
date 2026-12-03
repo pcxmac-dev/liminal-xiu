@@ -31,7 +31,10 @@ pub struct Picture {
 
 /// A run of frames drawn off-screen after the snapshot, as a window draws them while the
 /// animation runs: `seconds` long, `hz` frames a second, the animation's time going on from the
-/// snapshot's, each frame waited for on the GPU. `cpu` reads the process's CPU time.
+/// snapshot's, each frame's view asked again of the caller (as the window asks its shell: a
+/// resize to the grid, then the view), each frame waited for on the GPU. `cpu` reads the
+/// process's CPU time (on Windows in steps of the clock's tick, 15.6 ms by default: over 10 s a
+/// step is 0.16% of one core).
 #[derive(Clone, Copy)]
 pub struct Bench {
     pub seconds: f64,
@@ -51,15 +54,18 @@ pub struct BenchReport {
     pub mean_ms: f64,
     pub p99_ms: f64,
     pub max_ms: f64,
-    /// Of that, the time spent on the CPU drawing it (laying out, preparing, recording,
-    /// submitting), on average: what preparing the text every frame costs shows here.
+    /// Of that, the time spent on the CPU drawing it (asking the view, laying out, preparing,
+    /// recording, submitting), on average: what preparing the text costs shows here.
     pub paint_ms: f64,
+    /// How many frames prepared the text (the others drew the text prepared before).
+    pub prepared: usize,
 }
 
 impl BenchReport {
     pub fn new(
         frame_times: &[Duration],
         paint_times: &[Duration],
+        prepared: usize,
         wall: Duration,
         cpu: Option<Duration>,
     ) -> Self {
@@ -97,6 +103,7 @@ impl BenchReport {
             p99_ms: at(0.99),
             max_ms: at(1.0),
             paint_ms,
+            prepared,
         }
     }
 
@@ -111,18 +118,20 @@ impl BenchReport {
     /// One line for the terminal.
     pub fn line(&self) -> String {
         let cpu = match self.cpu_percent() {
-            Some(p) => format!("{p:.1}% of one core"),
+            Some(p) => format!("{p:.1}% of one core (counted in the OS's steps)"),
             None => "CPU time not known here".into(),
         };
         format!(
             "{} frames in {:.1} s: {cpu}; a frame {:.3} ms on the CPU, {:.2} ms in all on \
-             average, {:.2} ms at the 99th percentile, {:.2} ms at most",
+             average, {:.2} ms at the 99th percentile, {:.2} ms at most; the text prepared in {} \
+             of them",
             self.frames,
             self.wall.as_secs_f64(),
             self.paint_ms,
             self.mean_ms,
             self.p99_ms,
-            self.max_ms
+            self.max_ms,
+            self.prepared
         )
     }
 }
@@ -156,7 +165,7 @@ pub fn snapshot(
     time: f64,
     glyphs: Box<dyn GlyphSource>,
     view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool),
-    bench: Option<Bench>,
+    bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
 ) -> Result<Picture, StartError> {
     let mut failures = Vec::new();
     let mut found = None;
@@ -259,8 +268,9 @@ pub fn snapshot(
         unpad(&view, width, height)
     };
     buffer.unmap();
-    let bench = bench.map(|b| {
-        let (mut frame_times, mut paint_times) = (Vec::new(), Vec::new());
+    let bench = bench.map(|(b, mut next_view)| {
+        let (mut frame_times, mut paint_times, mut prepared) = (Vec::new(), Vec::new(), 0);
+        let grid = painter.grid((width, height));
         let gap = Duration::from_secs_f64(1.0 / b.hz.max(1.0));
         let (start, cpu_start) = (Instant::now(), (b.cpu)());
         while start.elapsed().as_secs_f64() < b.seconds {
@@ -270,14 +280,17 @@ pub fn snapshot(
             }
             let began = Instant::now();
             let t = time + (began - start).as_secs_f64();
-            painter.paint(
+            let view = next_view(frame_times.len(), grid);
+            if painter.paint(
                 &device,
                 &queue,
                 &target,
                 (width, height),
                 &view,
                 animated.then_some(t),
-            );
+            ) {
+                prepared += 1;
+            }
             paint_times.push(began.elapsed());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             frame_times.push(began.elapsed());
@@ -286,7 +299,7 @@ pub fn snapshot(
         let cpu = (b.cpu)()
             .zip(cpu_start)
             .map(|(end, begin)| end.saturating_sub(begin));
-        BenchReport::new(&frame_times, &paint_times, wall, cpu)
+        BenchReport::new(&frame_times, &paint_times, prepared, wall, cpu)
     });
     Ok(Picture {
         width,
@@ -332,6 +345,7 @@ mod tests {
         let r = BenchReport::new(
             &times,
             &paints,
+            7,
             Duration::from_secs(10),
             Some(Duration::from_millis(250)),
         );
@@ -341,7 +355,8 @@ mod tests {
         assert!((r.cpu_percent().unwrap() - 2.5).abs() < 1e-9);
         assert!(r.line().contains("2.5% of one core"));
         assert!((r.paint_ms - 0.5).abs() < 1e-9);
-        let none = BenchReport::new(&[], &[], Duration::ZERO, None);
+        assert!(r.line().contains("the text prepared in 7 of them"));
+        let none = BenchReport::new(&[], &[], 0, Duration::ZERO, None);
         assert_eq!(
             (none.frames, none.mean_ms, none.cpu_percent()),
             (0, 0.0, None)

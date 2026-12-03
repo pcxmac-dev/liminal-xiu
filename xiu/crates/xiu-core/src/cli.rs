@@ -63,7 +63,8 @@ Usage:
                              is typed at the prompt and Enter pressed after it; the animation
                              behind the text as it is T seconds in ({t} unless said)
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
-                             does while the animation runs, and print what they cost (CPU, times)
+                             does while the animation runs (the shell's view asked each frame, a
+                             character typed six times a second), and print what they cost
 
 The shell's commands: help, clear, echo, backend, version, whoami, mystify, exit.
 

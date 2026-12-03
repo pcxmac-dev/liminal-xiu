@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.22.2 (2026-12-02)
+
+The review of 0.22.1's fixes (its findings judged real, and those judged not real that still held).
+- **An input method's keys in WebKit** (`xiu_core::browser::keydown`): keyCode 229 counts as composing too, so the
+  Enter or Backspace that ends a composition in Safari (sent after `compositionend`, isComposing false) is the input
+  method's and is not also entered.
+- **Tab stays in Xiu** in a browser (taken at keydown, nothing typed), as 0.22.0's canvas kept it; with Ctrl, Alt or
+  Meta it is the browser's.
+- **insertReplacementText is dropped**, not typed: the textarea is kept empty, so a replacement's range means nothing
+  there and its text would be added a second time.
+- **Limits**: a paste (or a browser's insertText) takes at most 65,536 characters and the prompt's line holds at most
+  4,096; what is past either is not taken and a line in the scrollback says so (the line's once until it is
+  entered). A pasted tab becomes spaces to the next of every 8 columns of its line, not dropped.
+- **Rows kept between frames** (`Shell`): the scrollback's rows are wrapped again only when a line is added or the
+  scrollback cleared, the prompt's only when it changes, both when the width changes; `resize` to the same size does
+  nothing; at the line's end the cursor's place comes from the one wrapping. A frame with nothing changed wraps
+  nothing. The history keeps its lines in a VecDeque (the oldest dropped without moving the rest).
+- **Native Ctrl+V on any layout**: the physical V key with Ctrl alone pastes too (on a Cyrillic layout the logical
+  key is м).
+- **After the renderer fails in a browser** the textarea is removed and its queue emptied: the focus is not held by
+  a field whose keys go nowhere.
+- **The cache through `PrepareCache::frame`**, which Painter::paint draws every frame through and a test drives: a
+  changed text is prepared once, a failed prepare is tried at the next frame. `Painter::paint` says whether it
+  prepared.
+- **The bench is what a window does**: each frame asks the shell to resize and for its view, and a character is
+  typed every 10 frames, so the prepared path is measured too; it prints how many frames prepared the text, and says
+  the CPU figure is counted in the OS's steps (on Windows the clock's tick, 15.6 ms by default: 0.16% of one core over
+  10 s). The CPU time is not read on Linux yet (frame times only).
+
 ## 0.22.1 (2026-12-02)
 
 Typing in a browser beyond key presses, pasting, and the text no longer prepared every frame (the review of the live
