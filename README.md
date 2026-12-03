@@ -442,8 +442,8 @@ asked. What a plugin keeps is kept in the login's own folder's users file (`sett
 The login's plugins are named after Terminal XIU: `plugin-xiu-<name>`, in pcxmac-dev/plugin-xiu-<name> (the user,
 2026-12-03: "please make sure all terminal plugins are renamed to xiu"). The Python ones are the package
 `plugin_xiu_<name>` and a `LoginPlugin`, attached as above: plugin-xiu-datastore (it was plugin-login-datastore until
-its 0.2.1). The Rust ones are crates built into Xiu, not `LoginPlugin`s: the HTML renderer plugin-xiu-html and
-plugin-xiu-demos. A Python plugin's `<name>` above is its own name in Liminal (the datastore's is `datastore`), which
+its 0.2.1). The Rust ones are not `LoginPlugin`s: plugin-xiu-html, the HTML renderer, runs as its own
+Liminal Net node and hands Xiu a display list (D19); plugin-xiu-demos is compiled into Xiu (D20). A Python plugin's `<name>` above is its own name in Liminal (the datastore's is `datastore`), which
 a rename of its distribution leaves as it was, so what the login keeps for it stays where it is. Its SYSTEM and KIND
 are `login` until T26 renames the app's internal names.
 
