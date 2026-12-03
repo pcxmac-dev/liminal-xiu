@@ -80,9 +80,11 @@ pub enum Input {
 /// action then prevented, so the textarea stays empty). A composition's text is not taken here:
 /// it comes with the composition's own events. A paste is read from its `paste` event.
 ///
-/// Text is taken only from a `beforeinput` that can be cancelled (0.22.3): one that cannot (some
-/// on-screen keyboards' insertText) puts its text in the textarea whatever Xiu does, so it is read
-/// from there at `input` (`after_input`) and typed once, not here and there both.
+/// Text is taken only from a `beforeinput` that can be cancelled (0.22.3). The text of one that
+/// cannot (some on-screen keyboards' insertText) gets into the textarea whatever Xiu does, and
+/// since 0.22.3 an insertion found there at `input` is typed (`after_input`): taken here as well,
+/// it would be typed twice, so it is left to `input`. (0.22.2 typed it here, once, and emptied the
+/// textarea at `input` without reading it.)
 pub fn before_input(input_type: &str, data: Option<&str>, cancelable: bool) -> Option<Input> {
     match input_type {
         "insertReplacementText" => Some(Input::Drop),
@@ -96,18 +98,19 @@ pub fn before_input(input_type: &str, data: Option<&str>, cancelable: bool) -> O
     }
 }
 
-/// What the textarea holds at an `input` (or `change`) event that is to be typed (0.22.3): text
-/// that got there with no `beforeinput` Xiu took. A script that sets the field's value and sends
-/// a plain `input` event (an automated browser's form fill: `input_type` None, as the event is no
+/// What the textarea holds at an `input` (or `change`) event that is to be typed (0.22.3): an
+/// insertion Xiu did not take at `beforeinput`. A script that sets the field's value and sends a
+/// plain `input` event (an automated browser's form fill: `input_type` None, as the event is no
 /// InputEvent), a `beforeinput` that could not be cancelled, an insertion Xiu does not take at
-/// `beforeinput` (insertFromPaste where no `paste` event came first, insertFromYank). The textarea
-/// is emptied after every such event whatever this says, so nothing is ever typed twice from it.
+/// `beforeinput` (insertFromPaste where no `paste` event came first, insertFromYank). `value` is
+/// what the textarea holds less what Xiu took at a `beforeinput` or `paste` of the same task
+/// (`Textarea::on` takes that off), and the textarea is emptied after every such event.
 ///
 /// Not typed: anything while an input method composes (`composing`: the event's isComposing, or
-/// Xiu's own note that a composition started and has not ended; its text comes at
-/// `compositionend`, and WebKit's last `input` of a composition can come before that); the
-/// composition's own input types; a replacement (an autocorrection: its word was typed already);
-/// line ends and deletions (keys, taken at `beforeinput`); undo, redo and formatting.
+/// Xiu's own note that a composition started and has not ended, as `Textarea` keeps it; its text
+/// comes at `compositionend`, and WebKit's last `input` of a composition can come before that);
+/// the composition's own input types; a replacement (an autocorrection: its word was typed
+/// already); line ends and deletions (keys, taken at `beforeinput`); undo, redo and formatting.
 pub fn after_input(input_type: Option<&str>, value: &str, composing: bool) -> Option<String> {
     if composing || value.is_empty() {
         return None;
@@ -124,6 +127,253 @@ pub fn after_input(input_type: Option<&str>, value: &str, composing: bool) -> Op
         Some(other) => other.starts_with("insert"),
     };
     typed.then(|| value.to_string())
+}
+
+/// What came from the textarea, for the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    Key(Key),
+    /// Text that came all at once: typed, each line end entering its line.
+    Text(String),
+    /// An input method's composition so far (empty: none).
+    Preedit(String),
+}
+
+/// One of the textarea's events as plain values (0.22.3): the page's event read in xiu-app's
+/// web_input.rs, every one of them as a DOM `Event` first, so what Xiu does about it is decided
+/// here (`Textarea::on`) and tested without a browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextareaEvent<'a> {
+    /// A `keydown`: KeyboardEvent.key, keyCode, isComposing and the modifiers.
+    Keydown {
+        key: &'a str,
+        key_code: u32,
+        is_composing: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    },
+    /// A `beforeinput`: its inputType, data, and whether it can be cancelled.
+    BeforeInput {
+        input_type: &'a str,
+        data: Option<&'a str>,
+        cancelable: bool,
+    },
+    /// A `paste`, with the clipboard's text.
+    Paste(&'a str),
+    CompositionStart,
+    /// A `compositionupdate`, with the composition so far.
+    CompositionUpdate(&'a str),
+    /// A `compositionend`, with the composed text.
+    CompositionEnd(&'a str),
+    /// An `input` or `change` event. `input_event` is what an InputEvent says (its inputType and
+    /// isComposing); None for an event that is no InputEvent (a script's plain `input` or
+    /// `change`). `value` is what the textarea holds.
+    Input {
+        input_event: Option<(&'a str, bool)>,
+        value: &'a str,
+    },
+    /// The textarea lost the focus (`blur`).
+    Blur,
+    /// The page's task in which take number `n` was made has ended: a timeout of 0 Xiu set at the
+    /// take (`Reaction::end_of_task`).
+    TaskEnd(u64),
+}
+
+/// What Xiu does about one of the textarea's events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reaction {
+    /// The event's default action is prevented.
+    pub prevent_default: bool,
+    /// For the shell, oldest first.
+    pub typed: Vec<Typed>,
+    /// The textarea is emptied.
+    pub clear: bool,
+    /// A take was made: send `TaskEnd` with this number once the page's current task has ended.
+    pub end_of_task: Option<u64>,
+}
+
+/// What Xiu keeps between its textarea's events (0.22.3): whether an input method composes, and
+/// the text it took at a `beforeinput` or a `paste` until the page's task ends.
+///
+/// A take makes "typed once" hold by construction: the `input` that follows a `beforeinput` comes
+/// in the same task, so if the taken text got into the textarea all the same (a browser or input
+/// method that inserts it although its default was prevented, or a script that sets the value and
+/// sends `input` whatever defaultPrevented says), it is taken off what is read there. An `input`
+/// in a later task is no follow-up of the take, and reads the textarea whole.
+///
+/// The composing flag goes up at `compositionstart` (or an update) and down at `compositionend`;
+/// so a composition that ends with no `compositionend` here (the focus moved, the input method
+/// dropped it) never holds input up for good, it also goes down at a `blur`, at a `keydown` no
+/// input method had (isComposing false, keyCode not 229, key not "Process"), and at an `input` that
+/// no input method sends (isComposing false and a type no input method uses, or no InputEvent at
+/// all: a script's).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Textarea {
+    composing: bool,
+    taken: Option<(u64, String)>,
+    takes: u64,
+}
+
+/// The input types an input method's own `input` events carry, WebKit's last one of a
+/// composition among them (it comes before `compositionend`, isComposing false): while the
+/// composing flag is up, an `input` of one of these is the composition's.
+fn an_input_methods(input_type: &str) -> bool {
+    matches!(
+        input_type,
+        "insertText"
+            | "insertCompositionText"
+            | "insertFromComposition"
+            | "deleteCompositionText"
+            | "deleteByComposition"
+    )
+}
+
+impl Textarea {
+    /// Whether an input method composes, as far as Xiu knows.
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
+    /// Notes `text` as taken in this task; the take's number.
+    fn take(&mut self, text: &str) -> u64 {
+        self.takes = self.takes.wrapping_add(1);
+        self.taken = Some((self.takes, text.to_string()));
+        self.takes
+    }
+
+    /// Text taken at once: typed, its default prevented, the take noted until the task ends.
+    fn taken_text(&mut self, text: String) -> Reaction {
+        let n = self.take(&text);
+        Reaction {
+            prevent_default: true,
+            typed: vec![Typed::Text(text)],
+            end_of_task: Some(n),
+            ..Reaction::default()
+        }
+    }
+
+    /// What Xiu does about `event`.
+    pub fn on(&mut self, event: TextareaEvent) -> Reaction {
+        match event {
+            TextareaEvent::Keydown {
+                key,
+                key_code,
+                is_composing,
+                ctrl,
+                alt,
+                meta,
+            } => {
+                if !is_composing && key_code != IME_KEY_CODE && key != "Process" {
+                    // a key no input method had: whatever the flag says, nothing composes
+                    self.composing = false;
+                }
+                self.taken = None;
+                match keydown(key, key_code, is_composing, ctrl, alt, meta) {
+                    Some(Keydown::Key(key)) => Reaction {
+                        prevent_default: true,
+                        typed: vec![Typed::Key(key)],
+                        ..Reaction::default()
+                    },
+                    Some(Keydown::Keep) => Reaction {
+                        prevent_default: true,
+                        ..Reaction::default()
+                    },
+                    None => Reaction::default(),
+                }
+            }
+            TextareaEvent::BeforeInput {
+                input_type,
+                data,
+                cancelable,
+            } => match before_input(input_type, data, cancelable) {
+                Some(Input::Text(text)) => self.taken_text(text),
+                Some(Input::Key(key)) => Reaction {
+                    prevent_default: true,
+                    typed: vec![Typed::Key(key)],
+                    ..Reaction::default()
+                },
+                Some(Input::Drop) => Reaction {
+                    prevent_default: true,
+                    ..Reaction::default()
+                },
+                None => Reaction::default(),
+            },
+            TextareaEvent::Paste("") => Reaction {
+                prevent_default: true,
+                ..Reaction::default()
+            },
+            TextareaEvent::Paste(text) => self.taken_text(text.to_string()),
+            TextareaEvent::CompositionStart => {
+                self.composing = true;
+                Reaction::default()
+            }
+            TextareaEvent::CompositionUpdate(text) => {
+                self.composing = true;
+                Reaction {
+                    typed: vec![Typed::Preedit(text.to_string())],
+                    ..Reaction::default()
+                }
+            }
+            TextareaEvent::CompositionEnd(text) => {
+                self.composing = false;
+                let mut typed = vec![Typed::Preedit(String::new())];
+                if !text.is_empty() {
+                    typed.push(Typed::Text(text.to_string()));
+                }
+                Reaction {
+                    typed,
+                    clear: true,
+                    ..Reaction::default()
+                }
+            }
+            TextareaEvent::Input { input_event, value } => {
+                let (input_type, is_composing) = match input_event {
+                    Some((input_type, is_composing)) => (Some(input_type), is_composing),
+                    None => (None, false),
+                };
+                if !is_composing && !input_type.is_some_and(an_input_methods) {
+                    // an input no input method sends: whatever the flag says, nothing composes
+                    self.composing = false;
+                }
+                let composing = is_composing || self.composing;
+                // what was taken in this task is not typed again, if it got there all the same
+                let value = match self.taken.take() {
+                    Some((_, taken)) => value.strip_prefix(taken.as_str()).unwrap_or(value),
+                    None => value,
+                };
+                Reaction {
+                    typed: after_input(input_type, value, composing)
+                        .map(Typed::Text)
+                        .into_iter()
+                        .collect(),
+                    // a composition's text stays in the textarea until compositionend
+                    clear: !composing,
+                    ..Reaction::default()
+                }
+            }
+            TextareaEvent::Blur => {
+                let was = std::mem::take(&mut self.composing);
+                self.taken = None;
+                Reaction {
+                    // a composition left with no compositionend shows nothing at the cursor
+                    typed: if was {
+                        vec![Typed::Preedit(String::new())]
+                    } else {
+                        Vec::new()
+                    },
+                    clear: true,
+                    ..Reaction::default()
+                }
+            }
+            TextareaEvent::TaskEnd(n) => {
+                if self.taken.as_ref().is_some_and(|(m, _)| *m == n) {
+                    self.taken = None;
+                }
+                Reaction::default()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -241,7 +491,8 @@ mod tests {
 
     #[test]
     fn text_from_a_beforeinput_that_cannot_be_cancelled_is_left_to_input() {
-        // the browser puts it in the textarea whatever Xiu does: read there, it is typed once
+        // its text gets into the textarea whatever Xiu does; 0.22.3 types an insertion found
+        // there at input, so it is not taken here too (that would type it twice)
         assert_eq!(before_input("insertText", Some("a"), false), None);
         assert_eq!(before_input("insertFromDrop", Some("a"), false), None);
         assert_eq!(
@@ -280,14 +531,14 @@ mod tests {
             after_input(Some("insertFromYank"), "y", false),
             Some("y".into())
         );
-        // an empty textarea (what Xiu took at beforeinput never got there) types nothing
+        // an empty textarea types nothing
         assert_eq!(after_input(None, "", false), None);
         assert_eq!(after_input(Some("insertText"), "", false), None);
     }
 
     #[test]
     fn a_composition_line_ends_and_a_replacement_are_never_typed_at_input() {
-        // while composing (the event says so, or Xiu saw compositionstart and no end yet)
+        // while composing (the event says so, or Textarea's flag: compositionstart, no end yet)
         assert_eq!(after_input(None, "し", true), None);
         assert_eq!(after_input(Some("insertText"), "し", true), None);
         // WebKit's last input of a composition, before compositionend, isComposing false
@@ -309,5 +560,233 @@ mod tests {
         assert_eq!(after_input(Some("deleteContentBackward"), "a", false), None);
         assert_eq!(after_input(Some("historyUndo"), "a", false), None);
         assert_eq!(after_input(Some("formatBold"), "a", false), None);
+    }
+
+    // the textarea's events through Textarea::on, the function web_input.rs runs for every one
+
+    fn input<'a>(input_type: &'a str, is_composing: bool, value: &'a str) -> TextareaEvent<'a> {
+        TextareaEvent::Input {
+            input_event: Some((input_type, is_composing)),
+            value,
+        }
+    }
+
+    fn plain_input(value: &str) -> TextareaEvent<'_> {
+        TextareaEvent::Input {
+            input_event: None,
+            value,
+        }
+    }
+
+    fn key(key: &str, key_code: u32, is_composing: bool) -> TextareaEvent<'_> {
+        TextareaEvent::Keydown {
+            key,
+            key_code,
+            is_composing,
+            ctrl: false,
+            alt: false,
+            meta: false,
+        }
+    }
+
+    fn insert_text(data: &str, cancelable: bool) -> TextareaEvent<'_> {
+        TextareaEvent::BeforeInput {
+            input_type: "insertText",
+            data: Some(data),
+            cancelable,
+        }
+    }
+
+    fn text(t: &str) -> Vec<Typed> {
+        vec![Typed::Text(t.into())]
+    }
+
+    #[test]
+    fn a_plain_input_event_from_a_script_is_typed() {
+        // a form fill: the value set, then an Event that is no InputEvent
+        let mut area = Textarea::default();
+        let r = area.on(plain_input("修 inserted\nls"));
+        assert_eq!(r.typed, text("修 inserted\nls"));
+        assert!(r.clear && !r.prevent_default);
+        // the same text from an InputEvent of insertFromPaste (no paste event first)
+        assert_eq!(
+            area.on(input("insertFromPaste", false, "p")).typed,
+            text("p")
+        );
+    }
+
+    #[test]
+    fn text_taken_at_beforeinput_is_not_typed_again_at_its_input() {
+        let mut area = Textarea::default();
+        let r = area.on(insert_text("a", true));
+        assert_eq!(r.typed, text("a"));
+        assert!(r.prevent_default);
+        let n = r.end_of_task.expect("a take ends with its task");
+        // the text got into the textarea all the same (a quirk, or a script that ignores
+        // defaultPrevented): the input of the same task types nothing of it
+        let r = area.on(input("insertText", false, "a"));
+        assert_eq!(r.typed, Vec::new());
+        assert!(r.clear);
+        // only what was not taken is typed
+        area.on(TextareaEvent::TaskEnd(n));
+        area.on(insert_text("b", true));
+        assert_eq!(area.on(plain_input("bc")).typed, text("c"));
+    }
+
+    #[test]
+    fn a_paste_taken_is_not_typed_again_at_its_input() {
+        let mut area = Textarea::default();
+        let r = area.on(TextareaEvent::Paste("pasted"));
+        assert_eq!(r.typed, text("pasted"));
+        assert!(r.prevent_default && r.end_of_task.is_some());
+        assert_eq!(
+            area.on(input("insertFromPaste", false, "pasted")).typed,
+            Vec::new()
+        );
+        // an empty clipboard: prevented, nothing typed, nothing taken
+        let r = area.on(TextareaEvent::Paste(""));
+        assert!(r.prevent_default && r.typed.is_empty() && r.end_of_task.is_none());
+    }
+
+    #[test]
+    fn a_take_lasts_its_task_only() {
+        let mut area = Textarea::default();
+        let first = area.on(insert_text("l", true)).end_of_task.unwrap();
+        area.on(TextareaEvent::TaskEnd(first));
+        // a later form fill that starts with the same text is typed whole
+        assert_eq!(area.on(plain_input("ls")).typed, text("ls"));
+        // the end of an older task does not drop a newer take
+        let older = area.on(insert_text("x", true)).end_of_task.unwrap();
+        area.on(TextareaEvent::TaskEnd(older));
+        let newer = area.on(insert_text("y", true)).end_of_task.unwrap();
+        assert_ne!(older, newer);
+        area.on(TextareaEvent::TaskEnd(older));
+        assert_eq!(area.on(input("insertText", false, "y")).typed, Vec::new());
+        // a keydown and a blur drop a take too
+        area.on(insert_text("k", true));
+        area.on(key("Shift", 16, false));
+        assert_eq!(area.on(plain_input("k")).typed, text("k"));
+        area.on(insert_text("b", true));
+        area.on(TextareaEvent::Blur);
+        assert_eq!(area.on(plain_input("b")).typed, text("b"));
+    }
+
+    #[test]
+    fn text_of_a_beforeinput_that_cannot_be_cancelled_is_typed_once_at_input() {
+        let mut area = Textarea::default();
+        let r = area.on(insert_text("a", false));
+        assert_eq!(r, Reaction::default());
+        let r = area.on(input("insertText", false, "a"));
+        assert_eq!(r.typed, text("a"));
+        assert!(r.clear);
+    }
+
+    #[test]
+    fn the_composing_flag_holds_the_compositions_own_input() {
+        let mut area = Textarea::default();
+        area.on(TextareaEvent::CompositionStart);
+        assert_eq!(
+            area.on(TextareaEvent::CompositionUpdate("し")).typed,
+            vec![Typed::Preedit("し".into())]
+        );
+        // Chrome's: isComposing true; neither typed nor cleared
+        let r = area.on(input("insertCompositionText", true, "し"));
+        assert!(r.typed.is_empty() && !r.clear);
+        // WebKit's last input of a composition, before compositionend, with isComposing false
+        // and a type an input method uses: the flag holds it (typed at compositionend)
+        let r = area.on(input("insertText", false, "修"));
+        assert!(r.typed.is_empty() && !r.clear);
+        assert!(area.composing());
+        let r = area.on(TextareaEvent::CompositionEnd("修"));
+        assert_eq!(
+            r.typed,
+            vec![Typed::Preedit(String::new()), Typed::Text("修".into())]
+        );
+        assert!(r.clear && !area.composing());
+        // once it ended, the same input is typed
+        assert_eq!(area.on(input("insertText", false, "a")).typed, text("a"));
+    }
+
+    #[test]
+    fn a_blur_lets_go_of_a_composition_with_no_end() {
+        let mut area = Textarea::default();
+        area.on(TextareaEvent::CompositionStart);
+        area.on(TextareaEvent::CompositionUpdate("し"));
+        let r = area.on(TextareaEvent::Blur);
+        assert_eq!(r.typed, vec![Typed::Preedit(String::new())]);
+        assert!(r.clear && !area.composing());
+        // what comes next is read again: an on-screen keyboard's insertText that cannot be
+        // cancelled
+        area.on(insert_text("a", false));
+        assert_eq!(area.on(input("insertText", false, "a")).typed, text("a"));
+        // a blur with nothing composing shows nothing new
+        assert_eq!(area.on(TextareaEvent::Blur).typed, Vec::new());
+    }
+
+    #[test]
+    fn a_key_no_input_method_had_lets_go_of_the_flag() {
+        let mut area = Textarea::default();
+        area.on(TextareaEvent::CompositionStart);
+        // an input method's keys keep it
+        area.on(key("Process", 229, false));
+        area.on(key("Enter", 13, true));
+        area.on(key("a", 229, false));
+        assert!(area.composing());
+        // a key it did not have: no composition is going on
+        assert_eq!(area.on(key("a", 65, false)), Reaction::default());
+        assert!(!area.composing());
+        area.on(insert_text("a", false));
+        assert_eq!(area.on(input("insertText", false, "a")).typed, text("a"));
+    }
+
+    #[test]
+    fn an_input_no_input_method_sends_lets_go_of_the_flag() {
+        for event in [
+            plain_input("ls"),
+            input("insertFromPaste", false, "ls"),
+            input("insertFromYank", false, "ls"),
+        ] {
+            let mut area = Textarea::default();
+            area.on(TextareaEvent::CompositionStart);
+            let r = area.on(event.clone());
+            assert_eq!(r.typed, text("ls"), "{event:?}");
+            assert!(r.clear && !area.composing(), "{event:?}");
+        }
+        // a composition's own inputs keep it
+        for event in [
+            input("insertCompositionText", true, "し"),
+            input("insertFromComposition", false, "し"),
+            input("deleteCompositionText", false, ""),
+            input("insertFromPaste", true, "し"),
+        ] {
+            let mut area = Textarea::default();
+            area.on(TextareaEvent::CompositionStart);
+            area.on(event.clone());
+            assert!(area.composing(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn keys_and_line_ends_through_the_textarea() {
+        let mut area = Textarea::default();
+        let r = area.on(key("Enter", 13, false));
+        assert_eq!(r.typed, vec![Typed::Key(Key::Enter)]);
+        assert!(r.prevent_default);
+        let r = area.on(key("Tab", 9, false));
+        assert!(r.prevent_default && r.typed.is_empty());
+        assert_eq!(area.on(key("a", 65, false)), Reaction::default());
+        let r = area.on(TextareaEvent::BeforeInput {
+            input_type: "insertLineBreak",
+            data: None,
+            cancelable: true,
+        });
+        assert_eq!(r.typed, vec![Typed::Key(Key::Enter)]);
+        assert!(r.prevent_default && r.end_of_task.is_none());
+        let r = area.on(TextareaEvent::BeforeInput {
+            input_type: "insertReplacementText",
+            data: Some("word"),
+            cancelable: true,
+        });
+        assert!(r.prevent_default && r.typed.is_empty());
     }
 }

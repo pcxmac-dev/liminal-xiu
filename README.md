@@ -116,7 +116,9 @@ Ctrl+L). A key an input method had (keyCode 229, as Safari sends the Enter that 
 method's. A browser's replacement of text (an autocorrection) is not taken: Xiu keeps the textarea empty. Text that
 gets into the textarea without a `beforeinput` Xiu could take (a script that sets its value and sends `input`, as an
 automated browser's form fill does, or an on-screen keyboard's insertText that cannot be cancelled) is read from it at
-`input` and typed once (0.22.3).
+`input` and typed once (0.22.3): what Xiu took at a `beforeinput` or a paste is taken off what the textarea holds at the
+`input` of the same task, and a composition left with no end (the focus moved) holds nothing up after a blur or the
+next key.
 
 Pasting, in the window too (Ctrl+V or Shift+Insert, from the system's clipboard; the layout's own V on a Latin layout,
 the V key where the layout has no Latin letters): each complete line of what is pasted is typed and entered, as if Enter

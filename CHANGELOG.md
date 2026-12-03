@@ -4,17 +4,35 @@
 
 Text that reaches Xiu's textarea in a browser without a `beforeinput` Xiu could take is typed once (the failed-tasks
 log's "Xiu in the browser" entry: 0.22.1 read beforeinput, paste and composition events from Rust; these were the
-ways still left out).
+ways still left out). Fixed in code and tested natively (the event logic as pure functions); not yet tried in a
+browser.
 - **A script's value** (`xiu_core::browser::after_input`): a page script or an automated browser that sets the
   textarea's value and sends a plain `input` (or `change`) event, no InputEvent and no `beforeinput` (a form fill), is
-  typed at that event; 0.22.2 ignored the plain event and left the text in the textarea.
+  typed at that event. 0.22.2's `input` listener took only an InputEvent, so a plain Event never reached it and the
+  text stayed in the textarea.
 - **A `beforeinput` that cannot be cancelled** (some on-screen keyboards' insertText): its text is not taken there
-  (`before_input` now takes `cancelable`) but read from the textarea at `input`, so it is typed once, not twice.
+  (`before_input` now takes `cancelable`) but read from the textarea at `input`. 0.22.2 typed such text once, at
+  `beforeinput`, and emptied the textarea at `input` without reading it; as 0.22.3 types insertions found at `input`,
+  taking that text at `beforeinput` as well would type it twice.
 - Insertions not taken at `beforeinput` (insertFromPaste with no `paste` event first, insertFromYank) are read at
   `input` too. Never read there: a composition (isComposing, or between Xiu's own compositionstart and compositionend,
   as WebKit's last `input` of one comes before its end) and its input types, a replacement (an autocorrection), line
   ends and deletions (keys, taken at `beforeinput`), undo, redo and formatting. The textarea is emptied after every
   such event as before. Native builds are unchanged.
+- **Typed once, kept track of** (`xiu_core::browser::Textarea`): the text Xiu takes at a `beforeinput` or a `paste` is
+  noted until the page's task ends (a timeout of 0) and taken off what the textarea holds at an `input` of that task,
+  so text that gets there although its default was prevented (a browser's or an input method's quirk, a script that
+  sends `input` whatever defaultPrevented says) is not typed a second time; an `input` of a later task reads the
+  textarea whole.
+- **The composing flag lets go**: besides `compositionend`, it goes down at a `blur`, at a `keydown` no input method
+  had (isComposing false, keyCode not 229, key not "Process") and at an `input` no input method sends (a script's plain
+  event, a paste, a yank), so a composition that ends with no `compositionend` in the textarea (the focus moved) no
+  longer holds the textarea's input up; a blur also takes a composition's text off the cursor.
+- **One pure function for every textarea event** (`Textarea::on`): web_input.rs receives each as a DOM `Event`, reads
+  it into plain values (an `input` that is no InputEvent as one with no type) and does what `on` returns; the
+  composing state it works out is the one `after_input` gets (web_input.rs's own early return is gone). Its tests run
+  natively, and a native test pins web_input.rs's source to receiving `input` and `change` as plain Events, as no test
+  of the repo runs in a browser.
 
 ## 0.22.2 (2026-12-02)
 

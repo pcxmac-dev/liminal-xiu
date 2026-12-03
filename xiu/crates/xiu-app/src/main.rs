@@ -83,3 +83,36 @@ fn init_log(level: &str) {
 fn main() {
     web::start();
 }
+
+/// web_input.rs is built for wasm32 only, and the repo runs no test in a browser: what its
+/// listeners are declared to receive is pinned here by its source, natively (0.22.3). A listener
+/// typed as InputEvent drops a script's plain `input` Event (0.22.2's form-fill bug), so every
+/// textarea event is received as a DOM `Event`, and `input` and `change` are read by `dyn_ref`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod web_input_source {
+    const SOURCE: &str = include_str!("web_input.rs");
+
+    #[test]
+    fn every_textarea_event_is_received_as_a_plain_event() {
+        assert!(SOURCE.contains("\"input\",\r\n") || SOURCE.contains("\"input\",\n"));
+        assert!(SOURCE.contains("\"change\","));
+        assert!(SOURCE.contains("for name in EVENTS {"));
+        assert!(SOURCE.contains("move |event: Event| {"));
+        assert!(SOURCE.contains(
+            "fn listen(target: &web_sys::EventTarget, name: &str, act: impl FnMut(Event) + 'static)"
+        ));
+        assert!(SOURCE.contains("\"input\" | \"change\" => {"));
+        assert!(
+            SOURCE.contains(".dyn_ref::<InputEvent>()\n")
+                || SOURCE.contains(".dyn_ref::<InputEvent>()\r\n")
+        );
+        for typed in [
+            "|event: InputEvent|",
+            "|event: KeyboardEvent|",
+            "dyn_into::<InputEvent>",
+            "fn listen<",
+        ] {
+            assert!(!SOURCE.contains(typed), "{typed}");
+        }
+    }
+}
