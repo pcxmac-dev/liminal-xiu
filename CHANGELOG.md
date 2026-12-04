@@ -28,6 +28,11 @@ the banner's rows left out: 14 to 25% with them, when the banner still named Vul
   whose glyphs are all found is now drawn as they are, blank too (handed on only when swash cannot render one).
 - **A browser without AbortSignal.timeout** (Safari before 16, Chrome and Edge before 103, Firefox before 100; WebGL2
   is older) fetches the grid font without the timeout rather than stopping Xiu with the binding's TypeError.
+- Checked after the second review: Xiu's tests on Windows (241) and natively in WSL Ubuntu 24.04 (242, cargo test
+  --workspace as CI runs it, DejaVu Sans Mono and Ubuntu Mono served), fmt and clippy as before; each of the three
+  fixes undone fails its tests (on DejaVu Sans Mono too); the comparison unchanged (x1.0209, x1.0164, x1.0159); the
+  braille blank now blank in the window and the browser; in headless Edge with AbortSignal.timeout taken away Xiu
+  starts and draws with the served font, and with the guard undone it stops at the binding's TypeError.
 - **One baseline**: every glyph sits on the grid font's baseline, measured once per scale (natively 修 sat a pixel
   lower and the emoji two pixels higher, on their own fonts' lines; the browser's fillText now draws on the served
   font's baseline too).
