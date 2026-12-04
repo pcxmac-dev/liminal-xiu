@@ -129,6 +129,22 @@ and look"):
   (`Pointer::window_moved`), as Windows, which compares places on the screen, would not see a double click there.
 - The double click's rectangle takes Windows' height too (SM_CYDOUBLECLK, the width SM_CXDOUBLECLK as before), and the
   OS's settings go through `DoubleClick::from_os`, tested.
+- Checked after the review: fmt, clippy -D warnings natively (all targets) and for wasm32 (with and without probe);
+  Xiu's tests 279 (+5: the move between two presses, in xiu-core and through winit's event, maximise where a page may
+  not go full screen, the OS's double-click setting read and taken); 14 rules each undone fail a check (11 in the Rust
+  tests: the move forgotten, winit's Moved given on and window.rs passing it, maximise's usable flag, its look and its
+  setter, the height of the double click and the OS's readings, the canvas's full screen; 3 in headless Edge, each on
+  its own web build: the canvas's full screen fails 13 checks, among them typing and an input method's text in full
+  screen; no fullscreenchange redraw leaves restore's glyph after a same-size full screen; maximise always allowed
+  lights in an iframe that may not go full screen); headless Edge over a pipe (no port) at 1, 1.25 and 2, 36, 36 and
+  34 checks (the same-size full screen cannot be set up at 2: headless Edge keeps a minimum window size): the earlier
+  17, the document as the full-screen element, typed keys and Input.insertText reaching the shell before full screen,
+  in it without a click, after a click on the canvas in it and after leaving it, the textarea focused throughout, the
+  glyphs through a same-size full screen, and in an iframe with allow="fullscreen 'none'" maximise drawn at 36%, never
+  lit, doing nothing; the previous build (84548db) fails 16 of the 36. CDP's Esc did not leave full screen in headless
+  Edge, so the check leaves by document.exitFullscreen() (a real Esc is the browser's, untried). Native snapshots: 105
+  of 105 against the spec's numbers, and all 45 identical to stage 2's; the native binary is the same size (9,942,528
+  bytes); the WASM is 8,356,011 bytes. The login's port-free pytest selection (49).
 
 ## 0.22.6 (2026-12-03)
 
