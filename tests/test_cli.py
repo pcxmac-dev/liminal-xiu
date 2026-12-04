@@ -424,20 +424,35 @@ def test_mail_setup_keeps_the_files_own_word_on_sign_up(tmp_path, monkeypatch, c
     assert signup_line(cfg) is None and "signup =" not in text
 
 
-def test_the_logins_log_lines_carry_the_stamp_its_pid_and_login(tmp_path):
+def test_the_logins_log_lines_carry_the_stamp_its_pid_and_login(tmp_path, monkeypatch):
     """0.22.9 (liminal-libs 1.115.0): login.log's lines start with local time to the microsecond, its offset, the pid
-    and `login`."""
+    and `login`. 0.22.10 (liminal-libs 1.116.0, D23): they are records of the process's own file,
+    log/app-login/app-login.<start>-<pid>.jsonl, shown in that same form with D23's source `app-login`; login.log is
+    no longer written (left where it is)."""
+    import json
     import os
     import re
 
+    from liminal_libs import logbook
+    from liminal_libs.logbook import records
+
     from liminal_login import cli as login_cli
 
-    log = login_cli._log(tmp_path)
-    log("login: signed in")
-    line = (tmp_path / "logs" / "login.log").read_text("utf-8").strip()
-    assert log.source == "login"
-    assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}[+-]\d\d:\d\d \[pid {os.getpid()} login\] "
-                        r"login: signed in", line)
+    logbook.terminal_end()
+    monkeypatch.setenv("LIMINAL_LOG_DIR", str(tmp_path / "log"))
+    monkeypatch.setenv("LIMINAL_LOG_PINNED", "1")
+    try:
+        log = login_cli._log(tmp_path)
+        log("login: signed in")
+        assert logbook.terminal_end()
+    finally:
+        logbook.terminal_end()
+    assert log.source == "app-login" and log.short == "login"
+    assert not (tmp_path / "logs" / "login.log").exists()
+    [path] = list((tmp_path / "log" / "app-login").glob("app-login.*.jsonl"))
+    [rec] = [json.loads(x) for x in path.read_text("utf-8").splitlines() if x.startswith('{"t"')]
+    assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}[+-]\d\d:\d\d \[pid {os.getpid()} app-login\] "
+                        r"login: signed in", records.line(rec, levels=False))
 
 
 
@@ -451,7 +466,7 @@ def test_the_floor_is_the_one_pip_is_asked_for():
 
     asked = re.search(r'"liminal-libs>=([0-9.]+)"', (Path(__file__).resolve().parents[1] / "pyproject.toml")
                       .read_text(encoding="utf-8"))
-    assert asked and asked.group(1) == app_mod.LIBS_FLOOR == "1.115.0"
+    assert asked and asked.group(1) == app_mod.LIBS_FLOOR == "1.116.1"
 
 
 def test_serve_stamps_its_own_records(tmp_path, monkeypatch, installed_logs):
@@ -471,7 +486,26 @@ def test_serve_stamps_its_own_records(tmp_path, monkeypatch, installed_logs):
     monkeypatch.setattr(login_cli, "LoginApp", built)
     with pytest.raises(_Built):
         login_cli.cmd_serve(argparse.Namespace(port=None))
-    assert [(source, log.source) for source, log in installed_logs] == [("login", "login")]
+    # 0.22.10 (liminal-libs 1.116.0, D23): the log's source is app-login, the name given its short
+    assert [(source, log.source, log.short) for source, log in installed_logs] == [("login", "app-login", "login")]
+
+
+def test_a_session_token_is_masked_in_every_record(tmp_path, monkeypatch):
+    """0.22.10 (the T37 review's security M1): a session's token, made at a sign-in, is registered with the log's
+    redaction (liminal-libs 1.116.1), so a record that holds it is written masked."""
+    import threading
+    from types import SimpleNamespace
+
+    from liminal_libs.logbook import redact
+
+    from liminal_login import app as app_mod
+
+    monkeypatch.setattr(app_mod, "KeyPairStore", lambda *a: object())
+    monkeypatch.setattr(app_mod, "store_file", lambda *a: tmp_path / "store")
+    me = SimpleNamespace(stores_dir=tmp_path, _lock=threading.Lock(), _sweep=lambda last: [], _sessions={},
+                         _closed=lambda gone: None)
+    s = app_mod.LoginApp._open(me, SimpleNamespace(name="me", vault_key=b"k"))
+    assert redact.text(f"a request with {s.token}") == f"a request with {redact.PLACEHOLDER}"
 
 
 def test_the_command_line_loads_beside_an_older_library(monkeypatch):

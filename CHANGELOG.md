@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.22.10 (2026-12-04)
+
+On liminal-libs 1.116.1 (D23's T37 and its review fixes; `LIBS_FLOOR` and pyproject.toml's floor now): the login's
+lines are records of the process's own file (log/app-login/...), login.log is left where it is.
+
+- **Session tokens masked** (the T37 review's security M1; D23 §3.9 "the session tokens a login makes"): a session's
+  token made at a sign-in, and a remote login's token, are registered with the log's redaction, so a record holding one
+  is written masked. The library's `Login.__init_subclass__` registers what SessionLogin and RemoteSessionLogin hand
+  out for a pair named like a secret.
+- **Tests** follow D23's names (the review's M2): serve's log source is `app-login` (the name given kept as `short`);
+  the stamped line is the record shown in logs.line's form, `[pid N app-login]`. They fail on liminal-libs 1.115.1.
+- Xiu (Rust) unchanged but for the workspace's version.
+
 ## 0.22.9 (2026-12-04)
 
 Timestamps on every log for performance review (the user, 2026-12-04: "Make sure timestamps on all logs for

@@ -110,7 +110,7 @@ FIRST_AT_THE_MACHINE = ("a domain's login makes its first user at its own machin
 # and an install made without its dependencies (an editable one of two checkouts) runs whatever they hold: on an older
 # library web has no from_this_machine, and every sign-in answered 500 with the reason in the log alone (the review of
 # LOG-C1's fix, 2026-11-25). Said in words to whoever asks, until the library is the one it needs
-LIBS_FLOOR = "1.115.0"
+LIBS_FLOOR = "1.116.1"
 LIBS_TOO_OLD = (f"liminal-login {__version__} needs liminal-libs {LIBS_FLOOR} or newer, and this one is {LIBS_VERSION}: "
                 "update the library, then start this app again")
 # Sign-up by email, closed unless turned on (0.20.0; the last check of LOG-C1's fix, 2026-11-25; the user: "Closed
@@ -274,6 +274,18 @@ def folder_for(root: Path, scope: Scope, superclass: Superclass | None = None) -
     inherits it; a domain's login keeps a folder per domain first."""
     base = root / scope.domain if scope.kind == "domain" else root
     return base / superclass.name if superclass is not None else base
+
+
+def _masked(token: str) -> str:
+    """A session token this login makes or is given, masked in every record of the process (D23 §3.9: "the session
+    tokens a login makes"; the T37 review's security M1; liminal-libs 1.116.1). Returned as it is."""
+    try:
+        from liminal_libs.logbook import redact
+
+        redact.register(token)
+    except Exception:  # noqa: BLE001 - an older library: no records to mask
+        pass
+    return token
 
 
 @dataclass
@@ -678,7 +690,7 @@ class LoginApp(App):
 
     def _open(self, user: User) -> Session:
         vault = KeyPairStore(store_file(self.stores_dir, user.name), user.vault_key)
-        s = Session(secrets.token_urlsafe(32), user, vault, time.monotonic())
+        s = Session(_masked(secrets.token_urlsafe(32)), user, vault, time.monotonic())
         with self._lock:
             gone = self._sweep(s.last)
             self._sessions[s.token] = s
@@ -977,7 +989,8 @@ class LoginApp(App):
             raise Refused(status if 400 <= status < 600 else HTTPStatus.BAD_GATEWAY,
                           str(data.get("error") or f"the login at {base} said no"))
         who = f"{(data.get('user') or {}).get('name') or name}@{host}"
-        s = RemoteSession(secrets.token_urlsafe(32), RemoteUser(who), base, str(data["token"]), time.monotonic(),
+        s = RemoteSession(_masked(secrets.token_urlsafe(32)), RemoteUser(who), base, _masked(str(data["token"])),
+                          time.monotonic(),
                           bool(data.get("passwordless")))
         with self._lock:
             gone = self._sweep(s.last)

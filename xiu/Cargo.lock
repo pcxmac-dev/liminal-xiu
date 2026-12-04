@@ -2924,7 +2924,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "arboard",
  "env_logger",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-core"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "libc",
  "log",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "glyphon",
  "js-sys",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "log",
  "wgpu",
