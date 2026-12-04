@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ContextAttributes2d, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
@@ -50,17 +51,26 @@ pub fn web_glyphs(scale: f64, bytes: Option<Vec<u8>>) -> Result<WebGlyphs, Strin
 /// list on the host, the page opened from elsewhere, no answer within [`GRID_FONT_TIMEOUT_MS`]).
 pub async fn fetch_grid_font() -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
-    // the browser's own timeout signal aborts the request and the reading of its body alike;
-    // a browser older than AbortSignal.timeout (Safari 16, Chrome 103, Firefox 100: younger than
-    // WebGL2) fetches without one rather than stopping Xiu with its TypeError
+    // a signal aborts the request and the reading of its body alike: the browser's own timeout
+    // signal, or where it lacks AbortSignal.timeout (Safari before 16, Chrome 103, Firefox 100:
+    // younger than WebGL2) an AbortController aborted by a timer of the window's, held until the
+    // fetch is over however it ends (`_timer`, cleared when dropped)
     let init = web_sys::RequestInit::new();
-    if has_abort_timeout() {
-        init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(
-            GRID_FONT_TIMEOUT_MS,
-        )));
-    } else {
-        log::warn!("no AbortSignal.timeout in this browser: the grid font is fetched without one");
-    }
+    let (way, _timer) =
+        match crate::fonts::fetch_timeout(has_abort_timeout(), has_abort_controller()) {
+            crate::fonts::FetchTimeout::Signal => {
+                init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(
+                    GRID_FONT_TIMEOUT_MS,
+                )));
+                ("AbortSignal.timeout", None)
+            }
+            crate::fonts::FetchTimeout::Controller => match AbortTimer::start(&window, &init) {
+                Some(timer) => ("an AbortController and a timer", Some(timer)),
+                None => ("nothing: the timer could not be set", None),
+            },
+            crate::fonts::FetchTimeout::None => ("nothing: no AbortController either", None),
+        };
+    log::info!("the grid font is fetched, bounded by {way}");
     let response = JsFuture::from(window.fetch_with_str_and_init(GRID_FONT_URL, &init))
         .await
         .map_err(|e| format!("the fetch failed: {e:?}"))?
@@ -90,6 +100,54 @@ fn has_abort_timeout() -> bool {
         .filter(|signal| signal.is_function())
         .and_then(|signal| js_sys::Reflect::has(&signal, &"timeout".into()).ok())
         .unwrap_or(false)
+}
+
+/// Whether the browser has AbortController (Chrome 66, Firefox 57, Safari 12.1 on).
+fn has_abort_controller() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"AbortController".into())
+        .ok()
+        .is_some_and(|controller| controller.is_function())
+}
+
+/// The fetch's own timeout where the browser has no AbortSignal.timeout: an AbortController whose
+/// signal the request carries, aborted by a timer of the window's after [`GRID_FONT_TIMEOUT_MS`]
+/// through a Rust closure. Dropped when the fetch is over (answered, failed or aborted): the timer
+/// is cleared first, so the closure is never called after it is gone.
+struct AbortTimer {
+    window: web_sys::Window,
+    handle: i32,
+    _abort: Closure<dyn FnMut()>,
+}
+
+impl AbortTimer {
+    /// The controller made, its signal given to `init`, the timer set; none if any of it fails
+    /// (then the fetch is not bounded, as before).
+    fn start(window: &web_sys::Window, init: &web_sys::RequestInit) -> Option<AbortTimer> {
+        let controller = web_sys::AbortController::new().ok()?;
+        let signal = controller.signal();
+        let abort = Closure::<dyn FnMut()>::new(move || {
+            log::warn!("the grid font took over {GRID_FONT_TIMEOUT_MS} ms: aborted");
+            controller.abort();
+        });
+        let handle = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                abort.as_ref().unchecked_ref(),
+                GRID_FONT_TIMEOUT_MS as i32,
+            )
+            .ok()?;
+        init.set_signal(Some(&signal));
+        Some(AbortTimer {
+            window: window.clone(),
+            handle,
+            _abort: abort,
+        })
+    }
+}
+
+impl Drop for AbortTimer {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.handle);
+    }
 }
 
 /// The OS the browser says it runs on (navigator.platform), for the font list.

@@ -266,8 +266,9 @@ mod tests {
 
     #[test]
     fn a_snapshot_has_the_schemes_and_a_typed_scheme_set_chooses_one() {
+        // the ball first, the default (0.22.8), then mystify
         let shell = typed_shell(info(), &[], (80, 24), true, true);
-        assert_eq!(shell.scheme(), Some("mystify"));
+        assert_eq!(shell.scheme(), Some("ball"));
         let typed = vec![
             "scheme list".to_string(),
             "scheme set mystify".to_string(),
@@ -276,8 +277,20 @@ mod tests {
         let shell = typed_shell(info(), &typed, (80, 24), true, true);
         assert_eq!(shell.scheme(), Some("mystify"));
         let said: Vec<&str> = shell.lines().map(|l| l.text.as_str()).collect();
-        assert!(said.iter().any(|l| l.starts_with("* mystify ")), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.starts_with("* ball (default) ")),
+            "{said:?}"
+        );
+        assert!(said.iter().any(|l| l.starts_with("  mystify ")), "{said:?}");
         assert!(said.contains(&"scheme: no scheme called nothing (scheme list lists them)"));
+        let back = vec![
+            "scheme set mystify".to_string(),
+            "scheme set ball".to_string(),
+        ];
+        assert_eq!(
+            typed_shell(info(), &back, (80, 24), true, true).scheme(),
+            Some("ball")
+        );
     }
 
     #[test]

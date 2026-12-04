@@ -1,9 +1,10 @@
 //! Whether the animation behind the shell's text runs, and how it is turned off (0.22.0; the
 //! user, 2026-12-02: "an animation like the windows screensaver mystify running in the background
 //! of a terminal"). What it draws is the background scheme chosen (0.22.5: xiu-scheme's host runs
-//! it, plugin-xiu-demos brings the schemes, `mystify` first: Mystify's lines, as this module drew
-//! them from 0.22.0 to 0.22.3, and a ball in a box behind the window); the shell's `mystify`
-//! command, `--no-animation` and `?animation=off` turn it on and off, whichever scheme it is.
+//! it, plugin-xiu-demos brings the schemes: since 0.22.8 `ball` first, a ball in a box behind the
+//! window, then `mystify`, Mystify's lines as this module drew them from 0.22.0 to 0.22.3); the
+//! shell's `mystify` command, `--no-animation` and `?animation=off` turn it on and off, whichever
+//! scheme it is.
 
 /// The address's query parameter that turns the animation off in a browser (`?animation=off`).
 pub const ANIMATION_QUERY: &str = "animation";

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.22.8 (2026-12-03)
+
+Two schemes, the ball first (the user, 2026-12-03: "then lets split the ball from mystify and have them as two
+schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0; and two leftovers of 0.22.7's review.
+
+- **plugin-xiu-demos 0.3.0**: `ball` (the default: the padded soccer ball in its invisible cube, under its moving light,
+  the cube rippling where it hits, on black) and `mystify` (Mystify's lines alone, as Xiu drew them from 0.22.0 to
+  0.22.3), each its own scene, made only while chosen. **Until demos 0.3.0 is pushed, `xiu/Cargo.toml` names it by a
+  path to its local worktree (`../../demos-030/crates/xiu-demos`): this commit builds only beside that worktree.** Once
+  pushed, the line becomes `xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev =
+  "aa284fb10f977a16d23056d283eb7addd50780c6" }` and the lock's `xiu-demos` entry gains that source again.
+- **`scheme list`** shows both, the ball first and said to be the default (`ball (default)`), the one drawn marked;
+  `scheme set ball` and `scheme set mystify` switch at once (xiu-scheme's host makes the new scheme and drops the one
+  before with its GPU work: a host switched after 6 s draws exactly what the other scheme draws alone, no pixel apart,
+  plugin-xiu-demos's pictures). The overlay's circle, the green dot and the controls are unchanged.
+- **The display's refresh**: natively the window tells plug-in schemes its monitor's refresh rate (winit's rate of the
+  monitor's current video mode, `xiu_demos::set_refresh`), at the open and after a move or a change of scale (another
+  monitor, maybe), said again only when it changed; the ball's quality judges its late frames against it. A browser has
+  no way to say its display's rate, so the page leaves it unsaid and the ball judges by the frames alone.
+- **A browser without AbortSignal.timeout still times out** (0.22.7's review): there the grid font's fetch carries an
+  AbortController's signal, aborted after 10 s by a timer of the window's through a Rust closure (web-sys, no
+  JavaScript); the timer is cleared when the fetch is over, however it ends. Only a browser older than AbortController
+  (Chrome 66, Firefox 57, Safari 12.1) fetches unbounded, as before.
+- **A colour emoji is no longer left blank** (0.22.7's review): a glyph found and rendered with no ink, from a font
+  with a COLR table, for something that should show, counts as missing and the grapheme is handed on whole (the
+  browser's fonts on the web, the hollow box natively). swash paints COLRv0 only, so a COLRv1-only emoji font (Noto
+  Color Emoji as Android Studio ships it, the review's probe) drew every emoji as nothing. A font's own blank glyph
+  (U+2800 in Cascadia Mono) has no COLR table behind it and stays blank. The comment that said a grid font lacking
+  U+2800 leaves the hollow box is corrected: DejaVu Sans Mono lacks it, but cosmic-text falls back to DejaVu Sans,
+  whose U+2800 is blank too.
+- Tested: the registry's order and the shell's list and switches both ways; the snapshot's schemes; the refresh's
+  length from a rate and the plug-in hearing it; the window's calls pinned by its source (and none in the page's); the
+  fetch's way chosen by what the browser has and the controller and timer pinned in canvas.rs's source; a table read
+  from a font's directory (a font, a face of a collection, broken bytes, the system's own files); the COLR rule's truth
+  table; every emoji of a colour font drawn or handed on, never blank (with `XIU_TEST_FONTS` naming the COLRv1 font: all
+  four handed on; with the rule undone they are blank and the test fails; Segoe UI Emoji draws them). Snapshots of both
+  schemes, the list and the switches.
+
 ## 0.22.7 (2026-12-03)
 
 Xiu in a browser looks as the native window does (the user: "the terminal on the right should look the same as in real

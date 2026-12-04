@@ -16,6 +16,8 @@
 //! scale ([`FontSource::baseline`]): 修 from a CJK font, whose own line would put it lower, sits
 //! where the browser puts it.
 
+use std::collections::HashMap;
+
 use glyphon::fontdb;
 use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
@@ -115,6 +117,8 @@ pub struct FontGlyphs {
     cell: CellSize,
     baseline: i32,
     what: &'static str,
+    /// Whether each font a glyph came from has a COLR table, read once per font.
+    colr: HashMap<fontdb::ID, bool>,
 }
 
 impl FontGlyphs {
@@ -132,6 +136,7 @@ impl FontGlyphs {
             },
             baseline: 0,
             what,
+            colr: HashMap::new(),
         };
         glyphs.set_scale(scale);
         glyphs
@@ -192,9 +197,87 @@ impl FontGlyphs {
     }
 }
 
+/// How a browser's fetch of the served grid font is bounded in time (`canvas.rs`), so a login
+/// that never answers still leaves the page drawing with the browser's fonts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchTimeout {
+    /// The browser's own AbortSignal.timeout.
+    Signal,
+    /// Where that is missing: an AbortController aborted by a timer of the window's.
+    Controller,
+    /// Neither (a browser older than AbortController): fetched unbounded.
+    None,
+}
+
+/// The way a browser with (or without) AbortSignal.timeout and AbortController bounds the fetch.
+pub fn fetch_timeout(has_signal_timeout: bool, has_abort_controller: bool) -> FetchTimeout {
+    match (has_signal_timeout, has_abort_controller) {
+        (true, _) => FetchTimeout::Signal,
+        (false, true) => FetchTimeout::Controller,
+        (false, false) => FetchTimeout::None,
+    }
+}
+
 /// Whether shaping found every glyph of a grapheme: none of `ids` is a font's .notdef (glyph 0).
 pub fn holds_every_glyph(ids: &[u16]) -> bool {
     !ids.contains(&0)
+}
+
+/// Whether the font `data` (a font file, or face `index` of a collection) has a table `tag`, read
+/// from its table directory alone; false for what is not a font.
+pub fn has_table(data: &[u8], index: u32, tag: [u8; 4]) -> bool {
+    let u32_at = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let face = if data.get(0..4) == Some(b"ttcf".as_slice()) {
+        let Some(count) = u32_at(8) else {
+            return false;
+        };
+        if index >= count {
+            return false;
+        }
+        match u32_at(12 + 4 * index as usize) {
+            Some(at) => at as usize,
+            None => return false,
+        }
+    } else {
+        0
+    };
+    let Some(tables) = data
+        .get(face + 4..face + 6)
+        .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    else {
+        return false;
+    };
+    (0..tables).any(|i| {
+        let at = face + 12 + 16 * i;
+        data.get(at..at + 4) == Some(tag.as_slice())
+    })
+}
+
+/// Whether `cluster` (the text a glyph stands for) shows nothing of its own: blanks and the
+/// marks that only join or select (ZWJ, ZWNJ, variation selectors, a word joiner, tags).
+pub fn invisible(cluster: &str) -> bool {
+    cluster.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(c,
+                '\u{200B}'..='\u{200F}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}')
+    })
+}
+
+/// Whether a glyph that was found and rendered counts as missing (the grapheme handed on whole):
+/// when it drew no ink although it stands for something visible and its font has a COLR table. A
+/// colour font's glyph swash cannot paint (COLRv1: swash reads COLRv0 only) comes out empty, and
+/// an emoji would vanish; a font's own blank glyph (U+2800 in Cascadia Mono) has no COLR table
+/// behind it and stays blank.
+pub fn inkless_counts_as_missing(inked: bool, colr: bool, cluster: &str) -> bool {
+    !inked && colr && !invisible(cluster)
 }
 
 /// The grid's cell and baseline from the shaped "0": its advance across (every glyph of a
@@ -257,8 +340,10 @@ impl FontSource for FontGlyphs {
         if !holds_every_glyph(&ids) {
             return grapheme.trim().is_empty().then_some(out);
         }
-        // every glyph is found: what they draw is the grapheme, a blank too (U+2800 in Cascadia
-        // Mono has no outline), unless swash cannot render one of them
+        // every glyph is found: what they draw is the grapheme, a blank too (U+2800 is an empty
+        // glyph in Cascadia Mono, and in DejaVu Sans, which cosmic-text falls back to for it where
+        // the grid font is DejaVu Sans Mono), unless swash cannot render one of them or one from a
+        // colour font comes out without ink ([`inkless_counts_as_missing`])
         let mut rendered = true;
         for run in buffer.layout_runs() {
             if run.glyphs.is_empty() {
@@ -278,6 +363,30 @@ impl FontSource for FontGlyphs {
                     continue;
                 };
                 let p = image.placement;
+                let colr = *self.colr.entry(glyph.font_id).or_insert_with(|| {
+                    self.fonts
+                        .db()
+                        .with_face_data(glyph.font_id, |data, index| {
+                            has_table(data, index, *b"COLR")
+                        })
+                        .unwrap_or(false)
+                });
+                let inked = p.width > 0
+                    && p.height > 0
+                    && match image.content {
+                        SwashContent::Mask => image.data.iter().any(|&c| c > 0),
+                        // a colour pixel shows by its alpha; a subpixel mask by any channel
+                        SwashContent::Color => image.data.chunks(4).any(|px| px[3] > 0),
+                        SwashContent::SubpixelMask => image
+                            .data
+                            .chunks(4)
+                            .any(|px| px[..3].iter().any(|&c| c > 0)),
+                    };
+                let cluster = grapheme.get(glyph.start..glyph.end).unwrap_or(grapheme);
+                if inkless_counts_as_missing(inked, colr, cluster) {
+                    rendered = false;
+                    continue;
+                }
                 let left = physical.x + p.left;
                 // on the grid font's baseline, whatever font drew it (not the run's own line,
                 // which a CJK or emoji font's taller box would move)
@@ -605,8 +714,9 @@ mod tests {
 
     #[test]
     fn natively_a_glyph_the_font_holds_without_ink_is_blank_not_a_box() {
-        // U+2800 (braille blank, the empty areas of braille graphs): Cascadia Mono has it, with
-        // no outline; where the grid font lacks it the hollow box stays
+        // U+2800 (braille blank, the empty areas of braille graphs): Cascadia Mono has it as an
+        // empty glyph, drawn blank. DejaVu Sans Mono lacks it, but cosmic-text falls back to
+        // DejaVu Sans, whose U+2800 is blank too: only where no font here has it is it the box
         let mut native = system_glyphs(1.25);
         let Some(font) = native.font_mut() else {
             return;
@@ -615,7 +725,7 @@ mod tests {
         let (w, h) = (font.cell().width as u16, font.cell().height as u16);
         let drawn = crate::glyphs::GlyphSource::rasterize(&mut native, "\u{2800}", w, h);
         if ids.is_empty() || ids.contains(&0) {
-            eprintln!("the grid font lacks U+2800 ({ids:?}): the box");
+            eprintln!("no font here has U+2800 ({ids:?}): the box");
             assert!(drawn.iter().any(|&p| p > 0), "the missing box");
             return;
         }
@@ -680,5 +790,193 @@ mod tests {
                 run.line_y.round() as i32 + physical.y - image.placement.top
             );
         }
+    }
+
+    /// A font's bytes with the table directory alone: `tags`, each a record of 16 bytes.
+    fn directory(tags: &[&[u8; 4]]) -> Vec<u8> {
+        let mut out = vec![0, 1, 0, 0];
+        out.extend((tags.len() as u16).to_be_bytes());
+        out.extend([0; 6]);
+        for tag in tags {
+            out.extend(tag.as_slice());
+            out.extend([0; 12]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_table_is_found_in_a_font_and_in_a_face_of_a_collection() {
+        let colr = directory(&[b"cmap", b"COLR", b"glyf"]);
+        let plain = directory(&[b"cmap", b"glyf", b"loca"]);
+        assert!(has_table(&colr, 0, *b"COLR"));
+        assert!(!has_table(&plain, 0, *b"COLR"));
+        assert!(has_table(&plain, 0, *b"loca"));
+        // a collection: the plain face first, the colour one second
+        let mut ttc = b"ttcf".to_vec();
+        ttc.extend([0, 1, 0, 0]);
+        ttc.extend(2u32.to_be_bytes());
+        let first = 12 + 8;
+        ttc.extend((first as u32).to_be_bytes());
+        ttc.extend(((first + plain.len()) as u32).to_be_bytes());
+        ttc.extend(&plain);
+        ttc.extend(&colr);
+        assert!(!has_table(&ttc, 0, *b"COLR"));
+        assert!(has_table(&ttc, 1, *b"COLR"));
+        assert!(!has_table(&ttc, 2, *b"COLR"), "no third face");
+        // what is not a font, or is cut short, has no table
+        for broken in [&b""[..], b"ttcf", &colr[..20], &ttc[..14]] {
+            assert!(!has_table(broken, 0, *b"COLR"), "{broken:?}");
+        }
+        // the system's own files, where they are: Cascadia Mono has none, Segoe UI Emoji has one
+        for (path, colour) in [
+            ("C:/Windows/Fonts/CascadiaMono.ttf", false),
+            ("C:/Windows/Fonts/seguiemj.ttf", true),
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                assert_eq!(has_table(&bytes, 0, *b"COLR"), colour, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_inkless_glyph_of_a_colour_font_that_should_show_counts_as_missing() {
+        // a colour emoji swash painted nothing of (COLRv1): handed on, never a blank cell
+        assert!(inkless_counts_as_missing(false, true, "\u{1F642}"));
+        assert!(inkless_counts_as_missing(
+            false,
+            true,
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        ));
+        // drawn: kept
+        assert!(!inkless_counts_as_missing(true, true, "\u{1F642}"));
+        // a blank glyph of a font without COLR (U+2800 in Cascadia Mono, a space): blank
+        assert!(!inkless_counts_as_missing(false, false, "\u{2800}"));
+        assert!(!inkless_counts_as_missing(false, false, " "));
+        // a colour font's own blanks and joiners show nothing anyway
+        for quiet in [" ", "\u{FE0F}", "\u{200D}", "\u{E0067}\u{E007F}", ""] {
+            assert!(invisible(quiet), "{quiet:?}");
+            assert!(!inkless_counts_as_missing(false, true, quiet), "{quiet:?}");
+        }
+        for shown in ["\u{2800}", "a", "\u{20E3}", "修"] {
+            assert!(!invisible(shown), "{shown:?}");
+        }
+    }
+
+    /// Fonts with a COLR table to draw emoji with: the files XIU_TEST_FONTS names (paths as the
+    /// OS separates them; e.g. a COLRv1-only Noto Color Emoji, which no OS here has as the
+    /// emoji font Xiu falls back to) and the system's own colour faces.
+    fn colour_fonts() -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        if let Some(given) = std::env::var_os("XIU_TEST_FONTS") {
+            for path in std::env::split_paths(&given) {
+                let bytes = std::fs::read(&path).expect("a font XIU_TEST_FONTS names");
+                out.push((path.display().to_string(), bytes));
+            }
+        }
+        let fonts = FontSystem::new();
+        let mut seen = std::collections::HashSet::new();
+        // the emoji faces only: reading every file's table directory would map every font
+        for face in fonts
+            .db()
+            .faces()
+            .filter(|f| f.families.iter().any(|(name, _)| name.contains("Emoji")))
+        {
+            let path = match &face.source {
+                fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path.clone(),
+                fontdb::Source::Binary(_) => continue,
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let colour = fonts
+                .db()
+                .with_face_data(face.id, |data, index| has_table(data, index, *b"COLR"))
+                .unwrap_or(false);
+            if colour && let Ok(bytes) = std::fs::read(&path) {
+                out.push((path.display().to_string(), bytes));
+            }
+        }
+        out.retain(|(_, bytes)| has_table(bytes, 0, *b"COLR"));
+        out
+    }
+
+    #[test]
+    fn an_emoji_from_a_colour_font_is_drawn_or_handed_on_never_left_blank() {
+        // a COLRv1 glyph swash cannot paint comes out without ink: it is handed on whole (the
+        // browser's fallback, natively the hollow box) instead of vanishing
+        let fonts = colour_fonts();
+        if fonts.is_empty() {
+            eprintln!("no font with a COLR table here: skipped");
+        }
+        for (path, bytes) in fonts {
+            let Some(mut font) = FontGlyphs::from_bytes(bytes, 1.25) else {
+                continue;
+            };
+            let (w, h) = (font.cell().width as u16 * 2, font.cell().height as u16);
+            for text in [
+                "\u{1F642}",
+                "\u{2764}\u{FE0F}",
+                "1\u{FE0F}\u{20E3}",
+                "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            ] {
+                let ids = glyph_ids(&mut font, text);
+                let drawn = font.draw(text, w, h);
+                eprintln!(
+                    "{path}: {text:?} shapes to {ids:?}: {}",
+                    match &drawn {
+                        None => "handed on",
+                        Some(d) if d.iter().any(|&c| c > 0) => "drawn",
+                        Some(_) => "BLANK",
+                    }
+                );
+                if let Some(d) = drawn {
+                    assert!(d.iter().any(|&c| c > 0), "{path}: {text:?} left blank");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_browser_without_abort_signal_timeout_still_bounds_the_fetch() {
+        assert_eq!(fetch_timeout(true, true), FetchTimeout::Signal);
+        assert_eq!(fetch_timeout(true, false), FetchTimeout::Signal);
+        // Safari before 16, Chrome before 103, Firefox before 100: the controller and a timer
+        assert_eq!(fetch_timeout(false, true), FetchTimeout::Controller);
+        assert_eq!(fetch_timeout(false, false), FetchTimeout::None);
+    }
+
+    #[test]
+    fn the_browsers_fetch_aborts_through_a_controller_and_a_rust_timer() {
+        // canvas.rs is built for wasm32 only, and no test here runs a browser: what it does is
+        // read from its source (the wasm32 build and clippy check that it compiles)
+        let source = include_str!("canvas.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for part in [
+            "crate::fonts::fetch_timeout(has_abort_timeout(), has_abort_controller())",
+            "web_sys::AbortSignal::timeout_with_u32(",
+            "web_sys::AbortController::new()",
+            "controller.abort();",
+            "Closure::<dyn FnMut()>::new(move || {",
+            "set_timeout_with_callback_and_timeout_and_arguments_0(",
+            "GRID_FONT_TIMEOUT_MS as i32,",
+            "init.set_signal(Some(&signal));",
+            "self.window.clear_timeout_with_handle(self.handle);",
+            "impl Drop for AbortTimer {",
+            "_abort: Closure<dyn FnMut()>,",
+            "AbortTimer::start(&window, &init)",
+        ] {
+            assert!(source.contains(part), "{part}");
+        }
+        // the timer is held until the fetch and the body's reading are over: bound to a name,
+        // not dropped at once, and made before the request goes out
+        let held = source
+            .find("let (way, _timer) = match")
+            .expect("the timer held");
+        let fetched = source.find("window.fetch_with_str_and_init(").unwrap();
+        let read = source.find(".array_buffer()").unwrap();
+        assert!(held < fetched && fetched < read);
+        assert!(!source.contains("let _ = AbortTimer"));
     }
 }

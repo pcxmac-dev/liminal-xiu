@@ -29,6 +29,9 @@ pub const MAX_PASTE_CHARS: usize = 65_536;
 /// A tab in pasted text becomes spaces to the next multiple of this many columns of its line.
 pub const TAB_COLUMNS: usize = 8;
 
+/// What `scheme list` says beside the app's default scheme, its first (0.22.8).
+pub const DEFAULT_MARK: &str = "(default)";
+
 /// Where the shell runs, for what `whoami` and `exit` do there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -227,8 +230,9 @@ impl Shell {
     }
 
     /// The background schemes the app draws from (0.22.5), each one's name and what it draws, in
-    /// its order, and the one it draws now: what `scheme list` lists and `scheme set` chooses
-    /// from. A `current` that is not among them is taken as none.
+    /// its order (the first is its default, which `scheme list` says), and the one it draws now:
+    /// what `scheme list` lists and `scheme set` chooses from. A `current` that is not among them
+    /// is taken as none.
     pub fn set_schemes(&mut self, schemes: &[(&str, &str)], current: Option<&str>) {
         self.schemes = schemes
             .iter()
@@ -579,8 +583,8 @@ impl Shell {
     }
 
     /// `scheme`: the scheme drawn behind the text; `scheme list`: every scheme the app has, the one
-    /// drawn marked; `scheme set NAME`: draw NAME from now on (this session only; the name as
-    /// listed, in any case).
+    /// drawn marked, the default (the app's first) said; `scheme set NAME`: draw NAME from now on
+    /// (this session only; the name as listed, in any case).
     fn scheme_command(&mut self, args: &str) {
         // while the animation is off nothing is drawn behind the text, whichever scheme it is
         let off = if self.animation {
@@ -604,19 +608,27 @@ impl Shell {
                         LineKind::Output,
                     );
                 }
-                let width = self
+                // the app's first is its default (0.22.8): said beside its name
+                let labels: Vec<String> = self
                     .schemes
                     .iter()
-                    .map(|(name, _)| name.chars().count())
-                    .max()
-                    .unwrap_or(0);
-                for (name, what) in self.schemes.clone() {
+                    .enumerate()
+                    .map(|(i, (name, _))| {
+                        if i == 0 {
+                            format!("{name} {DEFAULT_MARK}")
+                        } else {
+                            name.clone()
+                        }
+                    })
+                    .collect();
+                let width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+                for ((name, what), label) in self.schemes.clone().into_iter().zip(labels) {
                     let mark = if self.scheme.as_deref() == Some(name.as_str()) {
                         '*'
                     } else {
                         ' '
                     };
-                    self.push(format!("{mark} {name:<width$}  {what}"), LineKind::Output);
+                    self.push(format!("{mark} {label:<width$}  {what}"), LineKind::Output);
                 }
             }
             (Some("set"), Some(wanted), None) => {
@@ -1254,16 +1266,59 @@ mod tests {
             outputs(&s)[1..],
             [
                 "scheme: mystify",
-                "* mystify  lines, and a ball in a box",
-                "  plasma   colours",
+                "* mystify (default)  lines, and a ball in a box",
+                "  plasma             colours",
                 "scheme: plasma",
-                "  mystify  lines, and a ball in a box",
-                "* plasma   colours",
+                "  mystify (default)  lines, and a ball in a box",
+                "* plasma             colours",
                 "scheme: mystify",
                 "mystify: off",
                 "scheme: mystify (the animation is off: mystify on shows it)",
             ]
         );
+    }
+
+    #[test]
+    fn scheme_list_shows_the_ball_first_as_the_default_and_set_switches_both_ways() {
+        // the app's order (0.22.8): the ball first, its default, then mystify
+        let mut s = shell();
+        s.set_schemes(
+            &[
+                ("ball", "a soccer ball in a cube"),
+                ("mystify", "Mystify's lines"),
+            ],
+            Some("ball"),
+        );
+        assert_eq!(s.scheme(), Some("ball"));
+        type_line(&mut s, "scheme list");
+        assert_eq!(type_line(&mut s, "scheme set mystify"), Effect::Redraw);
+        assert_eq!(s.scheme(), Some("mystify"));
+        type_line(&mut s, "scheme list");
+        assert_eq!(type_line(&mut s, "scheme set ball"), Effect::Redraw);
+        assert_eq!(s.scheme(), Some("ball"));
+        // setting the one drawn again changes nothing
+        type_line(&mut s, "scheme set ball");
+        assert_eq!(s.scheme(), Some("ball"));
+        assert_eq!(
+            outputs(&s)[1..],
+            [
+                "* ball (default)  a soccer ball in a cube",
+                "  mystify         Mystify's lines",
+                "scheme: mystify",
+                "  ball (default)  a soccer ball in a cube",
+                "* mystify         Mystify's lines",
+                "scheme: ball",
+                "scheme: ball",
+            ]
+        );
+        // the default is said whichever is drawn, and only beside the first
+        let said: Vec<String> = s
+            .lines()
+            .filter(|l| l.text.contains(DEFAULT_MARK))
+            .map(|l| l.text.clone())
+            .collect();
+        assert_eq!(said.len(), 2);
+        assert!(said.iter().all(|l| l.contains("ball (default)")));
     }
 
     #[test]

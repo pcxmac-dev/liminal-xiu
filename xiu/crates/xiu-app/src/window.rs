@@ -85,6 +85,9 @@ struct Xiu {
     pointer: Pointer,
     /// The input method, allowed while the shell's text is shown and off while it is hidden.
     ime: Follow,
+    /// The refresh rate the schemes were last told, in millihertz (0.22.8; none: not yet, or
+    /// the monitor said none).
+    refresh_told: Option<Option<u32>>,
 }
 
 impl Xiu {
@@ -110,6 +113,30 @@ impl Xiu {
             occluded: false,
             pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),
             ime: Follow::new(overlay::SHOWN_AT_START),
+            refresh_told: None,
+        }
+    }
+
+    /// Tells the schemes the refresh of the monitor the window is on (winit's rate of the
+    /// monitor's current video mode; 0.22.8): at the open, and after a move or a change of scale,
+    /// which may have taken the window to another monitor. Said again only when it changed.
+    fn tell_refresh(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let rate = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz());
+        if self.refresh_told == Some(rate) {
+            return;
+        }
+        self.refresh_told = Some(rate);
+        match crate::schemes::tell_refresh(rate) {
+            Some(s) => log::info!(
+                "the schemes are told the display's refresh: {:.3} ms",
+                s * 1000.0
+            ),
+            None => log::info!("the monitor says no refresh rate: the schemes judge by the frames"),
         }
     }
 
@@ -254,6 +281,7 @@ impl Xiu {
         self.pointer.set_size((inner.width, inner.height));
         self.pointer.set_restore(os::is_maximised(&window));
         self.window = Some(window);
+        self.tell_refresh();
         self.try_first_frame(event_loop);
     }
 
@@ -547,6 +575,7 @@ impl ApplicationHandler for Xiu {
             WindowEvent::Moved(pos) => {
                 log::debug!("moved to {},{}", pos.x, pos.y);
                 self.observe();
+                self.tell_refresh();
                 // where the window is now: two presses on the strip are compared on the screen,
                 // as Windows compares them (`Pointer::window_at`)
                 let _ = pointer(&mut self.pointer, &event, 0.0);
@@ -558,6 +587,7 @@ impl ApplicationHandler for Xiu {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 log::debug!("scale factor now {scale_factor}");
+                self.tell_refresh();
                 // the text follows the monitor's DPI; the Resized that follows draws it
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);

@@ -49,19 +49,24 @@ font's baseline (修 and an emoji too, as a browser places them).
 
 Behind the text a background scheme moves, drawn in a pass of its own before the text's (0.22.5): the schemes are
 compiled in from plug-ins (plugin-xiu-demos first, through `xiu-scheme`: no JavaScript, nothing loaded at run time);
-`scheme list` lists them, the one drawn marked, `scheme set NAME` draws another for the session, and `scheme` names the
-one drawn. The first and the default, `mystify`, is Xiu's own take on the old "Mystify" screensaver's style (nothing of
+`scheme list` lists them, the one drawn marked and the default said, `scheme set NAME` draws another for the session at
+once, and `scheme` names the one drawn. plugin-xiu-demos brings two (0.22.8, its 0.3.0). The first and the default,
+`ball`: behind the window an invisible cube whose front face is the window itself, with a padded soccer ball bouncing
+about inside it on black (real geometry: pillowed panels, seams in grooves, an outline gently scalloped), lit by a light
+moving inside the cube and traced per pixel, and on each face it hits the cube's grid of lines lights up in waves
+running out from the contact point, as a drop of water lights a pond, gone in about 1.5 s. While the text is shown the
+ball and its ripples are dimmed to 0.4 (Xiu's painter tells the plug-in before every frame, 0.22.6); hidden, as Xiu
+starts, they are at full brightness. Natively the window tells the plug-in its monitor's refresh rate (0.22.8), which the
+ball's quality judges late frames against; a browser cannot say its display's rate, so there the frames alone tell it.
+The second, `mystify` (`scheme set mystify`), is Xiu's own take on the old "Mystify" screensaver's style (nothing of
 Windows' copied: three closed polygons of four corners bouncing off the edges, each trailing six fading copies of
 itself, their colours turning slowly through the hues, dim so the text stays easy to read), as Xiu drew it itself from
-0.22.0 to 0.22.3; behind the window, an invisible cube whose front face is the window itself, with a padded soccer ball
-bouncing about inside it (real geometry: pillowed panels, seams in grooves, an outline gently scalloped), and on each
-face it hits the cube's grid of lines lights up in waves running out from the contact point, as a drop of water lights a
-pond, gone in about 1.5 s. While the text is shown the ball and its ripples are dimmed to 0.4 (Xiu's painter tells the
-plug-in before every frame, 0.22.6); hidden, as Xiu starts, they are at full brightness. Its motion is a function of the
-time and a fixed seed, the same at any frame rate, and a frame never moves it on by more than 0.1 s, so it waits while
-nothing is drawn. While it runs every frame presented asks for the next, paced to the display (vsync; in a browser
-requestAnimationFrame); minimised or covered, nothing is drawn. It is on unless `liminal-xiu --no-animation` (or
-`?animation=off` in a browser) turns it off; `mystify` switches it.
+0.22.0 to 0.22.3, and nothing else. Each is made only while it is chosen: a switch drops the one before with its GPU
+work. A scheme's motion is a function of the time and a fixed seed, the same at any frame rate, and a frame never moves
+it on by more than 0.1 s, so it waits while nothing is drawn. While it runs every frame presented asks for the next,
+paced to the display (vsync; in a browser requestAnimationFrame); minimised or covered, nothing is drawn. It is on
+unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; the `mystify` command (the
+animation's switch, older than the schemes) turns it on and off whichever scheme is drawn.
 
 In the upper-left corner a circle drawn as macOS's red close button (12 px across at scale 1, its centre 10 px from the
 left and 14 px from the top, 0.22.5) shows or hides the terminal overlay, the shell's text layer: the banner, the

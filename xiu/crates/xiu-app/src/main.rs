@@ -205,9 +205,31 @@ let b = \"//\"; "
             // two presses on the strip are compared on the screen: the window's place at open and
             // at each move reaches the pointer
             "} if let Ok(at) = window.outer_position() { let _ = self.pointer.window_at(f64::from(at.x), f64::from(at.y)); } self.tracker",
-            "WindowEvent::Moved(pos) => { log::debug!(\"moved to {},{}\", pos.x, pos.y); self.observe(); let _ = pointer(&mut self.pointer, &event, 0.0); }",
+            "WindowEvent::Moved(pos) => { log::debug!(\"moved to {},{}\", pos.x, pos.y); self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0); }",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
+        }
+    }
+
+    #[test]
+    fn the_window_tells_the_schemes_its_monitors_refresh_and_the_page_says_nothing() {
+        // 0.22.8: natively winit's rate of the monitor the window is on, at the open (once the
+        // window is kept) and after a move or a change of scale (another monitor, maybe), said
+        // again only when it changed; a browser has no way to know its display's rate
+        let w = flat(&code(WINDOW));
+        for pinned in [
+            "let rate = window .current_monitor() .and_then(|m| m.refresh_rate_millihertz());",
+            "if self.refresh_told == Some(rate) { return; } self.refresh_told = Some(rate); match crate::schemes::tell_refresh(rate) {",
+            "self.window = Some(window); self.tell_refresh(); self.try_first_frame(event_loop);",
+            "self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0);",
+            "log::debug!(\"scale factor now {scale_factor}\"); self.tell_refresh();",
+            "refresh_told: None,",
+        ] {
+            assert!(w.contains(pinned), "window.rs: {pinned}");
+        }
+        let web = code(WEB);
+        for never in ["tell_refresh", "set_refresh", "refresh_rate"] {
+            assert!(!web.contains(never), "web.rs: {never}");
         }
     }
 
