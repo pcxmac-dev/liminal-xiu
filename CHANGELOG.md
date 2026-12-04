@@ -146,6 +146,36 @@ and look"):
   of 105 against the spec's numbers, and all 45 identical to stage 2's; the native binary is the same size (9,942,528
   bytes); the WASM is 8,356,011 bytes. The login's port-free pytest selection (49).
 
+**After the stage 2 re-review:**
+- **A double click on the strip is compared on the screen** (the re-review's finding: forgetting the first press on
+  any `Moved` broke a double click whose first click wobbled: winit's `drag_window` starts the OS's move loop at the
+  press, so a 1 px wobble moved the window 1 px and the second press dragged instead of maximising, where Windows
+  maximises). The window's outer position (from `outer_position()` at open, then each `Moved`) is added to each press
+  (`Pointer::window_at`, in place of `window_moved`), and the two presses are compared there, as Windows compares
+  them: a wobble of a pixel is still a double click, a press, a 200 px drag and a press again where the pointer let go
+  is still another drag. Wayland is not covered: winit sends no `Moved` there (only Windows and X11 do), so a press, a
+  drag and a press again there still maximises; untried, as no Linux build is checked.
+- **A refused full screen is logged, not an uncaught rejection** (web-sys's `requestFullscreen()` drops the promise
+  it returns): the member is called through `Reflect` and the promise followed, a refusal logged as "full screen
+  refused: ..." with its reason. Each full-screen member falls back to WebKit's prefixed one (`webkitRequestFullscreen`,
+  `webkitExitFullscreen`, `webkitFullscreenElement`, `webkitFullscreenEnabled`, `webkitfullscreenchange`), as winit's
+  own full screen did, so Safari before 16.4 keeps maximise. The loader gains only generated shims (`Reflect.get`,
+  `Function.call`, `instanceof Promise`); no JavaScript of Xiu's own.
+- window.rs and web.rs are pinned by their code without its comments (a reworded comment fails no pin); README: the
+  double click compared on the screen, maximise disabled where a page may not go full screen.
+- Checked: fmt, clippy -D warnings natively (all targets) and for wasm32 (with and without probe); Xiu's tests 281 (+2:
+  a 1 px wobble under a held first press through winit's events at 1, 1.25 and 2, and the pins' comment stripping;
+  the core's move test now places the window: the 200 px drag a drag, the 1 px wobble each way a double click, the
+  window's and the pointer's moves added); 13 rules each undone fail a Rust test (the window's place not kept, a move
+  forgetting the press, presses compared in the window's pixels, only the window's place compared, Moved not given on,
+  the place at open not given, window.rs's Moved not passed, the promise dropped, web-sys's call back, no WebKit
+  request, no WebKit fullscreenEnabled, no webkitfullscreenchange, comments kept in a pin's source). Headless Edge over
+  a pipe (no port), a check's own CDP script making the browser refuse, or leaving only WebKit's members: 7 and 8
+  checks pass at 1 and 1.25, and the previous build (ca9de96) fails 3 of 7 (the uncaught rejection) and 3 of 8
+  (maximise drawn disabled); the stage 2 checks 36, 36 and 34 at 1, 1.25 and 2 and the re-review's 19 at 1 and 1.25
+  pass on this build. Native snapshots 99 of 99 against the spec's numbers, all 45 identical to the stage 2 review's;
+  the native binary the same size (9,942,528 bytes); the WASM 8,360,628 bytes. No Python changed (pytest not rerun).
+
 ## 0.22.6 (2026-12-03)
 
 xiu-demos merged into the overlay's main (a merge commit: plugin-xiu-demos names its xiu-scheme by 7519b3e, so that
