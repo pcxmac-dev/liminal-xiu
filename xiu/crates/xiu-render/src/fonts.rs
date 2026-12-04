@@ -192,6 +192,11 @@ impl FontGlyphs {
     }
 }
 
+/// Whether shaping found every glyph of a grapheme: none of `ids` is a font's .notdef (glyph 0).
+pub fn holds_every_glyph(ids: &[u16]) -> bool {
+    !ids.contains(&0)
+}
+
 /// The grid's cell and baseline from the shaped "0": its advance across (every glyph of a
 /// monospace font has it), the line's height down, and the run's baseline (cosmic-text centres
 /// the font's box in the line); a font that gives no "0" falls back to proportions of the size.
@@ -241,9 +246,20 @@ impl FontSource for FontGlyphs {
         let (w, h) = (i32::from(width), i32::from(height));
         let mut out = vec![0u8; usize::from(width) * usize::from(height)];
         let buffer = self.shaped(grapheme);
+        // a grapheme any part of which no font here holds is handed on whole (the browser's
+        // fallback on the web, Xiu's missing box natively), never drawn with a .notdef in it:
+        // shaping turns a missing VS16 or ZWJ into a space and a keycap's digit is in the grid
+        // font, so a sequence is rarely all .notdef
+        let ids: Vec<u16> = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
+            .collect();
+        if !holds_every_glyph(&ids) {
+            return grapheme.trim().is_empty().then_some(out);
+        }
         let mut drew = false;
         for run in buffer.layout_runs() {
-            if run.glyphs.is_empty() || run.glyphs.iter().all(|g| g.glyph_id == 0) {
+            if run.glyphs.is_empty() {
                 continue;
             }
             // centred across its box: a glyph from a font wider or narrower than the grid's
@@ -474,6 +490,46 @@ mod tests {
         // an unassigned code point and 修 are not in a monospace Latin font: handed to the browser
         assert_eq!(served.draw("\u{0378}", w, h), None);
         assert_eq!(served.draw("修", w * 2, h), None);
+        // and so is a sequence the font holds only part of (the review's probe: shaping gave
+        // [0, 861], [676, 861, 0] and [0, 861, 0, 861, 0] in Cascadia Mono): a VS16 emoji, a
+        // keycap, a ZWJ family, and the lone emoji beside them
+        for sequence in [
+            "\u{2764}\u{FE0F}",
+            "\u{2714}\u{FE0F}",
+            "\u{26A0}\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{1F642}",
+        ] {
+            assert_eq!(
+                served.draw(sequence, w * 2, h),
+                None,
+                "{sequence:?} is handed on"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grapheme_is_drawn_only_when_every_glyph_is_found() {
+        assert!(holds_every_glyph(&[68]));
+        assert!(holds_every_glyph(&[]));
+        assert!(!holds_every_glyph(&[0]));
+        // a heart with VS16, a keycap, a ZWJ family: shaped in a Latin font, not all .notdef
+        assert!(!holds_every_glyph(&[0, 861]));
+        assert!(!holds_every_glyph(&[676, 861, 0]));
+        assert!(!holds_every_glyph(&[0, 861, 0, 861, 0]));
+    }
+
+    #[test]
+    fn natively_a_partly_missing_grapheme_is_handed_on_too() {
+        // no system font has U+0378; the VS16 after it shapes to a space glyph
+        let mut native = system_glyphs(1.25);
+        let Some(font) = native.font_mut() else {
+            return;
+        };
+        let (w, h) = (font.cell().width as u16, font.cell().height as u16);
+        assert_eq!(font.draw("\u{0378}\u{FE0F}", w, h), None);
+        assert_eq!(font.draw("\u{0378}", w, h), None);
     }
 
     #[test]
