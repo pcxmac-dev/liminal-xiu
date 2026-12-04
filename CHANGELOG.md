@@ -68,6 +68,47 @@ the banner's rows left out: 14 to 25% with them, when the banner still named Vul
   as its shape, is a filled square; the window draws an outlined key) and a with U+20DD (the browser draws the circle,
   clipped to the cell; the window shows the a alone).
 
+**Stage 2: the green dot and Windows 11's window controls** (the user: "also make a second dot green, and it enables
+and disables the window controls that look exactly like windows 11 minimize, maximize and close", then "same spacing
+and look"):
+- **The green dot** (`xiu_core::controls`, drawn by xiu-render's `toggle` as the red one): macOS's green button, 12 px,
+  on the red circle's row 20 px to its right (centre 30,14), #28C840 with a #1AAB29 rim while the controls are shown,
+  the red one's grey (#D0D0D0, #B8B8B8) while they are hidden, as they are at start. Its target and the red circle's
+  meet halfway between them (20 px): the red one's square now ends there instead of at 25, and no point is both's.
+- **The controls** (xiu-render's `caption`): minimise, maximise (restore while maximised or full screen) and close,
+  Windows 11's dark caption buttons drawn by Xiu, 46 x 32 px each, flush in the top-right corner; white 10 x 10 px
+  glyphs of 1 px strokes drawn as shapes (no Microsoft font, D21), the maximise square's corners rounded by 1 px, the
+  X's strokes ending inside its box and its crossing covered once; no background at rest, white at 6% under the
+  pointer and 4% pressed, close #C42B1C and #C42B1C at 90%. A press that slides off shows the button at rest and does
+  nothing, as Windows' do. No text is under them (they end at 32 px, the text starts at 35).
+- **Natively the window has no OS decorations** (winit `with_decorations(false)`, never smaller than 200 x 100 px): the
+  buttons minimise, maximise or restore, and close through Xiu's clean exit (the place kept, as the OS's close request
+  and `exit`); the top strip (32 px, outside the dots and the buttons) moves the window (`drag_window`), a double click
+  there maximises or restores it (Windows' own double-click time and distance), and a 4 px border along the edges
+  resizes it (`drag_resize_window`, diagonally within 12 px of a corner, none while maximised) with the OS's sizing
+  cursors. The opening place counts no frame for an undecorated window.
+- **In a browser** maximise switches the canvas to full screen and back (winit's fullscreen, no JavaScript of Xiu's
+  own), its glyph restore's while full screen (Esc leaving it too); minimise and close are drawn disabled (glyphs at
+  36%, never lit) and do nothing; nothing moves or resizes the page.
+- The pointer's state machine (`controls::Pointer`) replaces the circle's `overlay::Toggle`: every target, the hover
+  and pressed looks, the cursor (the hand on the dots, the arrow on the buttons, the sizing arrows on the border), the
+  double click and the touches, tested at scales 1, 1.25 and 2. The keyboard is unchanged.
+- `--snapshot` takes `--controls`, `--hover B`, `--press B` (minimise, maximise or close), `--maximised` and
+  `--as-browser`, to draw each state off-screen.
+- Checked: fmt, clippy -D warnings natively (all targets) and for wasm32 (with and without probe); Xiu's tests 274
+  (241 before: +18 in xiu-core, +10 in xiu-render, +5 in xiu-app); 40 rules each undone fail their tests (the dots'
+  places, colours and split, the buttons' sizes, order, colours and alphas, restore, disabled, the border, the strip,
+  the double click, the X drawn once and inside its box, the undecorated window, close through the clean exit, full
+  screen in a browser); native snapshots at 1, 1.25 and 2 measured against the spec's numbers (105 checks: the dots'
+  colours, each button's box and background in every state, the glyphs' ink exactly the 10 x 10 box, restore, the
+  disabled glyphs' 92 of 255, nothing under the buttons, and against 7bc828e only the green dot added at start, the text
+  unchanged); headless Edge over a pipe (no port) at 1, 1.25 and 2 (17 checks each: the grey dot at start, a click
+  shows the controls, minimise and close do nothing, maximise lights and asks for full screen with the restore glyph,
+  a second click leaves it, the dot hides them again, no console error); the login's port-free pytest selection (49).
+  The native binary grows by 41 KB (9,901,056 to 9,942,528 bytes); the WASM is 8,355,928 bytes.
+- Not checked: a native window was not opened (snapshots only), so the OS's own moving, resizing, snapping, minimising
+  and maximising of the undecorated window, and the double click on its strip, are untried on a screen.
+
 ## 0.22.6 (2026-12-03)
 
 xiu-demos merged into the overlay's main (a merge commit: plugin-xiu-demos names its xiu-scheme by 7519b3e, so that

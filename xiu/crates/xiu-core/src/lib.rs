@@ -5,7 +5,7 @@
 //! follows a frame that was not presented ([`frame`]), and the text shell the window shows
 //! ([`shell`]: its line editing and history in [`line`], UTF-8 widths and wrapping in [`text`],
 //! the grid in pixels in [`grid`]), the lines moving behind it ([`mystify`]), the circle that shows or hides
-//! the shell's text ([`overlay`]), with the executable's command line ([`cli`]).
+//! the shell's text ([`overlay`]), the green dot and the window's controls beside it ([`controls`]), with the executable's command line ([`cli`]).
 //!
 //! Every size and position here is in physical pixels, as the OS gives them to a
 //! per-monitor-DPI-aware (v2) process; a monitor's scale factor is carried beside them.
@@ -13,6 +13,7 @@
 pub mod backend;
 pub mod browser;
 pub mod cli;
+pub mod controls;
 pub mod frame;
 pub mod geometry;
 pub mod grid;

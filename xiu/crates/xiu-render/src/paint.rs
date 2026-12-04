@@ -1,7 +1,8 @@
 //! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
 //! snapshot's texture off-screen): a black background, the background scheme chosen behind the
-//! text when the animation runs (xiu-scheme's host runs it, 0.22.5) and the overlay's circle in the
-//! upper-left corner over it (their own pass, first: [`crate::backdrop`], [`crate::toggle`]), then
+//! text when the animation runs (xiu-scheme's host runs it, 0.22.5) and the overlay's circle and the
+//! green dot in the upper-left corner over it, with the window's controls in the upper-right one
+//! while shown (their own pass, first: [`crate::backdrop`], [`crate::toggle`], [`crate::caption`]), then
 //! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
 //! through glyphon's atlas and pipeline.
 
@@ -10,6 +11,7 @@ use glyphon::{
     RasterizedCustomGlyph, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport, fontdb,
 };
+use xiu_core::controls::{self, Chrome};
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::overlay;
 use xiu_core::shell::{LineKind, View};
@@ -17,8 +19,9 @@ use xiu_core::text::cells;
 use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
 use crate::backdrop::Backdrop;
+use crate::caption;
 use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
-use crate::toggle;
+use crate::toggle::{self, Dot};
 
 /// A colour as sRGB bytes.
 pub type Rgb = (u8, u8, u8);
@@ -250,7 +253,7 @@ pub struct Painter {
     /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
     /// schemes ([`Painter::set_schemes`]).
     host: Host,
-    /// Xiu's own shapes over the scheme: the overlay's circle.
+    /// Xiu's own shapes over the scheme: the overlay's circle, the green dot and the controls.
     backdrop: Backdrop,
     /// Told before every frame whether the shell's text is shown (0.22.6): none until the app
     /// hands them over with its schemes ([`Painter::set_schemes`]).
@@ -412,8 +415,9 @@ impl Painter {
     }
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
-    /// behind it the animation as it is `animation` seconds in, or none, and the overlay's circle
-    /// (red when `overlay`, the shell's text shown; else grey). Whether the text was
+    /// behind it the animation as it is `animation` seconds in, or none, and over it the `chrome`:
+    /// the overlay's circle (red when the shell's text is shown, else grey), the green dot (green
+    /// when the controls are shown, else grey) and the controls themselves. Whether the text was
     /// prepared for it (false: the text prepared before was drawn again).
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
@@ -424,7 +428,7 @@ impl Painter {
         size: (u32, u32),
         view: &View,
         animation: Option<f64>,
-        overlay: bool,
+        chrome: Chrome,
     ) -> bool {
         // the scheme moved on to the animation's time and its buffers written (while the
         // animation is off nothing is moved or drawn: it waits where it is)
@@ -437,18 +441,34 @@ impl Painter {
         // write their buffers (the ball and its ripples dimmed under the text); the scheme is given
         // the target's own size, in physical pixels
         let host = &mut self.host;
-        run_scheme(&self.text_listeners, overlay, size, self.scale, |surface| {
-            host.frame(&gpu, surface, animation)
-        });
-        // the overlay's circle, drawn over the scheme in the same pass
-        let circle = toggle::triangles(
+        run_scheme(
+            &self.text_listeners,
+            chrome.overlay,
+            size,
+            self.scale,
+            |surface| host.frame(&gpu, surface, animation),
+        );
+        // the overlay's circle, the green dot and the controls, drawn over the scheme in the same
+        // pass
+        let srgb = self.backdrop.srgb();
+        let mut shapes = toggle::triangles(
             overlay::circle(self.scale),
-            overlay,
+            Dot::Red,
+            chrome.overlay,
             self.scale,
             size,
-            self.backdrop.srgb(),
+            srgb,
         );
-        self.backdrop.prepare(device, queue, &circle);
+        shapes.extend(toggle::triangles(
+            controls::green(self.scale),
+            Dot::Green,
+            chrome.controls,
+            self.scale,
+            size,
+            srgb,
+        ));
+        shapes.extend(caption::triangles(&chrome, size, self.scale, srgb));
+        self.backdrop.prepare(device, queue, &shapes);
         let mut cache = std::mem::take(&mut self.prepared);
         let changed = cache.frame(view, size, self.scale, || {
             self.prepare(device, queue, size, view)
@@ -458,7 +478,7 @@ impl Painter {
             label: Some("liminal-xiu frame"),
         });
         {
-            // the background pass: cleared, the scheme drawn on it, then the overlay's circle
+            // the background pass: cleared, the scheme drawn on it, then the dots and the controls
             let (r, g, b) = BACKGROUND;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("the background"),

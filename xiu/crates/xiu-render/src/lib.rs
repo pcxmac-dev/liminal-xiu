@@ -16,6 +16,7 @@
 use std::fmt;
 
 use xiu_core::RenderBackend;
+use xiu_core::controls::Chrome;
 use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
 use xiu_core::grid::{CellSize, Margins, fit_surface};
 use xiu_core::shell::View;
@@ -23,6 +24,7 @@ use xiu_core::shell::View;
 pub mod backdrop;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
+pub mod caption;
 pub mod fonts;
 pub mod glyphs;
 pub mod paint;
@@ -399,13 +401,14 @@ impl Renderer {
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
     /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
-    /// corner the overlay's circle, red when `overlay` (the shell's text shown), else grey.
-    pub fn render(&mut self, view: &View, animation: Option<f64>, overlay: bool) -> FrameOutcome {
+    /// corner the overlay's circle and the green dot, in the upper-right one the window's controls,
+    /// as `chrome` has them (`xiu_core::controls`).
+    pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
             view,
             animation,
-            overlay,
+            chrome,
         })
     }
 
@@ -414,7 +417,7 @@ impl Renderer {
         frame: wgpu::SurfaceTexture,
         view: &View,
         animation: Option<f64>,
-        overlay: bool,
+        chrome: Chrome,
     ) {
         let target = frame
             .texture
@@ -427,7 +430,7 @@ impl Renderer {
             size,
             view,
             animation,
-            overlay,
+            chrome,
         );
         self.queue.present(frame);
     }
@@ -438,7 +441,7 @@ struct WgpuSurface<'a> {
     renderer: &'a mut Renderer,
     view: &'a View,
     animation: Option<f64>,
-    overlay: bool,
+    chrome: Chrome,
 }
 
 impl FrameSurface for WgpuSurface<'_> {
@@ -463,7 +466,7 @@ impl FrameSurface for WgpuSurface<'_> {
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
         self.renderer
-            .draw(texture, self.view, self.animation, self.overlay);
+            .draw(texture, self.view, self.animation, self.chrome);
     }
 }
 

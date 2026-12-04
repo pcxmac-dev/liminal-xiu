@@ -1,6 +1,8 @@
 //! The overlay's circle (0.22.4, [`xiu_core::overlay`]), drawn as macOS draws a window's red
 //! close button: a disc with a slightly darker rim, red while the shell's text is shown and grey
-//! while it is hidden, with no glyph, no animation and no change under the pointer. Triangles in
+//! while it is hidden, with no glyph, no animation and no change under the pointer. The green dot
+//! beside it (0.22.7, [`xiu_core::controls`]) is drawn the same way, as macOS's green button:
+//! green while the window's controls are shown, the same grey while they are hidden. Triangles in
 //! the backdrop's own vertex format (clip-space place, then RGBA), in its pass, after the moving
 //! lines. Its edge is anti-aliased by its geometry: a band one pixel wide whose alpha falls to 0
 //! across it, so no multisampling is needed.
@@ -18,16 +20,35 @@ pub const ON_RIM: (u8, u8, u8) = (0xE0, 0x44, 0x3E);
 pub const OFF_FILL: (u8, u8, u8) = (0xD0, 0xD0, 0xD0);
 /// Its rim, #B8B8B8.
 pub const OFF_RIM: (u8, u8, u8) = (0xB8, 0xB8, 0xB8);
+/// The green dot's fill while the controls are shown: macOS's green (zoom) button, #28C840.
+pub const GREEN_FILL: (u8, u8, u8) = (0x28, 0xC8, 0x40);
+/// Its rim, #1AAB29.
+pub const GREEN_RIM: (u8, u8, u8) = (0x1A, 0xAB, 0x29);
+
+/// Which of the two dots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    /// The shell's text.
+    Red,
+    /// The window's controls.
+    Green,
+}
 
 /// The rim's width at scale 1, in pixels (logical pixels).
 pub const RIM_PX: f64 = 1.0;
 
 /// The colours, fill then rim, for the overlay `shown` or not.
 pub fn colours(shown: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
-    if shown {
-        (ON_FILL, ON_RIM)
-    } else {
-        (OFF_FILL, OFF_RIM)
+    dot_colours(Dot::Red, shown)
+}
+
+/// The colours, fill then rim, of `dot` while what it shows is `on` or not: red or green, and the
+/// same grey for either when off.
+pub fn dot_colours(dot: Dot, on: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
+    match (dot, on) {
+        (Dot::Red, true) => (ON_FILL, ON_RIM),
+        (Dot::Green, true) => (GREEN_FILL, GREEN_RIM),
+        (_, false) => (OFF_FILL, OFF_RIM),
     }
 }
 
@@ -68,11 +89,13 @@ pub fn profile(r: f64, scale: f64) -> Vec<(f64, Tone, f64)> {
     out
 }
 
-/// The circle's triangles on a surface of `size`: red when the overlay is `shown`, grey when not;
-/// at `scale` (the rim's width). On an sRGB target the colours are given in linear light.
+/// A dot's triangles on a surface of `size`: its colour when what it shows is `on` (the red
+/// circle: the overlay shown; the green dot: the controls), grey when not; at `scale` (the rim's
+/// width). On an sRGB target the colours are given in linear light.
 pub fn triangles(
     circle: Circle,
-    shown: bool,
+    dot: Dot,
+    on: bool,
     scale: f64,
     size: (u32, u32),
     srgb: bool,
@@ -85,7 +108,7 @@ pub fn triangles(
         if srgb { linear(c) } else { c }
     };
     let rgb = |(r, g, b): (u8, u8, u8)| [channel(r), channel(g), channel(b)];
-    let (fill, rim) = colours(shown);
+    let (fill, rim) = dot_colours(dot, on);
     let (fill, rim) = (rgb(fill), rgb(rim));
     let tone = |t: Tone| if t == Tone::Fill { fill } else { rim };
     let n = segments(circle.r);
@@ -154,13 +177,43 @@ mod tests {
     }
 
     #[test]
+    fn the_green_dot_is_macos_s_green_and_the_same_grey_when_off() {
+        assert_eq!(
+            dot_colours(Dot::Green, true),
+            ((0x28, 0xC8, 0x40), (0x1A, 0xAB, 0x29))
+        );
+        assert_eq!(dot_colours(Dot::Green, false), colours(false));
+        assert_eq!(dot_colours(Dot::Red, true), colours(true));
+        // drawn: its fill at its centre, 30,14 at scale 1, and nothing past its edge
+        for scale in [1.0, 1.25, 2.0] {
+            let g = xiu_core::controls::green(scale);
+            for on in [true, false] {
+                let (fill, rim) = dot_colours(Dot::Green, on);
+                let pts = points(
+                    &triangles(g, Dot::Green, on, scale, (800, 600), false),
+                    (800, 600),
+                );
+                assert!(pts.iter().any(|p| (p.0 - 30.0 * scale).abs() < 1e-3
+                    && (p.1 - 14.0 * scale).abs() < 1e-3
+                    && p.2 == fill
+                    && p.3 == 1.0));
+                for (x, y, rgb, _) in &pts {
+                    let d = ((x - g.x).powi(2) + (y - g.y).powi(2)).sqrt();
+                    assert!(d <= g.r + 0.5 + 1e-3, "{scale}");
+                    assert!(*rgb == fill || *rgb == rim, "{scale} {on}: {rgb:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_disc_is_filled_to_its_rim_and_fades_out_across_one_pixel_at_its_edge() {
         for scale in [1.0, 1.5, 2.0] {
             let c = circle(scale);
             let size = (800, 600);
             for shown in [true, false] {
                 let (fill, rim) = colours(shown);
-                let v = triangles(c, shown, scale, size, false);
+                let v = triangles(c, Dot::Red, shown, scale, size, false);
                 assert_eq!(v.len() % (3 * VERTEX_FLOATS), 0);
                 let pts = points(&v, size);
                 // the centre is drawn, opaque, in the fill
@@ -229,8 +282,8 @@ mod tests {
         assert!(segments(18.0) > segments(6.0));
         assert_eq!(segments(10_000.0), 256);
         let c = circle(1.0);
-        let plain = triangles(c, true, 1.0, (100, 100), false);
-        let srgb = triangles(c, true, 1.0, (100, 100), true);
+        let plain = triangles(c, Dot::Red, true, 1.0, (100, 100), false);
+        let srgb = triangles(c, Dot::Red, true, 1.0, (100, 100), true);
         assert!(srgb[3] < plain[3]);
         assert_eq!(srgb[5], plain[5], "alpha is not converted");
     }

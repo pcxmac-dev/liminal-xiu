@@ -1,9 +1,11 @@
-//! What the window asks of the OS beyond winit: the OS's frame at a monitor's DPI, and keeping
-//! the window off the screen while it is shown to the OS (Windows' DWM cloak). Elsewhere neither
-//! is there: the frame is scaled from the one measured, and the window stays hidden instead.
+//! What the window asks of the OS beyond winit: the OS's frame at a monitor's DPI, keeping the
+//! window off the screen while it is shown to the OS (Windows' DWM cloak), and what a double click
+//! is (0.22.7). Elsewhere the first two are not there: the frame is scaled from the one measured,
+//! and the window stays hidden instead; a double click is Windows' default.
 
 use winit::window::Window;
 use xiu_core::Frame;
+use xiu_core::controls::DoubleClick;
 
 #[cfg(windows)]
 fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
@@ -137,4 +139,36 @@ pub fn process_cpu_time() -> Option<std::time::Duration> {
 #[cfg(not(windows))]
 pub fn process_cpu_time() -> Option<std::time::Duration> {
     None
+}
+
+/// What a double click is on this computer (0.22.7, the top strip): Windows' own setting
+/// (GetDoubleClickTime, and SM_CXDOUBLECLK at 96 DPI, logical pixels); Xiu's defaults when it
+/// cannot be read.
+#[cfg(windows)]
+pub fn double_click() -> DoubleClick {
+    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXDOUBLECLK;
+
+    let mut d = DoubleClick::default();
+    // SAFETY: both read a system setting and take no pointer.
+    let (ms, px) = unsafe {
+        (
+            GetDoubleClickTime(),
+            GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
+        )
+    };
+    if ms > 0 {
+        d.ms = f64::from(ms);
+    }
+    if px > 0 {
+        d.px = f64::from(px);
+    }
+    d
+}
+
+/// Xiu's defaults elsewhere (Windows' own).
+#[cfg(not(windows))]
+pub fn double_click() -> DoubleClick {
+    DoubleClick::default()
 }

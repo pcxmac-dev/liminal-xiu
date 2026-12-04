@@ -1,10 +1,12 @@
-//! The keyboard, an input method, the wheel and the pointer, as the shell and the overlay's circle
-//! take them: the same natively and in a browser (winit gives both the same events).
+//! The keyboard, an input method, the wheel and the pointer, as the shell, the overlay's circle and
+//! the window's controls take them: the same natively and in a browser (winit gives both the same
+//! events).
 
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, Window};
-use xiu_core::overlay::{self, Outcome, Toggle};
+use winit::window::{CursorIcon, ResizeDirection, Window};
+use xiu_core::controls::{Cursor, Edge, Outcome, Pointer};
+use xiu_core::overlay;
 use xiu_core::shell::{Effect, Key, Shell};
 
 /// How many rows one notch of the wheel scrolls.
@@ -88,27 +90,28 @@ pub fn is_overlay_shortcut(
     )
 }
 
-/// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the
-/// overlay's circle; none for an event that is not the pointer's. Positions are in physical
-/// pixels, natively and in a browser.
-pub fn pointer(toggle: &mut Toggle, event: &WindowEvent) -> Option<Outcome> {
+/// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the dots,
+/// the window's controls, its top strip and its border (`xiu_core::controls`), `now` milliseconds
+/// into the window's clock (for a double click); none for an event that is not the pointer's.
+/// Positions are in physical pixels, natively and in a browser.
+pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome> {
     let outcome = match event {
-        WindowEvent::CursorMoved { position, .. } => toggle.moved(position.x, position.y),
-        WindowEvent::CursorLeft { .. } => toggle.left(),
+        WindowEvent::CursorMoved { position, .. } => p.moved(position.x, position.y),
+        WindowEvent::CursorLeft { .. } => p.left(),
         WindowEvent::MouseInput {
             state,
             button: MouseButton::Left,
             ..
         } => match state {
-            ElementState::Pressed => toggle.pressed(),
-            ElementState::Released => toggle.released(),
+            ElementState::Pressed => p.pressed(now),
+            ElementState::Released => p.released(),
         },
         WindowEvent::Touch(t) => {
             let (x, y) = (t.location.x, t.location.y);
             match t.phase {
-                TouchPhase::Started => toggle.touch_started(t.id, x, y),
-                TouchPhase::Ended => toggle.touch_ended(t.id, x, y),
-                TouchPhase::Cancelled => toggle.touch_cancelled(t.id),
+                TouchPhase::Started => p.touch_started(t.id, x, y),
+                TouchPhase::Ended => p.touch_ended(t.id, x, y),
+                TouchPhase::Cancelled => p.touch_cancelled(t.id),
                 TouchPhase::Moved => Outcome::default(),
             }
         }
@@ -117,15 +120,39 @@ pub fn pointer(toggle: &mut Toggle, event: &WindowEvent) -> Option<Outcome> {
     Some(outcome)
 }
 
-/// The pointer's look over the circle: the hand while over it, the default elsewhere (natively
-/// winit's cursor; in a browser winit sets the canvas's CSS cursor).
-pub fn show_hover(window: &Window, outcome: Outcome) {
-    if let Some(over) = outcome.hover {
-        window.set_cursor(if over {
-            CursorIcon::Pointer
-        } else {
-            CursorIcon::Default
-        });
+/// winit's cursor for the pointer's look: the hand over the dots, the OS's sizing arrows on the
+/// border, the arrow elsewhere (the buttons too, as Windows' caption buttons).
+pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
+    match cursor {
+        Cursor::Default => CursorIcon::Default,
+        Cursor::Hand => CursorIcon::Pointer,
+        Cursor::Resize(Edge::North | Edge::South) => CursorIcon::NsResize,
+        Cursor::Resize(Edge::East | Edge::West) => CursorIcon::EwResize,
+        Cursor::Resize(Edge::NorthWest | Edge::SouthEast) => CursorIcon::NwseResize,
+        Cursor::Resize(Edge::NorthEast | Edge::SouthWest) => CursorIcon::NeswResize,
+    }
+}
+
+/// The pointer's look, set when it changed (natively winit's cursor; in a browser winit sets the
+/// canvas's CSS cursor).
+pub fn show_cursor(window: &Window, outcome: Outcome) {
+    if let Some(cursor) = outcome.cursor {
+        window.set_cursor(cursor_icon(cursor));
+    }
+}
+
+/// winit's direction for an edge the window is resized from.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn direction(edge: Edge) -> ResizeDirection {
+    match edge {
+        Edge::North => ResizeDirection::North,
+        Edge::South => ResizeDirection::South,
+        Edge::East => ResizeDirection::East,
+        Edge::West => ResizeDirection::West,
+        Edge::NorthEast => ResizeDirection::NorthEast,
+        Edge::NorthWest => ResizeDirection::NorthWest,
+        Edge::SouthEast => ResizeDirection::SouthEast,
+        Edge::SouthWest => ResizeDirection::SouthWest,
     }
 }
 
@@ -212,6 +239,7 @@ mod tests {
     }
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Force, Touch};
+    use xiu_core::controls::{Action, DoubleClick, Host, Layout};
     use xiu_core::shell::{Platform, ShellInfo};
 
     #[test]
@@ -289,19 +317,29 @@ mod tests {
         })
     }
 
+    fn native(scale: f64) -> Pointer {
+        let mut layout = Layout::new(Host::Native);
+        layout.size = (
+            (1280.0 * scale).round() as u32,
+            (720.0 * scale).round() as u32,
+        );
+        layout.scale = scale;
+        Pointer::new(layout, DoubleClick::default())
+    }
+
     #[test]
     fn a_left_click_on_the_circle_toggles_the_overlay_and_a_click_elsewhere_does_not() {
         for scale in [1.0, 1.5, 2.0] {
             let c = overlay::circle(scale);
             let mut s = shell();
-            let mut t = Toggle::new(scale);
-            let click = |s: &mut Shell, t: &mut Toggle, x: f64, y: f64, b: MouseButton| {
-                pointer(t, &moved(x, y));
-                pointer(t, &button(ElementState::Pressed, b));
+            let mut t = native(scale);
+            let click = |s: &mut Shell, t: &mut Pointer, x: f64, y: f64, b: MouseButton| {
+                pointer(t, &moved(x, y), 0.0);
+                pointer(t, &button(ElementState::Pressed, b), 0.0);
                 // a button other than the main one is not the circle's at all
-                let up = pointer(t, &button(ElementState::Released, b));
+                let up = pointer(t, &button(ElementState::Released, b), 0.0);
                 assert_eq!(up.is_some(), b == MouseButton::Left);
-                if up.is_some_and(|o| o.toggle) {
+                if up.is_some_and(|o| o.action == Some(Action::ToggleOverlay)) {
                     s.toggle_overlay();
                 }
             };
@@ -323,24 +361,98 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_on_the_circle_toggles_it_and_the_hover_is_reported_once() {
-        let mut t = Toggle::new(2.0);
-        let c = t.circle();
-        assert!(pointer(&mut t, &touch(TouchPhase::Started, 4, c.x, c.y)).is_some());
+    fn a_tap_on_the_circle_toggles_it_and_the_cursor_is_reported_once() {
+        let mut t = native(2.0);
+        let c = overlay::circle(2.0);
+        assert!(pointer(&mut t, &touch(TouchPhase::Started, 4, c.x, c.y), 0.0).is_some());
         assert!(t.held());
-        pointer(&mut t, &touch(TouchPhase::Moved, 4, c.x + 2.0, c.y));
-        assert!(
-            pointer(&mut t, &touch(TouchPhase::Ended, 4, c.x + 2.0, c.y))
+        pointer(&mut t, &touch(TouchPhase::Moved, 4, c.x + 2.0, c.y), 0.0);
+        assert_eq!(
+            pointer(&mut t, &touch(TouchPhase::Ended, 4, c.x + 2.0, c.y), 0.0)
                 .unwrap()
-                .toggle
+                .action,
+            Some(Action::ToggleOverlay)
         );
-        assert_eq!(pointer(&mut t, &moved(c.x, c.y)).unwrap().hover, Some(true));
-        assert_eq!(pointer(&mut t, &moved(c.x, c.y + 1.0)).unwrap().hover, None);
+        assert_eq!(
+            pointer(&mut t, &moved(c.x, c.y), 0.0).unwrap().cursor,
+            Some(Cursor::Hand)
+        );
+        assert_eq!(
+            pointer(&mut t, &moved(c.x, c.y + 1.0), 0.0).unwrap().cursor,
+            None
+        );
         let left = WindowEvent::CursorLeft {
             device_id: device(),
         };
-        assert_eq!(pointer(&mut t, &left).unwrap().hover, Some(false));
-        assert_eq!(pointer(&mut t, &WindowEvent::Focused(true)), None);
+        assert_eq!(
+            pointer(&mut t, &left, 0.0).unwrap().cursor,
+            Some(Cursor::Default)
+        );
+        assert_eq!(pointer(&mut t, &WindowEvent::Focused(true), 0.0), None);
+    }
+
+    #[test]
+    fn the_green_dot_then_close_closes_and_a_double_click_on_the_strip_maximises() {
+        let mut t = native(1.0);
+        let at = |x: f64, y: f64| moved(x, y);
+        let press = button(ElementState::Pressed, MouseButton::Left);
+        let release = button(ElementState::Released, MouseButton::Left);
+        pointer(&mut t, &at(30.0, 14.0), 0.0);
+        pointer(&mut t, &press, 0.0);
+        let up = pointer(&mut t, &release, 10.0).unwrap();
+        assert_eq!(up.action, Some(Action::ToggleControls));
+        pointer(&mut t, &at(1257.0, 16.0), 20.0);
+        pointer(&mut t, &press, 30.0);
+        assert_eq!(
+            pointer(&mut t, &release, 40.0).unwrap().action,
+            Some(Action::Close)
+        );
+        // the strip: the window's clock decides the double click
+        pointer(&mut t, &at(600.0, 10.0), 50.0);
+        assert_eq!(
+            pointer(&mut t, &press, 1000.0).unwrap().action,
+            Some(Action::Drag)
+        );
+        pointer(&mut t, &release, 1050.0);
+        assert_eq!(
+            pointer(&mut t, &press, 1300.0).unwrap().action,
+            Some(Action::MaximiseRestore)
+        );
+    }
+
+    #[test]
+    fn each_cursor_and_edge_is_winit_s_own() {
+        assert_eq!(cursor_icon(Cursor::Default), CursorIcon::Default);
+        assert_eq!(cursor_icon(Cursor::Hand), CursorIcon::Pointer);
+        for (edge, icon, dir) in [
+            (Edge::North, CursorIcon::NsResize, ResizeDirection::North),
+            (Edge::South, CursorIcon::NsResize, ResizeDirection::South),
+            (Edge::East, CursorIcon::EwResize, ResizeDirection::East),
+            (Edge::West, CursorIcon::EwResize, ResizeDirection::West),
+            (
+                Edge::NorthWest,
+                CursorIcon::NwseResize,
+                ResizeDirection::NorthWest,
+            ),
+            (
+                Edge::SouthEast,
+                CursorIcon::NwseResize,
+                ResizeDirection::SouthEast,
+            ),
+            (
+                Edge::NorthEast,
+                CursorIcon::NeswResize,
+                ResizeDirection::NorthEast,
+            ),
+            (
+                Edge::SouthWest,
+                CursorIcon::NeswResize,
+                ResizeDirection::SouthWest,
+            ),
+        ] {
+            assert_eq!(cursor_icon(Cursor::Resize(edge)), icon, "{edge:?}");
+            assert_eq!(direction(edge), dir, "{edge:?}");
+        }
     }
 
     /// A shell with its text shown, as after a click on the circle (it starts hidden).

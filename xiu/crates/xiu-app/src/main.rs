@@ -132,3 +132,65 @@ mod web_input_source {
         }
     }
 }
+
+/// window.rs and web.rs need a window, and the repo opens none in a test: how they act on the
+/// pointer's actions (0.22.7, `xiu_core::controls`) is pinned here by their source, as
+/// `web_input_source` pins the textarea's listeners. Natively the window has no OS decorations and
+/// is never smaller than the controls need; each action does what its button says (close the way
+/// the OS's close request goes); in a browser maximise switches full screen and nothing else acts.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod controls_source {
+    const WINDOW: &str = include_str!("window.rs");
+    const WEB: &str = include_str!("web.rs");
+
+    /// The source with its line breaks and indentation folded to single spaces.
+    fn flat(source: &str) -> String {
+        source.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn the_window_is_undecorated_and_each_action_does_what_its_button_says() {
+        let w = flat(WINDOW);
+        for pinned in [
+            ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
+            "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
+            "Action::Minimise => window.set_minimized(true),",
+            "let maximised = os::is_maximised(&window);",
+            "window.set_maximized(!maximised);",
+            "Action::Close => { log::info!(\"the close button: closing\"); self.close(event_loop); }",
+            "WindowEvent::CloseRequested => { log::debug!(\"close requested\"); self.close(event_loop); }",
+            "Action::Drag => { if let Err(e) = window.drag_window() {",
+            "Action::Resize(edge) => { if let Err(e) = window.drag_resize_window(direction(edge)) {",
+            "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
+            "let restore = self.pointer.set_restore(os::is_maximised(&window));",
+            "pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),",
+            "if !decorated { return Frame::default(); }",
+        ] {
+            assert!(w.contains(pinned), "window.rs: {pinned}");
+        }
+    }
+
+    #[test]
+    fn in_a_browser_maximise_switches_full_screen_and_nothing_else_acts() {
+        let w = flat(WEB);
+        for pinned in [
+            "pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),",
+            "Some(Action::ToggleOverlay) => self.toggle_overlay(),",
+            "let full = window.fullscreen().is_some();",
+            "window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));",
+            "Some(other) => log::debug!(\"{other:?}: not in a browser\"),",
+            "let restore = self.pointer.set_restore(window.fullscreen().is_some());",
+            "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
+        ] {
+            assert!(w.contains(pinned), "web.rs: {pinned}");
+        }
+        for never in [
+            "set_minimized",
+            "drag_window",
+            "drag_resize_window",
+            "close(",
+        ] {
+            assert!(!w.contains(never), "web.rs: {never}");
+        }
+    }
+}

@@ -16,6 +16,12 @@
 //! nothing typed reaches the shell, and the textarea is read-only, so it holds no text and no
 //! on-screen keyboard opens for it. The page's state is not kept (a reload starts hidden again).
 //!
+//! Beside it the green dot shows or hides the window's controls (`xiu_core::controls`, 0.22.7),
+//! drawn as natively in the canvas's top-right corner: maximise switches the page to full screen
+//! and back (winit's fullscreen, no JavaScript of Xiu's own), its glyph restore's while full
+//! screen; minimise and close are drawn disabled and do nothing, as a page cannot do either. The
+//! controls start hidden.
+//!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
 
@@ -30,18 +36,19 @@ use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 use xiu_core::RenderBackend;
 use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
+use xiu_core::controls::{Action, DoubleClick, Host, Layout, Outcome, Pointer};
 use xiu_core::frame::{FrameOutcome, Misses, Next};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
-use xiu_core::overlay::{self, Follow, Toggle};
+use xiu_core::overlay::{self, Follow};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
 
-use crate::input::{Wheel, ime, is_overlay_shortcut, pointer, shell_key, show_hover};
+use crate::input::{Wheel, ime, is_overlay_shortcut, pointer, shell_key, show_cursor};
 use crate::web_input::{self, Queue};
 
 /// The id of the page's canvas (index.html).
@@ -105,8 +112,9 @@ struct WebXiu {
     /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
     input: Option<HtmlTextAreaElement>,
     placed: Option<(i64, i64, i64)>,
-    /// The overlay's circle: the pointer over it, a press or a touch that began on it.
-    toggle: Toggle,
+    /// The dots and the controls: the pointer over them, a press or a touch that began on one,
+    /// whether the controls are shown, whether the page is full screen.
+    pointer: Pointer,
     /// The textarea, writable while the shell's text is shown and read-only while it is hidden.
     writable: Follow,
 }
@@ -130,7 +138,7 @@ impl WebXiu {
             queue: Rc::new(RefCell::new(Vec::new())),
             input: None,
             placed: None,
-            toggle: Toggle::new(1.0),
+            pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),
             writable: Follow::new(overlay::SHOWN_AT_START),
         }
     }
@@ -164,7 +172,7 @@ impl WebXiu {
             let _ = canvas.focus();
         }
         let scale = window.scale_factor();
-        self.toggle.set_scale(scale);
+        self.pointer.set_scale(scale);
         let size = window.inner_size();
         let size = if size.width > 0 && size.height > 0 {
             (size.width, size.height)
@@ -173,6 +181,7 @@ impl WebXiu {
             let at = |css: i32| ((f64::from(css.max(1))) * scale).round() as u32;
             (at(canvas.client_width()), at(canvas.client_height()))
         };
+        self.pointer.set_size(size);
         let (order, slot, waker) = (self.order.clone(), self.starting.clone(), window.clone());
         wasm_bindgen_futures::spawn_local(async move {
             let started = Renderer::start_web(canvas, size, &order, scale).await;
@@ -246,6 +255,12 @@ impl WebXiu {
             return;
         }
         renderer.resize((size.width, size.height));
+        // the controls follow the canvas's corner, and the page in or out of full screen (also
+        // left by Esc, or by the browser)
+        let mut moved = self.pointer.set_size((size.width, size.height));
+        let restore = self.pointer.set_restore(window.fullscreen().is_some());
+        moved.cursor = restore.cursor.or(moved.cursor);
+        show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
         web_input::take(&self.queue, shell);
@@ -272,7 +287,7 @@ impl WebXiu {
         let animation = shell
             .animation()
             .then(|| (now_ms() - self.started).max(0.0) / 1000.0);
-        let outcome = renderer.render(&view, animation, overlay);
+        let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));
         log::debug!("a frame at {}x{}: {outcome:?}", size.width, size.height);
         if !self.presented && outcome == FrameOutcome::Presented {
             self.presented = true;
@@ -312,6 +327,46 @@ impl WebXiu {
         });
     }
 
+    /// Acts on what the pointer did to the dots or the controls: the cursor, a frame when the chrome
+    /// looks different, and the action. Maximise switches full screen on or off; minimise and
+    /// close are disabled in a browser, and a page is never moved or resized by its strip or its
+    /// edges, so those never come.
+    fn act(&mut self, outcome: Outcome) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        show_cursor(&window, outcome);
+        if outcome.redraw {
+            self.after(Effect::Redraw);
+        }
+        match outcome.action {
+            None => {}
+            Some(Action::ToggleOverlay) => self.toggle_overlay(),
+            Some(Action::ToggleControls) => {
+                let shown = self.pointer.controls();
+                log::info!(
+                    "the controls are {}",
+                    if shown { "shown" } else { "hidden" }
+                );
+                self.after(Effect::Redraw);
+            }
+            Some(Action::MaximiseRestore) => {
+                let full = window.fullscreen().is_some();
+                log::info!(
+                    "{}",
+                    if full {
+                        "leaving full screen"
+                    } else {
+                        "full screen"
+                    }
+                );
+                window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+                self.after(Effect::Redraw);
+            }
+            Some(other) => log::debug!("{other:?}: not in a browser"),
+        }
+    }
+
     fn after(&mut self, effect: Effect) {
         if effect != Effect::None
             && let Some(window) = &self.window
@@ -343,22 +398,21 @@ impl ApplicationHandler for WebXiu {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);
                 }
-                self.toggle.set_scale(scale_factor);
+                let outcome = self.pointer.set_scale(scale_factor);
+                if let Some(window) = &self.window {
+                    show_cursor(window, outcome);
+                }
                 self.after(Effect::Redraw);
             }
             WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorLeft { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::Touch(_) => {
-                let Some(outcome) = pointer(&mut self.toggle, &event) else {
+                let now = now_ms() - self.started;
+                let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
                     return;
                 };
-                if let Some(window) = &self.window {
-                    show_hover(window, outcome);
-                }
-                if outcome.toggle {
-                    self.toggle_overlay();
-                }
+                self.act(outcome);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {

@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use crate::controls::Button;
+
 /// The snapshot's size when `--size` is not given.
 pub const SNAPSHOT_SIZE: (u32, u32) = (960, 540);
 /// The largest side a snapshot may have.
@@ -42,6 +44,22 @@ pub struct Snapshot {
     /// `--bench SECONDS`: after the picture, frames drawn for this long at 60 a second, and
     /// what they cost printed.
     pub bench: Option<f64>,
+    /// The green dot and the window's controls (0.22.7): hidden, as Xiu starts, unless
+    /// `--controls` shows them.
+    pub controls: SnapshotControls,
+}
+
+/// The controls in a snapshot (0.22.7): shown (`--controls`, as after a click on the green dot),
+/// the pointer over one (`--hover NAME`) or pressed on one (`--press NAME`), the window maximised
+/// (`--maximised`: the restore glyph), and drawn as in a browser (`--as-browser`: minimise and
+/// close disabled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotControls {
+    pub shown: bool,
+    pub hover: Option<Button>,
+    pub pressed: Option<Button>,
+    pub maximised: bool,
+    pub browser: bool,
 }
 
 /// The line `--version` prints.
@@ -61,12 +79,17 @@ Usage:
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
                             [--overlay] [--type TEXT]...
+                            [--controls [--hover B] [--press B] [--maximised] [--as-browser]]
                              draw the shell off-screen, without a window, with the same renderer,
                              and write it to FILE.png ({w}x{h} at scale 1 unless said): as Xiu
                              starts, its text hidden (the grey circle), unless --overlay shows it
                              (the red circle); each --type is then typed at the prompt and Enter
                              pressed after it (nothing reaches a hidden shell); the animation
-                             behind the text as it is T seconds in ({t} unless said)
+                             behind the text as it is T seconds in ({t} unless said);
+                             --controls shows the window's controls (the green dot), --hover or
+                             --press B (minimise, maximise or close) draws one under the pointer
+                             or pressed, --maximised the restore glyph, --as-browser minimise and
+                             close disabled as in a browser
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second: drawn with --overlay), and print
@@ -75,7 +98,9 @@ Usage:
 The shell's commands: help, clear, echo, backend, version, whoami, scheme, mystify, overlay, exit.
 The red circle in the upper-left corner hides the shell's text and the grey one shows it (click
 or tap it, or press Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed
-reaches the shell.
+reaches the shell. The dot beside it shows the window's controls (minimise, maximise, close) in the
+top-right corner when green and hides them when grey; Xiu starts with them hidden. The window is
+moved by its top strip and resized from its edges.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -116,14 +141,24 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut overlay = false;
     let mut time = SNAPSHOT_TIME;
     let mut bench = None;
+    let mut controls = SnapshotControls::default();
+    let mut needs_controls = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        if flag == "--no-animation" || flag == "--overlay" {
-            if flag == "--overlay" {
-                overlay = true;
-            } else {
-                animation = false;
+        // the flags that take no value
+        let mut alone = true;
+        match flag {
+            "--no-animation" => animation = false,
+            "--overlay" => overlay = true,
+            "--controls" => controls.shown = true,
+            "--maximised" | "--maximized" => controls.maximised = true,
+            "--as-browser" => controls.browser = true,
+            _ => alone = false,
+        }
+        if alone {
+            if matches!(flag, "--maximised" | "--maximized" | "--as-browser") {
+                needs_controls.get_or_insert(flag);
             }
             i += 1;
             continue;
@@ -140,13 +175,30 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
             "--type" => typed.push(value()?),
             "--time" => time = parse_time(&value()?)?,
             "--bench" => bench = Some(parse_bench(&value()?)?),
+            "--hover" | "--press" => {
+                let text = value()?;
+                let b = Button::parse(&text)
+                    .ok_or_else(|| format!("{flag} {text:?} is not minimise, maximise or close"))?;
+                if flag == "--hover" {
+                    controls.hover = Some(b);
+                } else {
+                    controls.pressed = Some(b);
+                }
+                needs_controls.get_or_insert(flag);
+            }
             other => return Err(format!("unknown argument {other:?} (--help lists them)")),
         }
         i += 2;
     }
     let path = path.ok_or(
-        "--size, --scale, --time, --bench, --overlay and --type go with --snapshot FILE.png",
+        "--size, --scale, --time, --bench, --overlay, --type and --controls go with --snapshot \
+         FILE.png",
     )?;
+    if let Some(flag) = needs_controls
+        && !controls.shown
+    {
+        return Err(format!("{flag} goes with --controls"));
+    }
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
     }
@@ -159,6 +211,7 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         overlay,
         time,
         bench,
+        controls,
     })
 }
 
@@ -235,6 +288,7 @@ mod tests {
         assert!(help.contains("--no-animation") && help.contains("--time T"));
         assert!(help.contains("mystify") && help.contains("scheme"));
         assert!(help.contains("[--overlay]") && help.contains("Xiu starts with it hidden"));
+        assert!(help.contains("[--controls [--hover B]") && help.contains("green"));
     }
 
     #[test]
@@ -262,6 +316,7 @@ mod tests {
                 overlay: false,
                 time: SNAPSHOT_TIME,
                 bench: None,
+                controls: SnapshotControls::default(),
             }))
         );
         let c = parse(["--snapshot", "a b.png"]);
@@ -276,6 +331,7 @@ mod tests {
                 overlay: false,
                 time: SNAPSHOT_TIME,
                 bench: None,
+                controls: SnapshotControls::default(),
             }))
         );
         let c = parse(["--no-animation", "--snapshot", "b.png", "--time", "7.25"]);
@@ -308,6 +364,70 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_snapshot_draws_the_controls_shown_hovered_pressed_maximised_or_as_in_a_browser() {
+        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "a.png"]) else {
+            panic!()
+        };
+        assert_eq!(s.controls, SnapshotControls::default());
+        assert!(!s.controls.shown, "hidden, as Xiu starts");
+        let c = parse([
+            "--snapshot",
+            "a.png",
+            "--controls",
+            "--hover",
+            "close",
+            "--maximised",
+        ]);
+        let Ok(Command::Snapshot(s)) = c else {
+            panic!("{c:?}")
+        };
+        assert_eq!(
+            s.controls,
+            SnapshotControls {
+                shown: true,
+                hover: Some(Button::Close),
+                pressed: None,
+                maximised: true,
+                browser: false,
+            }
+        );
+        let c = parse([
+            "--controls",
+            "--press",
+            "Maximize",
+            "--as-browser",
+            "--snapshot",
+            "b.png",
+        ]);
+        let Ok(Command::Snapshot(s)) = c else {
+            panic!("{c:?}")
+        };
+        assert_eq!(s.controls.pressed, Some(Button::Maximise));
+        assert!(s.controls.browser && s.controls.shown && !s.controls.maximised);
+        // each of the four needs the controls shown
+        for flag in [
+            &["--hover", "minimise"][..],
+            &["--press", "close"],
+            &["--maximised"],
+            &["--as-browser"],
+        ] {
+            let mut args = vec!["--snapshot", "a.png"];
+            args.extend_from_slice(flag);
+            assert!(
+                parse(args).unwrap_err().contains("goes with --controls"),
+                "{flag:?}"
+            );
+        }
+        assert!(
+            parse(["--snapshot", "a.png", "--controls", "--hover", "restore"])
+                .unwrap_err()
+                .contains("not minimise, maximise or close")
+        );
+        assert!(parse(["--snapshot", "a.png", "--controls", "--hover"]).is_err());
+        assert!(parse(["--controls"]).unwrap_err().contains("--snapshot"));
     }
 
     #[test]

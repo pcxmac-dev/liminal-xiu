@@ -3,7 +3,10 @@
 //! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), the overlay's circle in
 //! the upper-left corner, written as a PNG. As Xiu starts, the shell's text is hidden (the grey
 //! circle, the backdrop alone, nothing typed reaching the shell) unless `--overlay` shows it (the
-//! red circle) before anything is typed; a typed `overlay off` hides it again. No
+//! red circle) before anything is typed; a typed `overlay off` hides it again. The green dot and the
+//! window's controls are hidden as Xiu starts unless `--controls` shows them, drawn with the pointer
+//! over one (`--hover`) or pressed on one (`--press`), maximised (`--maximised`: the restore glyph)
+//! or as in a browser (`--as-browser`: minimise and close disabled). No
 //! window is opened, nothing is kept (the window's place is not read or written), and nothing is
 //! shown but a line on the terminal.
 
@@ -12,7 +15,8 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
-use xiu_core::cli::Snapshot;
+use xiu_core::cli::{Snapshot, SnapshotControls};
+use xiu_core::controls::{Chrome, Host};
 use xiu_core::shell::{Effect, Key, Platform, Shell, ShellInfo};
 use xiu_render::fonts::system_glyphs;
 use xiu_render::snapshot::{Bench, Picture, snapshot};
@@ -49,6 +53,17 @@ pub fn typed_shell(
         }
     }
     shell
+}
+
+/// What a snapshot draws over the scheme: the red circle as the shell's text is `overlay` shown or
+/// not, and the green dot and the controls as the command line says.
+pub fn snapshot_chrome(overlay: bool, c: &SnapshotControls) -> Chrome {
+    let host = if c.browser {
+        Host::Browser
+    } else {
+        Host::Native
+    };
+    Chrome::new(overlay, c.shown, c.maximised, host, c.hover, c.pressed)
 }
 
 /// How often a bench types at the prompt: a character every this many frames (six a second at
@@ -98,7 +113,8 @@ pub fn run(args: &Snapshot) -> i32 {
                 platform: Platform::Native,
             };
             let shell = typed_shell(info, &args.typed, grid, args.animation, args.overlay);
-            let first = (shell.view(), shell.animation(), shell.overlay());
+            let chrome = snapshot_chrome(shell.overlay(), &args.controls);
+            let first = (shell.view(), shell.animation(), chrome);
             *kept.borrow_mut() = Some(shell);
             first
         },
@@ -262,6 +278,32 @@ mod tests {
         let said: Vec<&str> = shell.lines().map(|l| l.text.as_str()).collect();
         assert!(said.iter().any(|l| l.starts_with("* mystify ")), "{said:?}");
         assert!(said.contains(&"scheme: no scheme called nothing (scheme list lists them)"));
+    }
+
+    #[test]
+    fn the_snapshot_s_controls_are_as_the_command_line_says() {
+        use xiu_core::controls::{Button, Look};
+        let hidden = snapshot_chrome(false, &SnapshotControls::default());
+        assert_eq!(hidden, Chrome::at_start(false, Host::Native));
+        let c = SnapshotControls {
+            shown: true,
+            hover: Some(Button::Close),
+            pressed: None,
+            maximised: true,
+            browser: false,
+        };
+        let chrome = snapshot_chrome(true, &c);
+        assert!(chrome.overlay && chrome.controls && chrome.restore);
+        assert_eq!(chrome.looks, [Look::Rest, Look::Rest, Look::Hover]);
+        let web = snapshot_chrome(
+            false,
+            &SnapshotControls {
+                browser: true,
+                pressed: Some(Button::Maximise),
+                ..c
+            },
+        );
+        assert_eq!(web.looks, [Look::Disabled, Look::Pressed, Look::Disabled]);
     }
 
     #[test]

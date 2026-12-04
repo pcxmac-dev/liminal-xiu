@@ -6,10 +6,11 @@
 //!
 //! Everything here is plain Rust, the same natively and in a browser, and tested without either:
 //! where the circle is at a scale ([`circle`]), the invisible square around it that a click or a
-//! tap hits ([`Circle::hit`]), how far down the text starts so nothing is drawn under either
-//! ([`text_top_px`]), and what the pointer (a mouse, a pen, a finger) does to it ([`Toggle`]).
-//! The overlay's state, and the gate that keeps keys from the shell while it is hidden, are the
-//! shell's (`Shell::overlay`).
+//! tap hits ([`Circle::hit`]), and how far down the text starts so nothing is drawn under either
+//! ([`text_top_px`]). What the pointer (a mouse, a pen, a finger) does to it, and to the green
+//! dot beside it and the window's controls (0.22.7), is [`crate::controls`]'s. The overlay's
+//! state, and the gate that keeps keys from the shell while it is hidden, are the shell's
+//! (`Shell::overlay`).
 //!
 //! The state is per window (or page): it is not kept for the next run, and each run (a reload, a
 //! restart) starts hidden again.
@@ -34,9 +35,15 @@ pub const CENTRE_X_PX: f64 = 10.0;
 pub const CENTRE_Y_PX: f64 = 14.0;
 
 /// The side of the invisible square, centred on the circle, that a click or a tap hits, at scale
-/// 1 (clamped to the surface: from its top-left corner to 25,29). A 12 px circle is a small
-/// target; the square is a finger's.
+/// 1, clamped to the surface and, since the green dot sits 20 px to its right (0.22.7), cut at the
+/// midpoint between the two ([`SPLIT_X_PX`]): from the surface's top-left corner to 20,29. A
+/// 12 px circle is a small target; the square is a finger's.
 pub const TARGET_PX: f64 = 30.0;
+
+/// Where the red circle's target ends and the green dot's begins at scale 1 (0.22.7): halfway
+/// between their centres (10 and 30), so the two targets never overlap and a click between them
+/// goes to the nearer.
+pub const SPLIT_X_PX: f64 = 20.0;
 
 /// The space between the target's bottom edge and the text's first row at scale 1.
 pub const GAP_PX: f64 = 6.0;
@@ -53,7 +60,7 @@ pub const SHORTCUT_CODE: &str = "Backquote";
 pub const SHORTCUT_NAME: &str = "Ctrl+Shift+`";
 
 /// A scale factor as given, or 1 when it is not a positive finite number.
-fn scale_of(scale: f64) -> f64 {
+pub(crate) fn scale_of(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0.0 {
         scale
     } else {
@@ -61,36 +68,44 @@ fn scale_of(scale: f64) -> f64 {
     }
 }
 
-/// The circle, in physical pixels: its centre, its radius, and half the side of the square
-/// around it that a click or a tap hits.
+/// A circle (the red one, or the green dot beside it), in physical pixels: its centre, its
+/// radius, half the side of the square around it that a click or a tap hits, and where that
+/// square is cut on the left and on the right (the midpoint between the two dots).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circle {
     pub x: f64,
     pub y: f64,
     pub r: f64,
     pub half: f64,
+    /// The target's left edge is never left of this (the surface's edge, or the split).
+    pub min_x: f64,
+    /// The target's right edge is never right of this (the split, or none: infinity).
+    pub max_x: f64,
 }
 
 impl Circle {
-    /// The target square, clamped to the surface: (left, top, right, bottom), physical pixels.
+    /// The target square, clamped to the surface and cut at the split: (left, top, right,
+    /// bottom), physical pixels; its left and top edges are in it, its right and bottom ones are
+    /// not (as a pixel's), so the two dots' targets meet at the split without sharing a point.
     pub fn target(&self) -> (f64, f64, f64, f64) {
         (
-            (self.x - self.half).max(0.0),
+            (self.x - self.half).max(self.min_x).max(0.0),
             (self.y - self.half).max(0.0),
-            self.x + self.half,
+            (self.x + self.half).min(self.max_x),
             self.y + self.half,
         )
     }
 
-    /// Whether the point (`x`, `y`), in physical pixels, is in the target square (its edges
-    /// included); a point off the surface (a negative one) never is.
+    /// Whether the point (`x`, `y`), in physical pixels, is in the target square; a point off the
+    /// surface (a negative one) never is.
     pub fn hit(&self, x: f64, y: f64) -> bool {
         let (left, top, right, bottom) = self.target();
-        (left..=right).contains(&x) && (top..=bottom).contains(&y)
+        left <= x && x < right && top <= y && y < bottom
     }
 }
 
-/// The circle on a surface at `scale` (a monitor's scale factor, a browser's devicePixelRatio).
+/// The red circle on a surface at `scale` (a monitor's scale factor, a browser's
+/// devicePixelRatio).
 pub fn circle(scale: f64) -> Circle {
     let s = scale_of(scale);
     Circle {
@@ -98,6 +113,8 @@ pub fn circle(scale: f64) -> Circle {
         y: CENTRE_Y_PX * s,
         r: DIAMETER_PX / 2.0 * s,
         half: TARGET_PX / 2.0 * s,
+        min_x: 0.0,
+        max_x: SPLIT_X_PX * s,
     }
 }
 
@@ -112,16 +129,6 @@ pub fn text_top_px(scale: f64) -> u32 {
 /// or winit's KeyCode by the same name) with Ctrl and Shift held and neither Alt nor Meta.
 pub fn is_shortcut(code: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
     code == SHORTCUT_CODE && ctrl && shift && !alt && !meta
-}
-
-/// What the pointer did, for the window to act on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Outcome {
-    /// The overlay is to be shown or hidden (a click or a tap on the circle ended there).
-    pub toggle: bool,
-    /// The pointer came onto the circle's target (true: show the hand) or left it (false: the
-    /// default pointer); none when that did not change. The circle's drawing does not change.
-    pub hover: Option<bool>,
 }
 
 /// A gate that follows whether the overlay is shown (0.22.4): a browser's textarea read-only
@@ -150,133 +157,6 @@ impl Follow {
     }
 }
 
-/// The circle's pointer: where the mouse is, whether a press began on the circle's target, and
-/// the finger that touched it. A click toggles when the button is pressed and released on the
-/// target (a press that slides off and is released elsewhere does nothing, as with any button);
-/// a tap likewise, one finger at a time. A press elsewhere is not the circle's: the window gives
-/// the shell its focus as before.
-#[derive(Clone, Debug)]
-pub struct Toggle {
-    scale: f64,
-    /// The mouse's last place, in physical pixels; none until it moved over the surface, or
-    /// after it left.
-    at: Option<(f64, f64)>,
-    hovering: bool,
-    /// A press of the main button began on the target.
-    armed: bool,
-    /// The finger whose touch began on the target.
-    finger: Option<u64>,
-}
-
-impl Toggle {
-    pub fn new(scale: f64) -> Self {
-        Toggle {
-            scale: scale_of(scale),
-            at: None,
-            hovering: false,
-            armed: false,
-            finger: None,
-        }
-    }
-
-    /// The surface's scale changed (another monitor, a browser's zoom).
-    pub fn set_scale(&mut self, scale: f64) {
-        self.scale = scale_of(scale);
-    }
-
-    pub fn circle(&self) -> Circle {
-        circle(self.scale)
-    }
-
-    /// Whether the mouse is over the circle's target now.
-    pub fn hovering(&self) -> bool {
-        self.hovering
-    }
-
-    /// Whether a press or a finger that began on the target is held now (its release decides).
-    pub fn held(&self) -> bool {
-        self.armed || self.finger.is_some()
-    }
-
-    fn on_target(&self, (x, y): (f64, f64)) -> bool {
-        self.circle().hit(x, y)
-    }
-
-    fn hover_now(&mut self) -> Option<bool> {
-        let over = self.at.is_some_and(|at| self.on_target(at));
-        (over != self.hovering).then(|| {
-            self.hovering = over;
-            over
-        })
-    }
-
-    /// The mouse moved to (`x`, `y`), in physical pixels.
-    pub fn moved(&mut self, x: f64, y: f64) -> Outcome {
-        self.at = Some((x, y));
-        Outcome {
-            hover: self.hover_now(),
-            ..Outcome::default()
-        }
-    }
-
-    /// The mouse left the surface: a press that began on the target is given up.
-    pub fn left(&mut self) -> Outcome {
-        self.at = None;
-        self.armed = false;
-        Outcome {
-            hover: self.hover_now(),
-            ..Outcome::default()
-        }
-    }
-
-    /// The main button was pressed where the mouse is.
-    pub fn pressed(&mut self) -> Outcome {
-        self.armed = self.at.is_some_and(|at| self.on_target(at));
-        Outcome::default()
-    }
-
-    /// The main button was released where the mouse is: a press that began on the target and
-    /// ends on it toggles.
-    pub fn released(&mut self) -> Outcome {
-        let began_here = std::mem::take(&mut self.armed);
-        let ends_here = self.at.is_some_and(|at| self.on_target(at));
-        Outcome {
-            toggle: began_here && ends_here,
-            ..Outcome::default()
-        }
-    }
-
-    /// A finger touched the surface at (`x`, `y`): one that lands on the target is followed,
-    /// unless another finger is followed already.
-    pub fn touch_started(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
-        if self.finger.is_none() && self.on_target((x, y)) {
-            self.finger = Some(finger);
-        }
-        Outcome::default()
-    }
-
-    /// A finger was lifted at (`x`, `y`): the followed one lifted on the target toggles.
-    pub fn touch_ended(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
-        if self.finger != Some(finger) {
-            return Outcome::default();
-        }
-        self.finger = None;
-        Outcome {
-            toggle: self.on_target((x, y)),
-            ..Outcome::default()
-        }
-    }
-
-    /// A touch was cancelled (the system took it: a gesture, a palm): the followed finger is no
-    /// longer followed, and nothing toggles.
-    pub fn touch_cancelled(&mut self, finger: u64) -> Outcome {
-        if self.finger == Some(finger) {
-            self.finger = None;
-        }
-        Outcome::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,14 +170,17 @@ mod tests {
             assert!((c.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s}");
             assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}");
             assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}");
-            // the target: a 30 px square centred on it, clamped to the surface's corner
+            // the target: a 30 px square centred on it, clamped to the surface's corner and cut
+            // at the midpoint to the green dot (0.22.7): to 20,29
             assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s}");
             let (l, t, r, b) = c.target();
             assert_eq!((l, t), (0.0, 0.0), "{s}");
             assert!(
-                (r - 25.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
-                "{s}"
+                (r - 20.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
+                "{s}: {r},{b}"
             );
+            // the circle itself is whole inside its target
+            assert!(c.x + c.r < r && c.y + c.r < b, "{s}");
             // the text starts below the target and a 6 px gap: never under either
             let top = f64::from(text_top_px(s));
             assert!(top >= b + 5.5 * s, "{s}: {top}");
@@ -330,148 +213,17 @@ mod tests {
 
     #[test]
     fn a_point_hits_the_target_square_and_nothing_past_it() {
-        let c = circle(1.0); // centre 10,14, radius 6; the target 0,0 to 25,29
+        let c = circle(1.0); // centre 10,14, radius 6; the target 0,0 to 20,29 (its far edges out)
         assert!(c.hit(10.0, 14.0));
         assert!(c.hit(0.0, 0.0), "the surface's corner is the target's");
-        assert!(c.hit(25.0, 29.0) && c.hit(25.0, 0.0) && c.hit(0.0, 29.0));
+        assert!(c.hit(19.9, 28.9) && c.hit(19.0, 0.0) && c.hit(0.0, 28.0));
         // a square: its corner beyond the circle is still in it
-        assert!(c.hit(24.0, 28.0));
-        assert!(!c.hit(25.5, 14.0) && !c.hit(10.0, 29.5));
+        assert!(c.hit(18.0, 27.0));
+        // the split: 20 is the green dot's, as is all past it
+        assert!(!c.hit(20.0, 14.0) && !c.hit(24.0, 14.0) && !c.hit(10.0, 29.0));
         assert!(!c.hit(-0.5, 14.0) && !c.hit(10.0, -0.5), "off the surface");
-        let c2 = circle(2.0); // centre 20,28; the target to 50,58
-        assert!(c2.hit(50.0, 58.0) && !c2.hit(50.5, 28.0) && !c2.hit(20.0, 58.5));
-    }
-
-    fn toggle_at(s: f64) -> Toggle {
-        Toggle::new(s)
-    }
-
-    #[test]
-    fn a_click_on_the_target_toggles_at_every_scale_and_one_beside_it_does_not() {
-        for s in SCALES {
-            let c = circle(s);
-            let mut t = toggle_at(s);
-            // on the circle, in the target's far corner, at the surface's corner
-            for (x, y) in [(c.x, c.y), (24.5 * s, 28.5 * s), (0.0, 0.0), (c.x, 1.0)] {
-                t.moved(x, y);
-                t.pressed();
-                assert!(t.held(), "{s} {x},{y}");
-                let up = t.released();
-                assert!(up.toggle && !t.held(), "{s} {x},{y}");
-            }
-            // just past the target, on the text's first row, far away
-            for (x, y) in [
-                (25.0 * s + 1.0, c.y),
-                (c.x, 29.0 * s + 1.0),
-                (c.x, f64::from(text_top_px(s)) + 2.0),
-                (500.0 * s, 300.0 * s),
-            ] {
-                t.moved(x, y);
-                t.pressed();
-                assert!(!t.held(), "{s} {x},{y}");
-                assert_eq!(t.released(), Outcome::default(), "{s} {x},{y}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_click_at_scale_1_s_place_misses_at_scale_1_and_hits_at_2_where_the_target_is_larger() {
-        // 40,40 is past the target at scale 1 (to 25,29) and inside it at 2 (to 50,58)
-        let mut t = toggle_at(1.0);
-        t.moved(40.0, 40.0);
-        t.pressed();
-        assert!(!t.released().toggle);
-        t.set_scale(2.0);
-        t.moved(40.0, 40.0);
-        t.pressed();
-        assert!(t.released().toggle);
-    }
-
-    #[test]
-    fn a_press_that_slides_off_or_begins_elsewhere_does_not_toggle() {
-        let mut t = toggle_at(1.0);
-        t.moved(10.0, 10.0);
-        t.pressed();
-        assert!(t.held());
-        t.moved(200.0, 200.0);
-        let up = t.released();
-        assert!(
-            !up.toggle && !t.held(),
-            "the circle's press, ended elsewhere"
-        );
-        // pressed elsewhere, released on the circle
-        t.moved(200.0, 200.0);
-        t.pressed();
-        assert!(!t.held());
-        t.moved(10.0, 10.0);
-        assert_eq!(t.released(), Outcome::default());
-        // pressed on it, the mouse left the surface, came back and was released on it
-        t.pressed();
-        t.left();
-        t.moved(10.0, 10.0);
-        assert!(!t.released().toggle);
-        // a press before the mouse ever moved is nowhere
-        let mut fresh = toggle_at(1.0);
-        fresh.pressed();
-        assert!(!fresh.held() && !fresh.released().toggle);
-    }
-
-    #[test]
-    fn the_pointer_shows_the_hand_over_the_target_and_says_so_only_on_a_change() {
-        let mut t = toggle_at(1.5);
-        let c = t.circle();
-        assert_eq!(t.moved(300.0, 300.0).hover, None);
-        assert_eq!(t.moved(c.x, c.y).hover, Some(true));
-        assert!(t.hovering());
-        assert_eq!(t.moved(c.x + 1.0, c.y).hover, None);
-        // past the circle, still in the target: the hand stays
-        assert_eq!(t.moved(c.x + c.r + 2.0, c.y).hover, None);
-        assert_eq!(t.moved(c.x + c.half + 2.0, c.y).hover, Some(false));
-        t.moved(c.x, c.y);
-        assert_eq!(t.left().hover, Some(false));
-        assert_eq!(t.left().hover, None);
-        // a smaller scale moves the target away from where the mouse stays
-        t.moved(30.0, 30.0);
-        assert!(t.hovering());
-        t.set_scale(0.5);
-        assert_eq!(t.moved(30.0, 30.0).hover, Some(false));
-    }
-
-    #[test]
-    fn a_tap_toggles_on_the_target_one_finger_at_a_time() {
-        for s in SCALES {
-            let c = circle(s);
-            let mut t = toggle_at(s);
-            // past the circle's edge, in the target: a finger hits, as the mouse does
-            let (x, y) = (c.x + c.r + 4.0 * s, c.y);
-            t.touch_started(1, x, y);
-            assert!(t.held(), "{s}");
-            // a second finger on the circle is not followed: its lift does nothing
-            t.touch_started(2, c.x, c.y);
-            assert_eq!(t.touch_ended(2, c.x, c.y), Outcome::default());
-            assert!(t.held(), "{s}");
-            assert!(t.touch_ended(1, c.x, c.y).toggle, "{s}");
-            assert!(!t.held(), "{s}");
-            // a tap whose finger slid off the target
-            t.touch_started(3, c.x, c.y);
-            let off = t.touch_ended(3, 25.0 * s + 2.0, c.y);
-            assert!(!off.toggle && !t.held(), "{s}");
-            // a tap past the target
-            t.touch_started(4, 25.0 * s + 2.0, c.y);
-            assert!(!t.held(), "{s}");
-            assert!(!t.touch_ended(4, c.x, c.y).toggle, "{s}");
-        }
-    }
-
-    #[test]
-    fn a_cancelled_touch_toggles_nothing_and_frees_the_circle_for_the_next() {
-        let mut t = toggle_at(1.0);
-        t.touch_started(7, 10.0, 10.0);
-        assert_eq!(t.touch_cancelled(7), Outcome::default());
-        assert!(!t.touch_ended(7, 10.0, 10.0).toggle);
-        t.touch_started(8, 10.0, 10.0);
-        assert!(t.held());
-        assert!(t.touch_ended(8, 10.0, 10.0).toggle);
+        let c2 = circle(2.0); // centre 20,28; the target to 40,58
+        assert!(c2.hit(39.5, 57.5) && !c2.hit(40.0, 28.0) && !c2.hit(20.0, 58.0));
     }
 
     #[test]

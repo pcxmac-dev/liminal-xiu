@@ -7,19 +7,24 @@
 //! display by the surface's vsync; minimised or occluded, nothing is drawn. In the upper-left
 //! corner a circle shows or hides the shell's text (`xiu_core::overlay`, 0.22.4): clicked, tapped,
 //! or by Ctrl+Shift+`; the text is hidden at start, and while it is hidden nothing typed reaches
-//! the shell and the input method is off.
+//! the shell and the input method is off. Beside it a green dot shows or hides the window's
+//! controls (`xiu_core::controls`, 0.22.7), Windows 11's minimise, maximise (restore) and close,
+//! which Xiu draws itself: the window has no OS title bar or frame. It is moved by dragging its top
+//! strip (a double click there maximises or restores it) and resized from a border along its edges;
+//! close goes the way the OS's close request does (the place kept, a clean exit).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
+use xiu_core::controls::{self, Action, Host, Layout, Outcome, Pointer};
 use xiu_core::frame::{
     ATTEMPTS, FIRST_FRAME_TRIES, FirstFrame, FirstStep, FrameOutcome, MAX_MISSES_IN_A_ROW, Misses,
     Next, retry_due,
@@ -27,7 +32,7 @@ use xiu_core::frame::{
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
-use xiu_core::overlay::{self, Follow, Toggle};
+use xiu_core::overlay::{self, Follow};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
@@ -35,7 +40,9 @@ use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
 use xiu_render::fonts::system_glyphs;
 
-use crate::input::{Wheel, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_hover};
+use crate::input::{
+    Wheel, direction, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_cursor,
+};
 use crate::{account, monitors, notice, os};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
@@ -73,8 +80,9 @@ struct Xiu {
     started: Instant,
     /// Whether the OS says the window cannot be seen (covered, or on another desktop).
     occluded: bool,
-    /// The overlay's circle: the pointer over it, a press or a touch that began on it.
-    toggle: Toggle,
+    /// The dots, the controls, the top strip and the border: the pointer over them, a press or a
+    /// touch that began on one, whether the controls are shown.
+    pointer: Pointer,
     /// The input method, allowed while the shell's text is shown and off while it is hidden.
     ime: Follow,
 }
@@ -100,7 +108,7 @@ impl Xiu {
             animation,
             started: Instant::now(),
             occluded: false,
-            toggle: Toggle::new(1.0),
+            pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),
             ime: Follow::new(overlay::SHOWN_AT_START),
         }
     }
@@ -117,10 +125,15 @@ impl Xiu {
     /// Makes the window off the screen (hidden, and cloaked on Windows), places it at its own
     /// monitor's DPI, maximises it if it was left so, starts the renderer at that size, and puts
     /// it on the screen only once a black frame was presented: nothing flashes white or jumps.
+    /// It has no OS decorations (0.22.7): Xiu draws its own controls, and the window is no smaller
+    /// than they and the dots need.
     fn open(&mut self, event_loop: &ActiveEventLoop) {
+        let (min_w, min_h) = controls::MIN_SIZE_PX;
         let attributes = Window::default_attributes()
             .with_title(APP_TITLE)
-            .with_visible(false);
+            .with_visible(false)
+            .with_decorations(false)
+            .with_min_inner_size(LogicalSize::new(min_w, min_h));
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -141,7 +154,13 @@ impl Xiu {
             h: outer.height.saturating_sub(inner.height),
         };
         let measured_at = window.scale_factor();
+        // undecorated, the window is all client area at every DPI (winit takes the frame's styles'
+        // room back in WM_NCCALCSIZE, though the styles stay for snapping and the taskbar)
+        let decorated = window.is_decorated();
         let frame_for = |scale: f64| {
+            if !decorated {
+                return Frame::default();
+            }
             os::frame_at(&window, scale)
                 .unwrap_or_else(|| scale_frame(measured, measured_at, scale))
         };
@@ -226,7 +245,10 @@ impl Xiu {
         // typed text through the OS's input method too (CJK), its candidates shown at the cursor;
         // off while the shell's text is hidden, as it is at start
         window.set_ime_allowed(overlay::SHOWN_AT_START);
-        self.toggle.set_scale(window.scale_factor());
+        self.pointer.set_scale(window.scale_factor());
+        let inner = window.inner_size();
+        self.pointer.set_size((inner.width, inner.height));
+        self.pointer.set_restore(os::is_maximised(&window));
         self.window = Some(window);
         self.try_first_frame(event_loop);
     }
@@ -286,6 +308,55 @@ impl Xiu {
         }
     }
 
+    /// Acts on what the pointer did to the dots, the controls, the top strip or the border: the
+    /// cursor, a frame when the chrome looks different, and the action.
+    fn act(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        show_cursor(&window, outcome);
+        if outcome.redraw {
+            self.misses.rearm();
+            window.request_redraw();
+        }
+        let Some(action) = outcome.action else {
+            return;
+        };
+        log::debug!("pointer action {action:?}");
+        match action {
+            Action::ToggleOverlay => self.toggle_overlay(event_loop),
+            Action::ToggleControls => {
+                let shown = self.pointer.controls();
+                log::info!(
+                    "the controls are {}",
+                    if shown { "shown" } else { "hidden" }
+                );
+                self.misses.rearm();
+                window.request_redraw();
+            }
+            Action::Minimise => window.set_minimized(true),
+            Action::MaximiseRestore => {
+                let maximised = os::is_maximised(&window);
+                log::info!("{}", if maximised { "restoring" } else { "maximising" });
+                window.set_maximized(!maximised);
+            }
+            Action::Close => {
+                log::info!("the close button: closing");
+                self.close(event_loop);
+            }
+            Action::Drag => {
+                if let Err(e) = window.drag_window() {
+                    log::warn!("the window cannot be moved: {e}");
+                }
+            }
+            Action::Resize(edge) => {
+                if let Err(e) = window.drag_resize_window(direction(edge)) {
+                    log::warn!("the window cannot be resized: {e}");
+                }
+            }
+        }
+    }
+
     /// Acts on what a key, the input method or the wheel did to the shell.
     fn after(&mut self, event_loop: &ActiveEventLoop, effect: Effect) {
         match effect {
@@ -312,7 +383,7 @@ impl Xiu {
             return;
         };
         let overlay = self.shell.as_ref().is_none_or(Shell::overlay);
-        let outcome = renderer.render(&view, animation, overlay);
+        let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));
         match self.first.after(outcome) {
             FirstStep::Reveal => {
                 let size = window.inner_size();
@@ -366,11 +437,13 @@ impl Xiu {
         self.follow_overlay();
         self.place_ime(&view);
         let animation = self.animation_time();
-        let overlay = self.shell.as_ref().is_none_or(Shell::overlay);
+        let chrome = self
+            .pointer
+            .chrome(self.shell.as_ref().is_none_or(Shell::overlay));
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
-        let outcome = renderer.render(&view, animation, overlay);
+        let outcome = renderer.render(&view, animation, chrome);
         match self.misses.after(outcome) {
             Next::Nothing => {
                 // the animation's next frame: presenting waits for the display (vsync)
@@ -452,6 +525,14 @@ impl ApplicationHandler for Xiu {
                     let now = window.inner_size();
                     renderer.resize((now.width, now.height));
                 }
+                // the controls move with the corner; maximised, the restore glyph and no border
+                if let Some(window) = self.window.clone() {
+                    let now = window.inner_size();
+                    let mut outcome = self.pointer.set_size((now.width, now.height));
+                    let restore = self.pointer.set_restore(os::is_maximised(&window));
+                    outcome.cursor = restore.cursor.or(outcome.cursor);
+                    show_cursor(&window, outcome);
+                }
                 self.observe();
                 self.misses.rearm();
                 if self.revealed {
@@ -474,8 +555,9 @@ impl ApplicationHandler for Xiu {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);
                 }
-                self.toggle.set_scale(scale_factor);
+                let outcome = self.pointer.set_scale(scale_factor);
                 if let Some(window) = &self.window {
+                    show_cursor(window, outcome);
                     window.request_redraw();
                 }
             }
@@ -536,15 +618,11 @@ impl ApplicationHandler for Xiu {
             | WindowEvent::MouseInput { .. }
             | WindowEvent::Touch(_) => {
                 log::debug!("pointer {event:?}");
-                let Some(outcome) = pointer(&mut self.toggle, &event) else {
+                let now = self.started.elapsed().as_secs_f64() * 1000.0;
+                let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
                     return;
                 };
-                if let Some(window) = &self.window {
-                    show_hover(window, outcome);
-                }
-                if outcome.toggle {
-                    self.toggle_overlay(event_loop);
-                }
+                self.act(event_loop, outcome);
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {

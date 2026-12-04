@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use xiu_core::RenderBackend;
+use xiu_core::controls::Chrome;
 use xiu_core::grid::fit_surface;
 use xiu_core::shell::View;
 
@@ -159,8 +160,9 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// renderer of `order` that gives an adapter and a device draws the view that `view_for` makes,
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
 /// animation runs behind it (then drawn as it is `time` seconds in: the same picture each time)
-/// and whether the shell's text is shown (the overlay's circle red when shown, grey when hidden;
-/// the schemes' listeners told it, as every frame tells them, 0.22.6).
+/// and the chrome over it: whether the shell's text is shown (the overlay's circle red when shown,
+/// grey when hidden; the schemes' listeners told it, as every frame tells them, 0.22.6), the green
+/// dot and the window's controls (0.22.7).
 pub fn snapshot(
     schemes: Schemes,
     chosen: impl FnOnce() -> Option<String>,
@@ -169,7 +171,7 @@ pub fn snapshot(
     scale: f64,
     time: f64,
     glyphs: Box<dyn GlyphSource>,
-    view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, bool),
+    view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, Chrome),
     bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
 ) -> Result<Picture, StartError> {
     let mut failures = Vec::new();
@@ -196,7 +198,7 @@ pub fn snapshot(
         info.name
     );
     let mut painter = Painter::new(&device, &queue, FORMAT, glyphs, scale);
-    let (view, animated, overlay) = view_for(backend, &info.name, painter.grid((width, height)));
+    let (view, animated, chrome) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);
     // behind the text (0.22.5): the schemes' first, or the one `chosen` names now that the view
     // is made (a typed `scheme set`)
@@ -226,7 +228,7 @@ pub fn snapshot(
         (width, height),
         &view,
         animation,
-        overlay,
+        chrome,
     );
 
     let padded = padded_row(width);
@@ -307,7 +309,7 @@ pub fn snapshot(
                 (width, height),
                 &view,
                 animated.then_some(t),
-                overlay,
+                chrome,
             ) {
                 prepared += 1;
             }

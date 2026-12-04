@@ -68,7 +68,8 @@ left and 14 px from the top, 0.22.5) shows or hides the terminal overlay, the sh
 prompt, what commands printed and the cursor (0.22.4). Xiu starts with it hidden: the circle grey (#D0D0D0, rim
 #B8B8B8) over the backdrop alone; shown, the circle is red (#FF5F57, rim #E0443E) and the shell's banner and prompt are
 there as they were. Click
-or tap it (an invisible square 30 px across centred on it, clamped to the corner, takes the click), or press
+or tap it (an invisible square 30 px across centred on it, clamped to the corner and cut at 20 px where the green
+dot's begins, takes the click), or press
 Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method has that key, so on a
 Japanese keyboard, where it is 半角/全角, the circle); while the text is shown, `overlay off` hides it too. The pointer
 turns to a hand over the square, and the text starts below it (35 px down at scale 1), so nothing is ever drawn under
@@ -85,10 +86,27 @@ line keeps it. Shown again by a tap, the textarea is focused anew within that ta
 there (not tried on a phone). The state is the window's or the page's own and is not kept: the next start (or a
 reload) starts hidden again.
 
+Beside it, 20 px to its right (centre 30,14: macOS's spacing), a green dot drawn as macOS's green button shows or hides
+the window's controls (0.22.7): green (#28C840, rim #1AAB29) while they are shown, the red circle's grey while they are
+hidden, as they are at start. The two dots' targets meet halfway between them and never overlap. The controls are
+Windows 11's caption buttons in its dark theme, which Xiu draws itself in the top-right corner (the window has no OS
+title bar or frame): minimise, maximise (restore while maximised) and close, each 46 x 32 px, a white 10 x 10 px glyph
+of 1 px strokes drawn as shapes (Microsoft's icon font is not used), no background at rest, white at 6% under the
+pointer and 4% while pressed, close #C42B1C under the pointer and #C42B1C at 90% while pressed. They minimise, maximise
+or restore, and close the window (as `exit` and the OS's close request do: its place kept). Shown or not, the window is
+moved by dragging its top strip (32 px, outside the dots and the buttons; a double click there maximises or restores
+it, as Windows does) and resized from a 4 px border along its edges (12 px from a corner, diagonally; none while
+maximised), with the OS's sizing cursors; it is never smaller than 200 x 100 px. In a browser maximise switches the page
+to full screen and back (its glyph restore's while full screen), and minimise and close are drawn disabled (their glyphs
+at 36%, never lit) and do nothing, as a page can do neither. No text is drawn under a shown button (they end at 32 px;
+the text starts at 35). The keyboard has no shortcut for them.
+
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, hidden as Xiu
 starts unless `--overlay` shows its text first (as a click on the circle does), each `--type` then typed and Enter
 pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
-as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`): how its
+as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`; the controls
+hidden unless `--controls` shows them, with `--hover B` or `--press B` drawing minimise, maximise or close under the
+pointer or pressed, `--maximised` the restore glyph and `--as-browser` minimise and close disabled): how its
 drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
 `--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
 (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,
