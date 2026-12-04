@@ -3,14 +3,23 @@
 ## 0.22.8 (2026-12-03)
 
 Two schemes, the ball first (the user, 2026-12-03: "then lets split the ball from mystify and have them as two
-schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0; and two leftovers of 0.22.7's review.
+schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0; the red dot as far from the left as
+from the top; and two leftovers of 0.22.7's review.
 
 - **plugin-xiu-demos 0.3.0**: `ball` (the default: the padded soccer ball in its invisible cube, under its moving light,
   the cube rippling where it hits, on black) and `mystify` (Mystify's lines alone, as Xiu drew them from 0.22.0 to
-  0.22.3), each its own scene, made only while chosen. **Until demos 0.3.0 is pushed, `xiu/Cargo.toml` names it by a
-  path to its local worktree (`../../demos-030/crates/xiu-demos`): this commit builds only beside that worktree.** Once
-  pushed, the line becomes `xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev =
-  "eed6a5de101b97fcc367e6f47ea45ca79a88a117" }` and the lock's `xiu-demos` entry gains that source again.
+  0.22.3), each its own scene, made only while chosen. `xiu/Cargo.toml` names it by its pushed commit (`git` +
+  `rev = "eed6a5de101b97fcc367e6f47ea45ca79a88a117"`, plugin-xiu-demos's main), and the lock's `xiu-demos` entry has
+  that source again (the only line of the lock that changed; `cargo metadata --locked` resolves it).
+- **The red dot as far from the left as from the top** (the user, 2026-12-03, of a Windows window: "the red dot is not
+  positioned right for a windows window", then "the dot needs to be positioned so that the padding on top and to the
+  left is equidistant"): its centre moved from 10,14 to 14,14 at scale 1 (`overlay::CENTRE_X_PX`), so the space beside
+  it and above it is 8 px alike (it was 4 beside, 8 above), at every scale (10, 12 and 16 device pixels at 1.25, 1.5
+  and 2). The green dot keeps macOS's 20 px spacing, its centre at 34,14 (`controls::GREEN_CENTRE_X_PX`, now the red
+  one's plus 20), and the targets' split stays at the midpoint between them, 24 (`overlay::SPLIT_X_PX`, now computed
+  from the two): the red target 0,0 to 24,29, the green 24,0 to 49,29, 30 px squares clamped to the surface. The
+  window's drag strip outside them, the text's first row (35 px down), the caption buttons and the smallest window
+  (200 x 100; the dots' targets and the buttons need 187 px across now) are unchanged.
 - **`scheme list`** shows both, the ball first and said to be the default (`ball (default)`), the one drawn marked;
   `scheme set ball` and `scheme set mystify` switch at once (xiu-scheme's host makes the new scheme and drops the one
   before with its GPU work: a host switched after 6 s draws exactly what the other scheme draws alone, no pixel apart,
@@ -43,7 +52,10 @@ schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0
   empty glyph as a COLRv1 emoji's base glyph is: with a COLR table it is handed on, without one it is drawn blank, and
   with the rule taken out of `draw` the test fails; the refresh asked again by the frames while none is known, a set
   number of times, started over by an event, never once a rate is known. Snapshots of both schemes (Mystify alone with
-  the text hidden again by a typed `overlay off`), the list and the switches.
+  the text hidden again by a typed `overlay off`), the list and the switches. The red dot: the space left of it equals
+  the space above it in device pixels as drawn (the clear pixels and the edge rounded) at scales 1, 1.25, 1.5 and 2,
+  failing with the centre back at 10; every test of the dots' places, targets, clicks, taps and cursors at the new
+  places; snapshots at scales 1 and 1.25 with the overlay and the controls shown, the gaps measured in the PNG.
 
 ## 0.22.7 (2026-12-03)
 

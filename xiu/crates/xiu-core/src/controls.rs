@@ -3,7 +3,8 @@
 //! minimize, maximize and close", then "same spacing and look".
 //!
 //! - The green dot sits on the red circle's row, 20 px to its right (macOS's spacing for 12 px
-//!   buttons with an 8 px gap): its centre at 30,14. It is drawn as the red one is (xiu-render's
+//!   buttons with an 8 px gap): its centre at 34,14 (30 until 0.22.8 moved both 4 px right). It is
+//!   drawn as the red one is (xiu-render's
 //!   `toggle`): green (#28C840) while the controls are shown, grey while they are hidden, as they
 //!   are at start ([`SHOWN_AT_START`]). The two dots' targets meet at the midpoint between their
 //!   centres ([`crate::overlay::SPLIT_X_PX`]) and never overlap.
@@ -35,9 +36,9 @@ use crate::overlay::{self, Circle, scale_of};
 pub const SHOWN_AT_START: bool = false;
 
 /// How far the green dot's centre is from the surface's left edge at scale 1: 20 px right of the
-/// red circle's (10), macOS's centre-to-centre spacing for 12 px buttons with an 8 px gap. Its
-/// size, its row (14 from the top) and its target's side are the red one's.
-pub const GREEN_CENTRE_X_PX: f64 = 30.0;
+/// red circle's (14 since 0.22.8), macOS's centre-to-centre spacing for 12 px buttons with an
+/// 8 px gap. Its size, its row (14 from the top) and its target's side are the red one's.
+pub const GREEN_CENTRE_X_PX: f64 = overlay::CENTRE_X_PX + 20.0;
 
 /// A caption button's width at scale 1: Windows 11's.
 pub const BUTTON_WIDTH_PX: f64 = 46.0;
@@ -62,7 +63,7 @@ pub const RESIZE_CORNER_PX: f64 = 12.0;
 /// bar's, the caption buttons' height. The dots' and the buttons' targets in it are theirs.
 pub const DRAG_STRIP_PX: f64 = 32.0;
 /// The window's smallest inner size at scale 1 (natively): the dots' targets and the three buttons
-/// never meet (45 + 3 x 46 = 183 px), and a row of text fits under them.
+/// never meet (49 + 3 x 46 = 187 px), and a row of text fits under them.
 pub const MIN_SIZE_PX: (f64, f64) = (200.0, 100.0);
 
 /// Two presses on the top strip this close in time make a double click (Windows' default; the OS's
@@ -74,7 +75,7 @@ pub const DOUBLE_CLICK_MS: f64 = 500.0;
 pub const DOUBLE_CLICK_PX: f64 = 4.0;
 
 /// The green dot on a surface at `scale`: the red circle's size and row, 20 px to its right, its
-/// target from the split to 45,29 at scale 1.
+/// target from the split (24) to 49,29 at scale 1.
 pub fn green(scale: f64) -> Circle {
     let s = scale_of(scale);
     Circle {
@@ -883,16 +884,16 @@ mod tests {
         for s in SCALES {
             let (red, green) = (circle(s), green(s));
             assert!((green.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s}");
-            assert!((green.x - 30.0 * s).abs() < 1e-9, "{s}");
+            assert!((green.x - 34.0 * s).abs() < 1e-9, "{s}");
             assert!((green.y - 14.0 * s).abs() < 1e-9 && green.y == red.y, "{s}");
             assert!((green.x - red.x - 20.0 * s).abs() < 1e-9, "{s}");
             // an 8 px gap between the two circles' edges, as macOS's buttons
             assert!(((green.x - green.r) - (red.x + red.r) - 8.0 * s).abs() < 1e-9);
-            // its target: from the midpoint (20) to 45, 0 to 29
+            // its target: from the midpoint (24) to 49, 0 to 29
             let (l, t, r, b) = green.target();
-            assert!((l - 20.0 * s).abs() < 1e-9 && t == 0.0, "{s}: {l},{t}");
+            assert!((l - 24.0 * s).abs() < 1e-9 && t == 0.0, "{s}: {l},{t}");
             assert!(
-                (r - 45.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
+                (r - 49.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
                 "{s}"
             );
             assert!(f64::from(text_top_px(s)) >= b, "{s}: the text below it");
@@ -914,7 +915,7 @@ mod tests {
             let mut y = 0.0;
             while y < 30.0 * s {
                 let mut x = 0.0;
-                while x < 50.0 * s {
+                while x < 54.0 * s {
                     assert!(
                         !(red.hit(x, y) && green.hit(x, y)),
                         "{s}: {x},{y} hits both"
@@ -934,7 +935,7 @@ mod tests {
                 y += step;
             }
             // just left of the split is the red one's, the split itself the green one's
-            let split = 20.0 * s;
+            let split = 24.0 * s;
             assert!(red.hit(split - 0.01, 14.0 * s) && !green.hit(split - 0.01, 14.0 * s));
             assert!(green.hit(split, 14.0 * s) && !red.hit(split, 14.0 * s));
         }
@@ -1104,10 +1105,10 @@ mod tests {
                 assert_eq!(l.zone(w / 2.0, 10.0 * s), Zone::Drag, "{s}");
                 assert_eq!(l.zone(w / 2.0, 31.5 * s), Zone::Drag, "{s}");
                 assert_eq!(l.zone(w / 2.0, 32.0 * s), Zone::Content, "{s}: below it");
-                assert_eq!(l.zone(10.0 * s, 14.0 * s), Zone::Target(Target::Red));
-                assert_eq!(l.zone(30.0 * s, 14.0 * s), Zone::Target(Target::Green));
+                assert_eq!(l.zone(14.0 * s, 14.0 * s), Zone::Target(Target::Red));
+                assert_eq!(l.zone(34.0 * s, 14.0 * s), Zone::Target(Target::Green));
                 // under the targets, in the strip still
-                assert_eq!(l.zone(10.0 * s, 30.0 * s), Zone::Drag, "{s}");
+                assert_eq!(l.zone(14.0 * s, 30.0 * s), Zone::Drag, "{s}");
                 // where the buttons are: theirs when shown, the strip's when hidden
                 let close = mid(l.button(Button::Close));
                 let want = if controls {
@@ -1184,7 +1185,7 @@ mod tests {
                 let mut p = pointer(host, s, false);
                 let c = circle(s);
                 // on the circle, in its target's corner by the split, low in its target
-                for at in [(c.x, c.y), (19.5 * s, 28.5 * s), (c.x, 5.0 * s)] {
+                for at in [(c.x, c.y), (23.5 * s, 28.5 * s), (c.x, 5.0 * s)] {
                     p.moved(at.0, at.1);
                     p.pressed(0.0);
                     assert!(p.held(), "{s} {at:?}");
@@ -1222,7 +1223,7 @@ mod tests {
                 assert!(p.controls() && p.chrome(false).controls);
                 // in its target past the circle, by the split
                 assert_eq!(
-                    click(&mut p, (20.0 * s, 5.0 * s), 0.0),
+                    click(&mut p, (24.0 * s, 5.0 * s), 0.0),
                     Some(Action::ToggleControls)
                 );
                 assert!(!p.controls());
@@ -1241,10 +1242,10 @@ mod tests {
                 None,
                 "the arrow already"
             );
-            assert_eq!(p.moved(10.0 * s, 14.0 * s).cursor, Some(Cursor::Hand));
+            assert_eq!(p.moved(14.0 * s, 14.0 * s).cursor, Some(Cursor::Hand));
             // from the red target to the green one: the hand stays
-            assert_eq!(p.moved(30.0 * s, 14.0 * s).cursor, None);
-            assert_eq!(p.moved(30.0 * s, 15.0 * s).cursor, None);
+            assert_eq!(p.moved(34.0 * s, 14.0 * s).cursor, None);
+            assert_eq!(p.moved(34.0 * s, 15.0 * s).cursor, None);
             let close = mid(l.button(Button::Close));
             assert_eq!(p.moved(close.0, close.1).cursor, Some(Cursor::Default));
             assert_eq!(
@@ -1265,7 +1266,7 @@ mod tests {
                     .cursor,
                 Some(Cursor::Resize(Edge::South))
             );
-            p.moved(10.0 * s, 14.0 * s);
+            p.moved(14.0 * s, 14.0 * s);
             assert_eq!(p.left().cursor, Some(Cursor::Default));
             assert_eq!(p.left().cursor, None);
         }
@@ -1364,15 +1365,15 @@ mod tests {
         assert_eq!(p.pressed(0.0).action, Some(Action::Drag));
         assert_eq!(p.released().action, None);
         // shown by the green dot under a still pointer: lit at once; hidden again: gone
-        p.moved(30.0, 14.0);
+        p.moved(34.0, 14.0);
         p.pressed(1000.0);
         p.released();
         let back = p.moved(at.0, at.1);
         assert!(back.redraw);
         assert_eq!(p.look(Button::Close), Look::Hover);
-        p.moved(30.0, 14.0);
+        p.moved(34.0, 14.0);
         assert_eq!(
-            click(&mut p, (30.0, 14.0), 2000.0),
+            click(&mut p, (34.0, 14.0), 2000.0),
             Some(Action::ToggleControls)
         );
         assert!(!p.chrome(false).controls);
@@ -1560,7 +1561,7 @@ mod tests {
             assert_eq!(p.touch_ended(1, at.0, at.1).action, None);
             // the green dot still shows and hides the controls
             assert_eq!(
-                click(&mut p, (30.0 * s, 14.0 * s), 0.0),
+                click(&mut p, (34.0 * s, 14.0 * s), 0.0),
                 Some(Action::ToggleControls)
             );
             // allowed again (a page moved out of its iframe never is, but the rule is one way)
@@ -1608,7 +1609,7 @@ mod tests {
         assert!(out.redraw);
         assert_eq!(p.look(Button::Close), Look::Rest);
         assert_eq!(p.zone(), Zone::Drag);
-        // a scale of 2 makes the red target reach 40,58: a still pointer at 30,40 lands on it
+        // a scale of 2 makes the red target reach 48,58: a still pointer at 30,40 lands on it
         let mut q = pointer(Host::Browser, 1.0, false);
         q.moved(30.0, 40.0);
         assert_eq!(q.zone(), Zone::Content);
@@ -1625,10 +1626,10 @@ mod tests {
         assert_eq!(fresh.released(), Outcome::default());
         // pressed on a target, the mouse left the surface, came back and was released on it
         let mut p = pointer(Host::Native, 1.0, true);
-        p.moved(10.0, 14.0);
+        p.moved(14.0, 14.0);
         p.pressed(0.0);
         p.left();
-        p.moved(10.0, 14.0);
+        p.moved(14.0, 14.0);
         assert_eq!(p.released().action, None);
     }
 
@@ -1643,8 +1644,8 @@ mod tests {
             p.touch_started(1, x, y);
             assert!(p.held(), "{s}");
             // a second finger on the green dot is not followed: its lift does nothing
-            p.touch_started(2, 30.0 * s, 14.0 * s);
-            assert_eq!(p.touch_ended(2, 30.0 * s, 14.0 * s).action, None);
+            p.touch_started(2, 34.0 * s, 14.0 * s);
+            assert_eq!(p.touch_ended(2, 34.0 * s, 14.0 * s).action, None);
             assert_eq!(
                 p.touch_ended(1, red.x, red.y).action,
                 Some(Action::ToggleOverlay)
@@ -1660,7 +1661,7 @@ mod tests {
             );
             // a tap whose finger slid off its target
             p.touch_started(4, red.x, red.y);
-            assert_eq!(p.touch_ended(4, 25.0 * s, red.y).action, None, "{s}");
+            assert_eq!(p.touch_ended(4, 29.0 * s, red.y).action, None, "{s}");
             // the strip and the border: a finger does not move or resize the window
             for (tx, ty) in [(600.0 * s, 10.0 * s), (0.0, 300.0 * s)] {
                 assert_eq!(p.touch_started(5, tx, ty), Outcome::default());

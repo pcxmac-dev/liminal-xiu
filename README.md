@@ -68,12 +68,13 @@ paced to the display (vsync; in a browser requestAnimationFrame); minimised or c
 unless `liminal-xiu --no-animation` (or `?animation=off` in a browser) turns it off; the `mystify` command (the
 animation's switch, older than the schemes) turns it on and off whichever scheme is drawn.
 
-In the upper-left corner a circle drawn as macOS's red close button (12 px across at scale 1, its centre 10 px from the
-left and 14 px from the top, 0.22.5) shows or hides the terminal overlay, the shell's text layer: the banner, the
+In the upper-left corner a circle drawn as macOS's red close button (12 px across at scale 1, its centre 14 px from the
+left and 14 px from the top, so 8 px clear of the edge beside it and above it alike, 0.22.8) shows or hides the
+terminal overlay, the shell's text layer: the banner, the
 prompt, what commands printed and the cursor (0.22.4). Xiu starts with it hidden: the circle grey (#D0D0D0, rim
 #B8B8B8) over the backdrop alone; shown, the circle is red (#FF5F57, rim #E0443E) and the shell's banner and prompt are
 there as they were. Click
-or tap it (an invisible square 30 px across centred on it, clamped to the corner and cut at 20 px where the green
+or tap it (an invisible square 30 px across centred on it, clamped to the corner and cut at 24 px where the green
 dot's begins, takes the click), or press
 Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method has that key, so on a
 Japanese keyboard, where it is 半角/全角, the circle); while the text is shown, `overlay off` hides it too. The pointer
@@ -91,7 +92,7 @@ line keeps it. Shown again by a tap, the textarea is focused anew within that ta
 there (not tried on a phone). The state is the window's or the page's own and is not kept: the next start (or a
 reload) starts hidden again.
 
-Beside it, 20 px to its right (centre 30,14: macOS's spacing), a green dot drawn as macOS's green button shows or hides
+Beside it, 20 px to its right (centre 34,14: macOS's spacing), a green dot drawn as macOS's green button shows or hides
 the window's controls (0.22.7): green (#28C840, rim #1AAB29) while they are shown, the red circle's grey while they are
 hidden, as they are at start. The two dots' targets meet halfway between them and never overlap. The controls are
 Windows 11's caption buttons in its dark theme, which Xiu draws itself in the top-right corner (the window has no OS

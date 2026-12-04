@@ -101,7 +101,7 @@ pub fn triangles(
     srgb: bool,
 ) -> Vec<f32> {
     let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
-    // surface coordinates: pixel i covers i to i + 1, so the centre at 10 sits between pixels
+    // surface coordinates: pixel i covers i to i + 1, so the centre at 14 sits between pixels
     let clip = |x: f64, y: f64| [(x / w * 2.0 - 1.0) as f32, (1.0 - y / h * 2.0) as f32];
     let channel = |c: u8| {
         let c = f32::from(c) / 255.0;
@@ -184,7 +184,7 @@ mod tests {
         );
         assert_eq!(dot_colours(Dot::Green, false), colours(false));
         assert_eq!(dot_colours(Dot::Red, true), colours(true));
-        // drawn: its fill at its centre, 30,14 at scale 1, and nothing past its edge
+        // drawn: its fill at its centre, 34,14 at scale 1 (0.22.8), and nothing past its edge
         for scale in [1.0, 1.25, 2.0] {
             let g = xiu_core::controls::green(scale);
             for on in [true, false] {
@@ -193,7 +193,7 @@ mod tests {
                     &triangles(g, Dot::Green, on, scale, (800, 600), false),
                     (800, 600),
                 );
-                assert!(pts.iter().any(|p| (p.0 - 30.0 * scale).abs() < 1e-3
+                assert!(pts.iter().any(|p| (p.0 - 34.0 * scale).abs() < 1e-3
                     && (p.1 - 14.0 * scale).abs() < 1e-3
                     && p.2 == fill
                     && p.3 == 1.0));

@@ -2990,6 +2990,7 @@ dependencies = [
 [[package]]
 name = "xiu-demos"
 version = "0.3.0"
+source = "git+https://github.com/pcxmac-dev/plugin-xiu-demos?rev=eed6a5de101b97fcc367e6f47ea45ca79a88a117#eed6a5de101b97fcc367e6f47ea45ca79a88a117"
 dependencies = [
  "log",
  "wgpu",

@@ -1,4 +1,4 @@
-//! The circle in the upper-left corner of Xiu's surface (0.22.4; 0.22.5 its place): clicked, tapped, or reached by
+//! The circle in the upper-left corner of Xiu's surface (0.22.4; 0.22.5 and 0.22.8 its place): clicked, tapped, or reached by
 //! its shortcut, it shows or hides the terminal overlay, the shell's text layer (the banner, the
 //! prompt, what commands printed, the cursor); the animation behind it stays. It is always drawn,
 //! as macOS draws a window's red close button: red while the overlay is shown, grey while it is
@@ -24,26 +24,31 @@ pub const SHOWN_AT_START: bool = false;
 /// macOS's close button.
 pub const DIAMETER_PX: f64 = 12.0;
 
-/// How far the circle's centre is from the surface's left edge at scale 1: half the reference's
-/// 20 (0.22.4, the user: "50% closer to the corner"). 0.22.5 kept it: "More from the top only".
-pub const CENTRE_X_PX: f64 = 10.0;
+/// How far the circle's centre is from the surface's left edge at scale 1 (0.22.8): as far as
+/// from the top ([`CENTRE_Y_PX`]), so the space left of the circle and above it is the same, 8 px
+/// (the user, 2026-12-03, of a Windows window: "the red dot is not positioned right", then "the
+/// dot needs to be positioned so that the padding on top and to the left is equidistant"). It was
+/// 10 (0.22.4, half the reference's 20), 4 px from the edge against 8 above.
+pub const CENTRE_X_PX: f64 = 14.0;
 
-/// How far the circle's centre is from the surface's top at scale 1 (0.22.5): 4 px further down
-/// than from the left, as the user asked looking at 0.22.4 in a browser ("the dot should be padded
-/// from the side horizontally and vertically the same, needs more vertical padding", then "More
-/// from the top only"), so it does not sit as close to the top edge as it looked.
+/// How far the circle's centre is from the surface's top at scale 1 (0.22.5: "More from the top
+/// only", looking at 0.22.4 in a browser): 8 px above the circle, as left of it since 0.22.8.
 pub const CENTRE_Y_PX: f64 = 14.0;
+
+/// The space between the surface's edge and the circle's, left of it and above it alike, at scale
+/// 1: the centre less the radius (8 px).
+pub const PADDING_PX: f64 = CENTRE_Y_PX - DIAMETER_PX / 2.0;
 
 /// The side of the invisible square, centred on the circle, that a click or a tap hits, at scale
 /// 1, clamped to the surface and, since the green dot sits 20 px to its right (0.22.7), cut at the
-/// midpoint between the two ([`SPLIT_X_PX`]): from the surface's top-left corner to 20,29. A
+/// midpoint between the two ([`SPLIT_X_PX`]): from the surface's top-left corner to 24,29. A
 /// 12 px circle is a small target; the square is a finger's.
 pub const TARGET_PX: f64 = 30.0;
 
 /// Where the red circle's target ends and the green dot's begins at scale 1 (0.22.7): halfway
-/// between their centres (10 and 30), so the two targets never overlap and a click between them
-/// goes to the nearer.
-pub const SPLIT_X_PX: f64 = 20.0;
+/// between their centres (14 and 34 since 0.22.8), so the two targets never overlap and a click
+/// between them goes to the nearer.
+pub const SPLIT_X_PX: f64 = (CENTRE_X_PX + crate::controls::GREEN_CENTRE_X_PX) / 2.0;
 
 /// The space between the target's bottom edge and the text's first row at scale 1.
 pub const GAP_PX: f64 = 6.0;
@@ -164,19 +169,19 @@ mod tests {
     const SCALES: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
 
     #[test]
-    fn the_circle_is_12_logical_pixels_across_its_centre_10_from_the_left_and_14_from_the_top() {
+    fn the_circle_is_12_logical_pixels_across_its_centre_14_from_the_left_and_14_from_the_top() {
         for s in SCALES {
             let c = circle(s);
             assert!((c.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s}");
-            assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}");
+            assert!((c.x - 14.0 * s).abs() < 1e-9, "{s}");
             assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}");
             // the target: a 30 px square centred on it, clamped to the surface's corner and cut
-            // at the midpoint to the green dot (0.22.7): to 20,29
+            // at the midpoint to the green dot (0.22.7): to 24,29
             assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s}");
             let (l, t, r, b) = c.target();
             assert_eq!((l, t), (0.0, 0.0), "{s}");
             assert!(
-                (r - 20.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
+                (r - 24.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
                 "{s}: {r},{b}"
             );
             // the circle itself is whole inside its target
@@ -196,13 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn the_circle_sits_lower_than_it_is_far_from_the_left_and_the_text_stays_below_it() {
-        // 0.22.5, the user: "More from the top only": 14 down, 10 across, at every scale
+    fn the_circle_is_as_far_from_the_left_as_from_the_top_and_the_text_stays_below_it() {
+        // 0.22.8, the user: "the padding on top and to the left is equidistant": 14 down, 14
+        // across, at every scale (0.22.5's 10 across left 4 px beside it against 8 above)
         for s in [1.0, 1.25, 2.0, 3.0] {
             let c = circle(s);
-            assert!((c.x - 10.0 * s).abs() < 1e-9, "{s}: x {}", c.x);
+            assert!((c.x - 14.0 * s).abs() < 1e-9, "{s}: x {}", c.x);
             assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}: y {}", c.y);
-            assert!(c.y > c.x, "{s}: further from the top than from the left");
+            assert_eq!(c.x, c.y, "{s}: as far from the left as from the top");
             // the text never starts above the target's bottom and the gap
             let (_, _, _, bottom) = c.target();
             let top = f64::from(text_top_px(s));
@@ -212,18 +218,46 @@ mod tests {
     }
 
     #[test]
+    fn the_space_left_of_the_circle_is_the_space_above_it_in_device_pixels() {
+        // 0.22.8, the user: "the dot needs to be positioned so that the padding on top and to the
+        // left is equidistant". As drawn (xiu-render's `toggle`): a disc of radius r about the
+        // centre, its edge half covered at r, so the pixels wholly clear of it beside it and above
+        // it are the centre less the radius, rounded down; and to the nearest pixel, its edge.
+        // Both must agree, 8 logical pixels, at every scale the monitors here have. With the
+        // centre back at 10 across the left gap is 4 (5 at 1.25): this fails.
+        assert_eq!(PADDING_PX, 8.0);
+        for (s, want) in [(1.0, 8u32), (1.25, 10), (1.5, 12), (2.0, 16)] {
+            let c = circle(s);
+            let clear_left = (c.x - c.r).floor() as u32;
+            let clear_top = (c.y - c.r).floor() as u32;
+            assert_eq!(
+                clear_left, clear_top,
+                "{s}: left {clear_left}, top {clear_top}"
+            );
+            assert_eq!(clear_left, want, "{s}");
+            let edge_left = (c.x - c.r).round() as u32;
+            let edge_top = (c.y - c.r).round() as u32;
+            assert_eq!((edge_left, edge_top), (want, want), "{s}");
+            assert_eq!(f64::from(want), (PADDING_PX * s).round(), "{s}");
+        }
+        // its centre: as far across as down, the constants themselves
+        assert_eq!(CENTRE_X_PX, CENTRE_Y_PX);
+        assert_eq!(CENTRE_X_PX, 14.0, "not 10 (0.22.4-0.22.7)");
+    }
+
+    #[test]
     fn a_point_hits_the_target_square_and_nothing_past_it() {
-        let c = circle(1.0); // centre 10,14, radius 6; the target 0,0 to 20,29 (its far edges out)
-        assert!(c.hit(10.0, 14.0));
+        let c = circle(1.0); // centre 14,14, radius 6; the target 0,0 to 24,29 (its far edges out)
+        assert!(c.hit(14.0, 14.0));
         assert!(c.hit(0.0, 0.0), "the surface's corner is the target's");
-        assert!(c.hit(19.9, 28.9) && c.hit(19.0, 0.0) && c.hit(0.0, 28.0));
+        assert!(c.hit(23.9, 28.9) && c.hit(23.0, 0.0) && c.hit(0.0, 28.0));
         // a square: its corner beyond the circle is still in it
-        assert!(c.hit(18.0, 27.0));
-        // the split: 20 is the green dot's, as is all past it
-        assert!(!c.hit(20.0, 14.0) && !c.hit(24.0, 14.0) && !c.hit(10.0, 29.0));
-        assert!(!c.hit(-0.5, 14.0) && !c.hit(10.0, -0.5), "off the surface");
-        let c2 = circle(2.0); // centre 20,28; the target to 40,58
-        assert!(c2.hit(39.5, 57.5) && !c2.hit(40.0, 28.0) && !c2.hit(20.0, 58.0));
+        assert!(c.hit(22.0, 27.0));
+        // the split: 24 is the green dot's, as is all past it
+        assert!(!c.hit(24.0, 14.0) && !c.hit(28.0, 14.0) && !c.hit(14.0, 29.0));
+        assert!(!c.hit(-0.5, 14.0) && !c.hit(14.0, -0.5), "off the surface");
+        let c2 = circle(2.0); // centre 28,28; the target to 48,58
+        assert!(c2.hit(47.5, 57.5) && !c2.hit(48.0, 28.0) && !c2.hit(28.0, 58.0));
     }
 
     #[test]
