@@ -13,4 +13,10 @@ unicode-width.workspace = true
 unicode-segmentation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
+# Win32_System_Time: the local offset for the logs' stamps (stamp.rs, 0.22.9)
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Time"] }
+
+# the local offset for the logs' stamps on Unix (localtime_r's tm_gmtoff; stamp.rs, 0.22.9): libc was in the lock
+# already (through winit, wgpu and arboard), no crate new to the tree
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

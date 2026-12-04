@@ -25,7 +25,7 @@ from liminal_libs.docker import DockerError, command_line
 from liminal_libs.mailbox import Mailbox
 from liminal_libs.apps import FILE_NAME, Scope
 from liminal_libs.config import ConfigError, save_user_variable
-from liminal_libs.logs import Logger
+from liminal_libs.logs import Logger, console, install as install_logs, timed
 from liminal_libs.mail import FROM_VAR, HOST_VAR, PASSWORD_VAR, PORT_VAR, SECURITY_VAR, USER_VAR, MailError, Mailer, MailSettings
 
 from . import __version__
@@ -110,18 +110,22 @@ def _dir(args) -> Path:
 
 
 def _log(folder: Path) -> Logger:
-    return Logger(folder / "logs" / "login.log")
+    """The login's log, each line stamped with its pid and `login` (liminal-libs 1.115.0)."""
+    return Logger(folder / "logs" / "login.log", source="login")
 
 
 def cmd_serve(args) -> int:
     folder = _dir(args)
+    log = _log(folder)
+    install_logs("login", log)  # the process's logging records and an uncaught traceback, stamped there (0.22.9)
     # the port it is told is the port it is set to: its address and its cookie's name follow (0.17.1); and what the
     # command line was told of sign-up by email, for a file that says nothing of it (0.20.0)
-    app = LoginApp(_root(args), log=_log(folder), superclass=_superclass(args), scope=_scope(args), port=args.port,
-                   signup=signup_told())
+    with timed(log, "login: started"):  # its start, timed (0.22.9)
+        app = LoginApp(_root(args), log=log, superclass=_superclass(args), scope=_scope(args), port=args.port,
+                       signup=signup_told())
     port = args.port if args.port is not None else app.port()
-    print(f"login app for {app.title_for}: its page at {app.url(port)} (the folder {folder}; {app.mail_words()}; "
-          "Ctrl+C to stop)", flush=True)
+    console("login")(f"login app for {app.title_for}: its page at {app.url(port)} (the folder {folder}; "
+                     f"{app.mail_words()}; Ctrl+C to stop)")  # stamped, as the log's lines
     quiet = float(os.environ.get("LIMINAL_QUIET_SECONDS") or QUIET_SECONDS) if args.until_quiet else None
     try:
         app.serve(port, open_browser=not args.no_browser, until_quiet=quiet)

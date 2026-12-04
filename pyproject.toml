@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 # the distribution, renamed from liminal-login 2026-12-01 (D10); the module liminal_login, the command liminal-login
 # and the task keep their names until T26. Dependents name liminal-xiu (pip refuses a direct reference by the old name)
 name = "liminal-xiu"
-version = "0.22.8"  # the login app's own release (CHANGELOG.md)
+version = "0.22.9"  # the login app's own release (CHANGELOG.md)
 description = """\
     Liminal Xiu (修), the Liminal login app on its way to 1.0: one instance per app (charts, integrator), its users \
     signing up by a code mailed to them, each with a store of key-vector pairs (API keys, account names, \
@@ -22,7 +22,7 @@ requires-python = ">=3.10"
 # LoginPlugin), a request a front handed on told from this machine's own (1.98.0: web.from_this_machine, peer,
 # forwarded_https; on an older library the login answers nothing but that it needs this one: app.py's LIBS_FLOOR,
 # which a test holds to the number below), and AES-GCM for the stores (crypto.py)
-dependencies = ["liminal-libs>=1.98.0", "cryptography>=42"]
+dependencies = ["liminal-libs>=1.115.0", "cryptography>=42"]  # 1.115.0: the stamped Logger, timed, install (0.22.9)
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

@@ -21,5 +21,5 @@ pub fn error(caption: &str, text: &str) {
 
 #[cfg(not(windows))]
 pub fn error(caption: &str, text: &str) {
-    eprintln!("{caption}: {text}");
+    eprintln!("{} {caption}: {text}", xiu_core::stamp::prefix("xiu")); // stamped, as the log's lines (0.22.9)
 }

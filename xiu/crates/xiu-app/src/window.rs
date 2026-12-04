@@ -431,6 +431,10 @@ impl Xiu {
                     size.width,
                     size.height
                 );
+                if let Some(began) = STARTED.get() {
+                    // for performance review (0.22.9): from run()'s start to the first frame shown
+                    log::info!("{}", xiu_core::timed::words("startup to the first frame", began.elapsed()));
+                }
                 if !self.plan.show_cloaked_before_first_frame {
                     window.set_visible(true);
                 }
@@ -705,9 +709,13 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
+/// When run() began: the first frame's line says the time since (0.22.9).
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
 /// Opens the window, the animation behind the text on or off, and runs until it is closed; the
 /// process's exit code.
 pub fn run(animation: bool) -> i32 {
+    let _ = STARTED.set(Instant::now());
     let location = state_location(|k| std::env::var_os(k));
     log::info!(
         "{APP_TITLE} {} starting; window place kept in {location:?}",

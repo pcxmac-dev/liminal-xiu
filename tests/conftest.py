@@ -165,3 +165,12 @@ def _nothing_kept_in_this_users_credentials(monkeypatch):
     kept = KeptHere()
     monkeypatch.setattr(_secrets, "_CredentialManager", lambda: kept)
     monkeypatch.setattr(_secrets, "_STORE", None)  # made again, on the stand-in, when first asked
+
+
+@pytest.fixture(autouse=True)
+def this_processs_log_hooks_kept(monkeypatch):
+    """serve installs no logging handler or excepthook in the test process (liminal-libs 1.115.0's logs.install):
+    the hooks are the library's to test."""
+    from liminal_login import cli
+
+    monkeypatch.setattr(cli, "install_logs", lambda *a, **kw: None)

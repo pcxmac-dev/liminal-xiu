@@ -74,10 +74,23 @@ fn main() {
     }
 }
 
-/// Logs to standard error at `level` unless RUST_LOG says otherwise.
+/// Logs to standard error at `level` unless RUST_LOG says otherwise, each line in the logs' form (0.22.9):
+/// `2026-12-04T00:49:16.123456-08:00 [pid 1234 xiu] INFO target: message` (xiu_core::stamp).
 #[cfg(not(target_arch = "wasm32"))]
 fn init_log(level: &str) {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level)).init();
+    use std::io::Write;
+
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
+        .format(|buf, record| {
+            let prefix = xiu_core::stamp::prefix("xiu");
+            let message = record.args().to_string();
+            writeln!(
+                buf,
+                "{}",
+                xiu_core::stamp::record_line(&prefix, record.level().as_str(), record.target(), &message)
+            )
+        })
+        .init();
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -521,7 +521,6 @@ dependencies = [
  "anstream",
  "anstyle",
  "env_filter",
- "jiff",
  "log",
 ]
 
@@ -836,41 +835,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "jiff"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
-dependencies = [
- "jiff-core",
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-core"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
-dependencies = [
- "log",
-]
-
-[[package]]
-name = "jiff-static"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
-dependencies = [
- "jiff-core",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "jni"
@@ -2960,7 +2924,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
  "arboard",
  "env_logger",
@@ -2979,8 +2943,9 @@ dependencies = [
 
 [[package]]
 name = "xiu-core"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
+ "libc",
  "log",
  "unicode-segmentation",
  "unicode-width",
@@ -2999,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
  "glyphon",
  "js-sys",
@@ -3015,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "0.22.8"
+version = "0.22.9"
 dependencies = [
  "log",
  "wgpu",

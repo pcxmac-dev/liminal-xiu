@@ -448,8 +448,8 @@ pub fn system_glyphs(scale: f64) -> SystemGlyphs {
     let faces = fonts.db().len();
     let glyphs = FontGlyphs::new(fonts, family, scale, "the system's fonts");
     log::info!(
-        "{faces} system font faces loaded in {} ms; the grid's font: {} ({})",
-        began.elapsed().as_millis(),
+        "{faces} system font faces loaded in {:.1} ms; the grid's font: {} ({})",
+        began.elapsed().as_secs_f64() * 1000.0, // to the microsecond (0.22.9)
         glyphs.family().unwrap_or("the system's monospace"),
         glyphs.grid_file().as_deref().unwrap_or("no file")
     );

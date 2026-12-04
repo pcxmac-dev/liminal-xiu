@@ -616,6 +616,17 @@ fn show_failure(text: &str) {
     }
 }
 
+/// The time now in the logs' form, from the page's clock (performance's origin and its time since: below a
+/// millisecond as far as the browser allows) and its local offset (Date's, minutes west of UTC).
+fn page_stamp() -> String {
+    let ms = web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.time_origin() + p.now())
+        .unwrap_or_else(wasm_bindgen_futures::js_sys::Date::now);
+    let west = wasm_bindgen_futures::js_sys::Date::new_0().get_timezone_offset();
+    xiu_core::stamp::format((ms * 1000.0) as i64, -(west as i32) * 60)
+}
+
 /// The log, written to the browser's console.
 struct ConsoleLog;
 
@@ -630,7 +641,8 @@ impl log::Log for ConsoleLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let text = format!("liminal-xiu {}: {}", record.level(), record.args()).into();
+        // the logs' form (0.22.9): the page's local time with microseconds and its offset; a tab has no pid
+        let text = format!("{} [tab xiu] {}: {}", page_stamp(), record.level(), record.args()).into();
         match record.level() {
             log::Level::Error => web_sys::console::error_1(&text),
             log::Level::Warn => web_sys::console::warn_1(&text),

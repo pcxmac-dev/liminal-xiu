@@ -5,7 +5,8 @@
 //! follows a frame that was not presented ([`frame`]), and the text shell the window shows
 //! ([`shell`]: its line editing and history in [`line`], UTF-8 widths and wrapping in [`text`],
 //! the grid in pixels in [`grid`]), the lines moving behind it ([`mystify`]), the circle that shows or hides
-//! the shell's text ([`overlay`]), the green dot and the window's controls beside it ([`controls`]), with the executable's command line ([`cli`]).
+//! the shell's text ([`overlay`]), the green dot and the window's controls beside it ([`controls`]), with the executable's command line ([`cli`]); the logs' line start
+//! ([`stamp`]) and a slow step's time (`timed`, natively).
 //!
 //! Every size and position here is in physical pixels, as the OS gives them to a
 //! per-monitor-DPI-aware (v2) process; a monitor's scale factor is carried beside them.
@@ -21,8 +22,11 @@ pub mod line;
 pub mod mystify;
 pub mod overlay;
 pub mod shell;
+pub mod stamp;
 pub mod state;
 pub mod text;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod timed;
 pub mod title;
 
 pub use backend::RenderBackend;

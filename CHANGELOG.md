@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.22.9 (2026-12-04)
+
+Timestamps on every log for performance review (the user, 2026-12-04: "Make sure timestamps on all logs for
+performance review"; liminal-libs 1.115.0, its floor now).
+
+- **login.log** lines, and the console's, start with the standard stamp (local time, microseconds, its offset), the
+  pid and `login`; serve installs the library's `logging` and traceback handlers (a record or an uncaught traceback
+  lands there stamped), stamps its start line and times the app's start (`login: started: 123.4 ms`).
+- **Xiu** (`liminal-xiu`, Rust): every env_logger line is `2026-12-04T00:49:16.123456-08:00 [pid 1234 xiu] INFO
+  target: message`, a message's further lines indented by two spaces. `xiu_core::stamp` formats it with std and the
+  OS's offset (Windows: `SystemTimeToTzSpecificLocalTime`, windows-sys's `Win32_System_Time`; Unix: `localtime_r`'s
+  `tm_gmtoff`, libc, already in the lock); `xiu_core::timed::Timed` logs `label: 123.4 ms` when dropped. env_logger's
+  own timestamp (its `humantime` feature, and jiff with it) is gone from the build. The browser's console lines carry
+  the page's local time with microseconds and its offset, `[tab xiu]`. Timed: startup to the first frame, a
+  snapshot's whole run; the system fonts' load says its time to the microsecond. The non-Windows error notice on
+  stderr is stamped.
+
 ## 0.22.8 (2026-12-03)
 
 Two schemes, the ball first (the user, 2026-12-03: "then lets split the ball from mystify and have them as two

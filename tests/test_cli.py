@@ -422,3 +422,19 @@ def test_mail_setup_keeps_the_files_own_word_on_sign_up(tmp_path, monkeypatch, c
         assert text.index("[login]") < text.index(f"signup = {word}") < text.index("[mail]")  # in its own section
     text = set_up("")
     assert signup_line(cfg) is None and "signup =" not in text
+
+
+def test_the_logins_log_lines_carry_the_stamp_its_pid_and_login(tmp_path):
+    """0.22.9 (liminal-libs 1.115.0): login.log's lines start with local time to the microsecond, its offset, the pid
+    and `login`."""
+    import os
+    import re
+
+    from liminal_login import cli as login_cli
+
+    log = login_cli._log(tmp_path)
+    log("login: signed in")
+    line = (tmp_path / "logs" / "login.log").read_text("utf-8").strip()
+    assert log.source == "login"
+    assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}[+-]\d\d:\d\d \[pid {os.getpid()} login\] "
+                        r"login: signed in", line)

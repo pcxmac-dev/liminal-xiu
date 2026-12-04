@@ -89,6 +89,7 @@ pub fn bench_frame(shell: &mut Shell, frame: usize, grid: (usize, usize)) -> xiu
 
 /// Draws the snapshot and writes it; the process's exit code.
 pub fn run(args: &Snapshot) -> i32 {
+    let _timed = xiu_core::timed::Timed::new("the snapshot"); // its whole time in the log (0.22.9)
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
     let glyphs = Box::new(system_glyphs(args.scale));
     // the shell, kept for a bench's frames: each asks it again, as the window does
