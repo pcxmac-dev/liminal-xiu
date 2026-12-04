@@ -185,6 +185,10 @@ impl Xiu {
             window.set_outer_position(PhysicalPosition::new(p.x, p.y));
             let _ = window.request_inner_size(PhysicalSize::new(p.w, p.h));
         }
+        // where the window is on the screen, for a double click on its strip; each Moved after
+        if let Ok(at) = window.outer_position() {
+            let _ = self.pointer.window_at(f64::from(at.x), f64::from(at.y));
+        }
         self.tracker = PlaceTracker::new(place);
         self.plan = RevealPlan::new(place.is_some_and(|p| p.maximised), self.cloaked);
         if self.plan.show_cloaked_before_first_frame {
@@ -543,8 +547,8 @@ impl ApplicationHandler for Xiu {
             WindowEvent::Moved(pos) => {
                 log::debug!("moved to {},{}", pos.x, pos.y);
                 self.observe();
-                // no double click on the strip spans a move: the press that follows a drag is
-                // another drag (`Pointer::window_moved`)
+                // where the window is now: two presses on the strip are compared on the screen,
+                // as Windows compares them (`Pointer::window_at`)
                 let _ = pointer(&mut self.pointer, &event, 0.0);
             }
             WindowEvent::RedrawRequested => {

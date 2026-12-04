@@ -93,11 +93,12 @@ pub fn is_overlay_shortcut(
 /// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the dots,
 /// the window's controls, its top strip and its border (`xiu_core::controls`), `now` milliseconds
 /// into the window's clock (for a double click); none for an event that is not the pointer's.
-/// Positions are in physical pixels, natively and in a browser. The window moving on the screen is
-/// the pointer's too: no double click spans it ([`Pointer::window_moved`]).
+/// Positions are in physical pixels, natively and in a browser. Where the window is on the screen
+/// is the pointer's too: two presses on the strip are compared on the screen
+/// ([`Pointer::window_at`]).
 pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome> {
     let outcome = match event {
-        WindowEvent::Moved(_) => p.window_moved(),
+        WindowEvent::Moved(at) => p.window_at(f64::from(at.x), f64::from(at.y)),
         WindowEvent::CursorMoved { position, .. } => p.moved(position.x, position.y),
         WindowEvent::CursorLeft { .. } => p.left(),
         WindowEvent::MouseInput {
@@ -428,6 +429,7 @@ mod tests {
         let press = button(ElementState::Pressed, MouseButton::Left);
         let release = button(ElementState::Released, MouseButton::Left);
         let moved_to = |x: i32, y: i32| WindowEvent::Moved(PhysicalPosition::new(x, y));
+        pointer(&mut t, &moved_to(140, 80), 0.0);
         pointer(&mut t, &moved(750.0, 12.0), 0.0);
         assert_eq!(
             pointer(&mut t, &press, 0.0).unwrap().action,
@@ -435,7 +437,7 @@ mod tests {
         );
         // the OS drags the window 200 px under the pointer: winit says where it went, and the
         // pointer stays where it was in the window
-        for x in [140, 240, 340] {
+        for x in [190, 240, 340] {
             assert_eq!(
                 pointer(&mut t, &moved_to(x, 80), 100.0),
                 Some(Outcome::default())
@@ -454,6 +456,31 @@ mod tests {
             pointer(&mut t, &press, 600.0).unwrap().action,
             Some(Action::MaximiseRestore)
         );
+    }
+
+    #[test]
+    fn a_double_click_whose_first_press_moved_the_window_a_pixel_maximises() {
+        for scale in [1.0, 1.25, 2.0] {
+            let mut t = native(scale);
+            let press = button(ElementState::Pressed, MouseButton::Left);
+            let release = button(ElementState::Released, MouseButton::Left);
+            let moved_to = |x: i32, y: i32| WindowEvent::Moved(PhysicalPosition::new(x, y));
+            pointer(&mut t, &moved_to(-1500, 300), 0.0);
+            pointer(&mut t, &moved(750.0 * scale, 12.0 * scale), 0.0);
+            assert_eq!(
+                pointer(&mut t, &press, 0.0).unwrap().action,
+                Some(Action::Drag)
+            );
+            // the OS's move loop began at the press: the pointer wobbled a pixel, the window
+            // followed it, and the pointer is where it was in the window
+            pointer(&mut t, &moved_to(-1499, 300), 40.0);
+            pointer(&mut t, &release, 80.0);
+            assert_eq!(
+                pointer(&mut t, &press, 250.0).unwrap().action,
+                Some(Action::MaximiseRestore),
+                "{scale}"
+            );
+        }
     }
 
     #[test]

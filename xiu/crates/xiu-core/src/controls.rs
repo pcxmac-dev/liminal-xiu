@@ -13,12 +13,13 @@
 //!   centred in each ([`glyph`]). Natively they minimise, maximise or restore, and close (through
 //!   Xiu's own clean exit). In a browser maximise switches full screen on and off, and minimise and
 //!   close are drawn disabled and do nothing ([`Host::enabled`]); so is maximise where the page may
-//!   not go full screen (an iframe not allowed it, a phone's browser without it: [`Layout::maximise`]).
+//!   not go full screen (an iframe not allowed it, a phone's browser without it:
+//!   [`Layout::maximise`]).
 //! - Natively the window has no OS frame: it is moved by dragging its top strip outside the dots
 //!   and the buttons ([`Zone::Drag`], a double click there maximises or restores, as Windows does:
-//!   two presses with the window not moved between them, [`Pointer::window_moved`]),
-//!   and resized from a border a few pixels wide along its edges ([`Zone::Resize`], none while it
-//!   is maximised), with the OS's sizing cursors.
+//!   two presses close together on the screen, the window's own move counted,
+//!   [`Pointer::window_at`]), and resized from a border a few pixels wide along its edges
+//!   ([`Zone::Resize`], none while it is maximised), with the OS's sizing cursors.
 //!
 //! Everything here is plain Rust, the same natively and in a browser, and tested without either:
 //! where each part is at a surface's size and scale ([`Layout`]), which part a point is on
@@ -589,8 +590,12 @@ pub struct Pointer {
     armed: Option<Target>,
     /// The finger whose touch began on a target, and that target.
     finger: Option<(u64, Target)>,
-    /// The last press on the top strip: when (milliseconds) and where.
+    /// The last press on the top strip: when (milliseconds) and where on the screen (the press
+    /// plus [`Pointer::origin`] then).
     last_drag: Option<(f64, f64, f64)>,
+    /// Where the window is on the screen, in physical pixels (natively winit's outer position, at
+    /// open and at each `Moved`; 0,0 where it is never told, as in a browser).
+    origin: (f64, f64),
 }
 
 impl Pointer {
@@ -602,6 +607,7 @@ impl Pointer {
             armed: None,
             finger: None,
             last_drag: None,
+            origin: (0.0, 0.0),
         }
     }
 
@@ -700,14 +706,15 @@ impl Pointer {
         self.relayout(|l| l.maximise = allowed)
     }
 
-    /// The window moved on the screen (natively; dragged by its strip, snapped, moved by the OS):
-    /// the next press on the strip is a first press, never the second of a double click. The two
-    /// presses are compared in the window's own pixels, which stay the same under a pointer that
-    /// dragged the window along, so a press, a drag, and a press again where the pointer let go
-    /// would otherwise maximise the window instead of dragging it again; Windows compares places
-    /// on the screen, where those two presses are as far apart as the window moved.
-    pub fn window_moved(&mut self) -> Outcome {
-        self.last_drag = None;
+    /// The window is at (`x`, `y`) on the screen, in physical pixels (natively; at open, and each
+    /// time it moved: dragged by its strip, snapped, moved by the OS). Two presses on the strip
+    /// are compared where they are on the screen, as Windows compares them: the window's own
+    /// pixels stay the same under a pointer that drags the window along, so a press, a drag and a
+    /// press again where the pointer let go are as far apart as the window moved (another drag),
+    /// while a first click that wobbled a pixel, and moved the window that pixel, is still the
+    /// first of a double click.
+    pub fn window_at(&mut self, x: f64, y: f64) -> Outcome {
+        self.origin = (x, y);
         Outcome::default()
     }
 
@@ -757,16 +764,17 @@ impl Pointer {
             Zone::Drag => {
                 let s = scale_of(self.layout.scale);
                 let (half_x, half_y) = (self.double.px * s / 2.0, self.double.py * s / 2.0);
+                let (sx, sy) = (x + self.origin.0, y + self.origin.1);
                 let double = self.last_drag.is_some_and(|(t0, x0, y0)| {
                     (0.0..=self.double.ms).contains(&(now - t0))
-                        && (x - x0).abs() <= half_x
-                        && (y - y0).abs() <= half_y
+                        && (sx - x0).abs() <= half_x
+                        && (sy - y0).abs() <= half_y
                 });
                 if double {
                     action = Some(Action::MaximiseRestore);
                 } else {
                     action = Some(Action::Drag);
-                    strip_press = Some((now, x, y));
+                    strip_press = Some((now, sx, sy));
                 }
             }
             Zone::Resize(edge) => action = Some(Action::Resize(edge)),
@@ -1451,15 +1459,19 @@ mod tests {
     }
 
     #[test]
-    fn a_window_moved_between_two_presses_on_the_strip_is_no_double_click() {
+    fn two_presses_on_the_strip_are_compared_where_they_are_on_the_screen() {
         for s in SCALES {
             let mut p = pointer(Host::Native, s, false);
             let at = (600.0 * s, 10.0 * s);
-            // a press on the strip drags the window along under a still pointer: the pointer is
-            // where it was in the window's own pixels when the button is let go
+            let origin = (300.0, 200.0);
+            p.window_at(origin.0, origin.1);
+            // a press on the strip drags the window along under the pointer: the pointer is where
+            // it was in the window's own pixels when the button is let go, 200 px across the screen
             p.moved(at.0, at.1);
             assert_eq!(p.pressed(0.0).action, Some(Action::Drag));
-            assert_eq!(p.window_moved(), Outcome::default());
+            for dx in [50.0, 120.0, 200.0] {
+                assert_eq!(p.window_at(origin.0 + dx, origin.1), Outcome::default());
+            }
             assert_eq!(p.released().action, None);
             // pressed again where it let go, soon after: another drag, not a maximise
             assert_eq!(p.pressed(400.0).action, Some(Action::Drag));
@@ -1470,15 +1482,57 @@ mod tests {
             // a move between a press and its second press, without the pointer's own move
             assert_eq!(p.pressed(2000.0).action, Some(Action::Drag));
             p.released();
-            p.window_moved();
+            p.window_at(origin.0 + 200.0, origin.1 + 40.0);
             assert_eq!(p.pressed(2100.0).action, Some(Action::Drag));
+            p.released();
+            // the first click wobbled a pixel while held: the OS's move loop, started at the press,
+            // moved the window that pixel and the pointer stayed put in it; Windows sees the two
+            // clicks a pixel apart on the screen, a double click, and so does Xiu
+            for (wx, wy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (1.0, -1.0)] {
+                let mut w = pointer(Host::Native, s, false);
+                w.window_at(origin.0, origin.1);
+                w.moved(at.0, at.1);
+                assert_eq!(w.pressed(5000.0).action, Some(Action::Drag), "{s}");
+                w.window_at(origin.0 + wx, origin.1 + wy);
+                w.released();
+                assert_eq!(
+                    w.pressed(5300.0).action,
+                    Some(Action::MaximiseRestore),
+                    "{s}: a wobble of {wx},{wy}"
+                );
+            }
+            // the window's move and the pointer's own in the window add up: a pixel each way is
+            // two on the screen, beyond the default square's half (2 px), two the other way none
+            let mut w = pointer(Host::Native, s, false);
+            w.window_at(origin.0, origin.1);
+            w.moved(at.0, at.1);
+            w.pressed(0.0);
+            w.window_at(origin.0 + 1.5 * s, origin.1);
+            w.moved(at.0 + 1.5 * s, at.1);
+            assert_eq!(
+                w.pressed(100.0).action,
+                Some(Action::Drag),
+                "{s}: 3 px apart"
+            );
+            let mut w = pointer(Host::Native, s, false);
+            w.window_at(origin.0, origin.1);
+            w.moved(at.0, at.1);
+            w.pressed(0.0);
+            w.window_at(origin.0 + 2.0 * s, origin.1);
+            w.moved(at.0 - 2.0 * s, at.1);
+            assert_eq!(
+                w.pressed(100.0).action,
+                Some(Action::MaximiseRestore),
+                "{s}: the same place"
+            );
             // a move does nothing else: no redraw, no cursor, the buttons as they were
             let mut q = pointer(Host::Native, s, true);
             let close = mid(q.layout().button(Button::Close));
             q.moved(close.0, close.1);
             let before = q.chrome(true);
-            assert_eq!(q.window_moved(), Outcome::default());
+            assert_eq!(q.window_at(-1200.0, 35.0), Outcome::default());
             assert_eq!(q.chrome(true), before);
+            assert_eq!(q.zone(), Zone::Target(Target::Button(Button::Close)));
             assert_eq!(click(&mut q, close, 3000.0), Some(Action::Close));
         }
     }

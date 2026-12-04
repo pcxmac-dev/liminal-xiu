@@ -118,6 +118,10 @@ mod web_input_source {
         assert!(SOURCE.contains("text: &text,") && SOURCE.contains("value: &area.value(),"));
         assert!(SOURCE.contains("\"blur\",\r\n") || SOURCE.contains("\"blur\",\n"));
         assert!(SOURCE.contains("set_timeout_with_callback_and_timeout_and_arguments_0"));
+        // full screen's change, by its standard name and WebKit's
+        assert!(
+            SOURCE.contains("for name in [\"fullscreenchange\", \"webkitfullscreenchange\"] {")
+        );
         assert!(
             SOURCE.contains(".dyn_ref::<InputEvent>()\n")
                 || SOURCE.contains(".dyn_ref::<InputEvent>()\r\n")
@@ -148,9 +152,42 @@ mod controls_source {
         source.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// The source without its line comments (a `//` outside a string to the line's end), so a
+    /// comment reworded does not fail a pin.
+    fn code(source: &str) -> String {
+        source
+            .lines()
+            .map(|line| {
+                let cut = line
+                    .match_indices("//")
+                    .map(|(i, _)| i)
+                    .find(|i| line[..*i].matches('"').count() % 2 == 0);
+                cut.map_or(line, |i| &line[..i])
+            })
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    }
+
+    #[test]
+    fn a_comment_is_not_code() {
+        assert_eq!(
+            code(
+                "let a = 1; // one
+// two
+let b = \"//\"; // three"
+            ),
+            "let a = 1; 
+
+let b = \"//\"; "
+        );
+    }
+
     #[test]
     fn the_window_is_undecorated_and_each_action_does_what_its_button_says() {
-        let w = flat(WINDOW);
+        let w = flat(&code(WINDOW));
         for pinned in [
             ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
             "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
@@ -165,8 +202,10 @@ mod controls_source {
             "let restore = self.pointer.set_restore(os::is_maximised(&window));",
             "pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),",
             "if !decorated { return Frame::default(); }",
-            // a move between two presses on the strip makes them no double click
-            "self.observe(); // no double click on the strip spans a move: the press that follows a drag is // another drag (`Pointer::window_moved`) let _ = pointer(&mut self.pointer, &event, 0.0);",
+            // two presses on the strip are compared on the screen: the window's place at open and
+            // at each move reaches the pointer
+            "} if let Ok(at) = window.outer_position() { let _ = self.pointer.window_at(f64::from(at.x), f64::from(at.y)); } self.tracker",
+            "WindowEvent::Moved(pos) => { log::debug!(\"moved to {},{}\", pos.x, pos.y); self.observe(); let _ = pointer(&mut self.pointer, &event, 0.0); }",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
         }
@@ -174,16 +213,24 @@ mod controls_source {
 
     #[test]
     fn in_a_browser_maximise_switches_full_screen_and_nothing_else_acts() {
-        let w = flat(WEB);
+        let w = flat(&code(WEB));
         for pinned in [
             "pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),",
             "Some(Action::ToggleOverlay) => self.toggle_overlay(),",
             "let full = full_screen();",
             "if let Err(e) = set_full_screen(!full) {",
-            "let root = document.document_element().ok_or(\"no document element\")?; root.request_fullscreen()",
+            "let root = document.document_element().ok_or(\"no document element\")?; call_full_screen(&root, &REQUEST_FULL_SCREEN, \"full screen refused\")",
+            "} else if full_screen() { call_full_screen(&document, &EXIT_FULL_SCREEN, \"full screen not left\")",
+            // the standard name first, then WebKit's (Safari before 16.4)
+            "const FULL_SCREEN_ELEMENT: [&str; 2] = [\"fullscreenElement\", \"webkitFullscreenElement\"];",
+            "const FULL_SCREEN_ENABLED: [&str; 2] = [\"fullscreenEnabled\", \"webkitFullscreenEnabled\"];",
+            "const REQUEST_FULL_SCREEN: [&str; 2] = [\"requestFullscreen\", \"webkitRequestFullscreen\"];",
+            "const EXIT_FULL_SCREEN: [&str; 2] = [\"exitFullscreen\", \"webkitExitFullscreen\"];",
+            // a refusal is followed and logged, never an uncaught rejection
+            "if let Ok(promise) = returned.dyn_into::<Promise>() { wasm_bindgen_futures::spawn_local(async move { if let Err(e) = JsFuture::from(promise).await { log::warn!(\"{refused}: {e:?}\"); } }); }",
             "web_input::follow_full_screen(&window);",
             "self.pointer.set_maximise(allowed);",
-            ".is_some_and(|d| d.fullscreen_enabled())",
+            ".and_then(|d| member(&d, &FULL_SCREEN_ENABLED)) .is_some_and(|v| v.as_bool() == Some(true))",
             "Some(other) => log::debug!(\"{other:?}: not in a browser\"),",
             "let restore = self.pointer.set_restore(full_screen());",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
@@ -199,6 +246,9 @@ mod controls_source {
             "drag_window",
             "drag_resize_window",
             "close(",
+            // web-sys's calls drop the promise, so a refusal is an uncaught rejection
+            "request_fullscreen()",
+            "exit_fullscreen()",
         ] {
             assert!(!w.contains(never), "web.rs: {never}");
         }

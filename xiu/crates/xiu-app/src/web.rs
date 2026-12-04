@@ -21,14 +21,18 @@
 //! and back, its glyph restore's while full screen; minimise and close are drawn disabled and do
 //! nothing, as a page cannot do either. The controls start hidden.
 //!
-//! Full screen is the whole document's (`document.documentElement.requestFullscreen()` through
-//! web-sys, no JavaScript of Xiu's own), not the canvas's alone as winit's own full screen makes
-//! it: the browser keeps the keyboard's focus only inside the full-screen element, and Xiu's
-//! textarea, which takes what is typed, pasted and composed, is the canvas's sibling; in the
-//! document's full screen it keeps the focus. Every change of full screen (the button, Esc, the
-//! browser's own) redraws the chrome, so the glyph is always the one for the page as it is. Where a page may not go full screen (`document.fullscreenEnabled` is
-//! false: an iframe without `allow="fullscreen"`, a browser with no full screen for a page),
-//! maximise is drawn disabled and does nothing, as minimise and close.
+//! Full screen is the whole document's (`document.documentElement.requestFullscreen()`, read and
+//! called from Rust, no JavaScript of Xiu's own), not the canvas's alone as winit's own full
+//! screen makes it: the browser keeps the keyboard's focus only inside the full-screen element,
+//! and Xiu's textarea, which takes what is typed, pasted and composed, is the canvas's sibling; in
+//! the document's full screen it keeps the focus. Each member is the standard one, or WebKit's
+//! prefixed one where a browser has only that (Safari before 16.4), as winit's own full screen
+//! does; a request the browser refuses is logged (its promise is followed, never left an uncaught
+//! rejection). Every change of full screen (the button, Esc, the browser's own) redraws the
+//! chrome, so the glyph is always the one for the page as it is. Where a page may not go full
+//! screen (`document.fullscreenEnabled` is false: an iframe without `allow="fullscreen"`, a
+//! browser with no full screen for a page), maximise is drawn disabled and does nothing, as
+//! minimise and close.
 //!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
@@ -37,7 +41,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use wasm_bindgen_futures::js_sys::{Function, Promise, Reflect};
 use web_sys::{HtmlCanvasElement, HtmlTextAreaElement};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
@@ -498,13 +504,29 @@ fn follow(input: Option<&HtmlTextAreaElement>, writable: &mut Follow, shown: boo
     }
 }
 
+/// Each full-screen member by its standard name, then WebKit's prefixed one (Safari before 16.4
+/// has only that), as winit's own full screen tries them.
+const FULL_SCREEN_ELEMENT: [&str; 2] = ["fullscreenElement", "webkitFullscreenElement"];
+const FULL_SCREEN_ENABLED: [&str; 2] = ["fullscreenEnabled", "webkitFullscreenEnabled"];
+const REQUEST_FULL_SCREEN: [&str; 2] = ["requestFullscreen", "webkitRequestFullscreen"];
+const EXIT_FULL_SCREEN: [&str; 2] = ["exitFullscreen", "webkitExitFullscreen"];
+
+/// The first of `names` that `target` has (a member a browser lacks reads as undefined).
+fn member(target: &JsValue, names: &[&str]) -> Option<JsValue> {
+    names.iter().find_map(|name| {
+        Reflect::get(target, &JsValue::from_str(name))
+            .ok()
+            .filter(|v| !v.is_undefined())
+    })
+}
+
 /// Whether the page is full screen now: any element of it (Xiu makes it the whole document's;
 /// a full screen made by the browser's F11 is the browser's own, not the page's, and is not).
 fn full_screen() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
-        .and_then(|d| d.fullscreen_element())
-        .is_some()
+        .and_then(|d| member(&d, &FULL_SCREEN_ELEMENT))
+        .is_some_and(|e| !e.is_null())
 }
 
 /// Whether the page may go full screen at all (`document.fullscreenEnabled`; false, or missing,
@@ -512,7 +534,26 @@ fn full_screen() -> bool {
 fn full_screen_allowed() -> bool {
     web_sys::window()
         .and_then(|w| w.document())
-        .is_some_and(|d| d.fullscreen_enabled())
+        .and_then(|d| member(&d, &FULL_SCREEN_ENABLED))
+        .is_some_and(|v| v.as_bool() == Some(true))
+}
+
+/// Calls `target`'s method (the first of `names` it has). The promise the standard one returns is
+/// followed, and a refusal logged as `refused`: web-sys's own call drops it, and a refusal then
+/// shows as an uncaught rejection. WebKit's prefixed one returns nothing.
+fn call_full_screen(target: &JsValue, names: &[&str], refused: &'static str) -> Result<(), String> {
+    let method = member(target, names)
+        .and_then(|m| m.dyn_into::<Function>().ok())
+        .ok_or("not in this browser")?;
+    let returned = method.call0(target).map_err(|e| format!("{e:?}"))?;
+    if let Ok(promise) = returned.dyn_into::<Promise>() {
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(e) = JsFuture::from(promise).await {
+                log::warn!("{refused}: {e:?}");
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Puts the whole document in full screen, the canvas and Xiu's textarea both in it (the
@@ -523,11 +564,10 @@ fn set_full_screen(on: bool) -> Result<(), String> {
         .ok_or("no document")?;
     if on {
         let root = document.document_element().ok_or("no document element")?;
-        root.request_fullscreen().map_err(|e| format!("{e:?}"))
+        call_full_screen(&root, &REQUEST_FULL_SCREEN, "full screen refused")
+    } else if full_screen() {
+        call_full_screen(&document, &EXIT_FULL_SCREEN, "full screen not left")
     } else {
-        if document.fullscreen_element().is_some() {
-            document.exit_fullscreen();
-        }
         Ok(())
     }
 }

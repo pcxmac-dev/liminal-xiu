@@ -94,12 +94,14 @@ title bar or frame): minimise, maximise (restore while maximised) and close, eac
 of 1 px strokes drawn as shapes (Microsoft's icon font is not used), no background at rest, white at 6% under the
 pointer and 4% while pressed, close #C42B1C under the pointer and #C42B1C at 90% while pressed. They minimise, maximise
 or restore, and close the window (as `exit` and the OS's close request do: its place kept). Shown or not, the window is
-moved by dragging its top strip (32 px, outside the dots and the buttons; a double click there maximises or restores
-it, as Windows does) and resized from a 4 px border along its edges (12 px from a corner, diagonally; none while
-maximised), with the OS's sizing cursors; it is never smaller than 200 x 100 px. In a browser maximise switches the page
-to full screen and back (its glyph restore's while full screen), and minimise and close are drawn disabled (their glyphs
-at 36%, never lit) and do nothing, as a page can do neither. No text is drawn under a shown button (they end at 32 px;
-the text starts at 35). The keyboard has no shortcut for them.
+moved by dragging its top strip (32 px, outside the dots and the buttons; a double click there maximises or restores it,
+as Windows does: two presses close together on the screen) and resized from a 4 px border along its edges (12 px from a
+corner, diagonally; none while maximised), with the OS's sizing cursors; it is never smaller than 200 x 100 px. In a
+browser maximise switches the page to full screen and back (its glyph restore's while full screen), and minimise and
+close are drawn disabled (their glyphs at 36%, never lit) and do nothing, as a page can do neither; so is maximise where
+the page may not go full screen (`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full
+screen for a page). No text is drawn under a shown button (they end at 32 px; the text starts at 35). The keyboard has
+no shortcut for them.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, hidden as Xiu
 starts unless `--overlay` shows its text first (as a click on the circle does), each `--type` then typed and Enter
