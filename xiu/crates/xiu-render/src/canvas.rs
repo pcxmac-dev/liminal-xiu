@@ -23,6 +23,10 @@ use crate::glyphs::{
 /// /login/xiu/grid-font where an app holds the login).
 pub const GRID_FONT_URL: &str = "grid-font";
 
+/// How long the page waits for the grid font (its answer and its body) before drawing with the
+/// browser's fonts: a login that does not answer leaves no black page.
+pub const GRID_FONT_TIMEOUT_MS: u32 = 10_000;
+
 /// The browser's glyphs: the served font, and the canvas for the rest.
 pub type WebGlyphs = Layered<FontGlyphs, CanvasGlyphs>;
 
@@ -43,10 +47,15 @@ pub fn web_glyphs(scale: f64, bytes: Option<Vec<u8>>) -> Result<WebGlyphs, Strin
 
 /// The grid's font from the login (the host's own file, [`GRID_FONT_URL`]), fetched through the
 /// browser's fetch (web-sys); an error says why there is none (an older login, no font of the
-/// list on the host, the page opened from elsewhere).
+/// list on the host, the page opened from elsewhere, no answer within [`GRID_FONT_TIMEOUT_MS`]).
 pub async fn fetch_grid_font() -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
-    let response = JsFuture::from(window.fetch_with_str(GRID_FONT_URL))
+    // the browser's own timeout signal aborts the request and the reading of its body alike
+    let init = web_sys::RequestInit::new();
+    init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(
+        GRID_FONT_TIMEOUT_MS,
+    )));
+    let response = JsFuture::from(window.fetch_with_str_and_init(GRID_FONT_URL, &init))
         .await
         .map_err(|e| format!("the fetch failed: {e:?}"))?
         .dyn_into::<web_sys::Response>()

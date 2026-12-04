@@ -238,7 +238,29 @@ def test_the_font_is_looked_for_once_and_again_when_its_file_is_gone(tmp_path, m
     assert len(calls) == 3
     monkeypatch.setattr(xiu_font, "find", lambda: calls.append(1))
     monkeypatch.setattr(xiu_font, "_found", [])
-    assert xiu_font.grid_font() is None and xiu_font.grid_font() is None and len(calls) == 4  # none, kept
+    assert xiu_font.grid_font() is None and xiu_font.grid_font() is None and len(calls) == 4  # none, kept a while
+
+
+def test_an_answer_is_kept_a_minute_then_the_fonts_are_read_again(tmp_path, monkeypatch):
+    """A font installed after the login started (Cascadia Mono per user, say) is served as a new native window
+    would pick it, without restarting the login; and none found is not kept for ever."""
+    clock = [1000.0]
+    monkeypatch.setattr(xiu_font.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(xiu_font, "_found", [])
+    found = [None]
+    calls = []
+    monkeypatch.setattr(xiu_font, "find", lambda: calls.append(1) or found[0])
+    assert xiu_font.grid_font() is None and len(calls) == 1
+    clock[0] += xiu_font.KEEP_SECONDS - 1
+    assert xiu_font.grid_font() is None and len(calls) == 1  # kept
+    p = tmp_path / "CascadiaMono.ttf"
+    p.write_bytes(font("Cascadia Mono"))
+    found[0] = Face(p, 0, ("Cascadia Mono",))
+    clock[0] += 1
+    assert xiu_font.grid_font() == found[0] and len(calls) == 2  # installed since: seen
+    clock[0] += xiu_font.KEEP_SECONDS / 2
+    assert xiu_font.grid_font() == found[0] and len(calls) == 2
+    assert xiu_font.KEEP_SECONDS == 60
 
 
 # --- the route, on a stand-in handler (no socket) ---
@@ -343,6 +365,52 @@ def test_a_file_that_is_not_a_font_too_large_or_gone_is_a_404(tmp_path, monkeypa
 def test_the_font_is_for_this_machine_only_as_every_xiu_path(served_font):
     assert _get("/xiu/grid-font", host="evil.example")[0] == 403
     assert _get("/xiu/grid-font", host="localhost:8795")[0] == 200
+
+
+def test_the_page_asks_for_the_font_at_the_path_the_login_serves():
+    """Rust's GRID_FONT_URL, relative to the page (/xiu/, or /login/xiu/ where an app holds the login), names FONT_PATH:
+    a rename on one side alone would leave every browser drawing with its own fonts."""
+    from urllib.parse import urljoin
+
+    canvas = (ROOT / "xiu" / "crates" / "xiu-render" / "src" / "canvas.rs").read_text(encoding="utf-8")
+    url = re.search(r'pub const GRID_FONT_URL: &str = "([^"]+)";', canvas).group(1)
+    assert urljoin("http://127.0.0.1:8795" + xiu.PREFIX, url) == "http://127.0.0.1:8795" + xiu.FONT_PATH
+    assert urljoin("http://127.0.0.1:8775/login" + xiu.PREFIX, url) == "http://127.0.0.1:8775/login" + xiu.FONT_PATH
+
+
+def test_held_by_an_app_the_font_is_served_under_its_login(folder, served_font):
+    """serve_object (an app holding the login as an object) hands /xiu/grid-font, the rest after /login, to the login's
+    own handler: the font goes out as on the login's own port. No socket: the request is a stand-in."""
+    from liminal_libs.apps.app import serve_object
+
+    from liminal_login.app import LoginApp
+
+    app = LoginApp(folder, log=lambda m: None, failure_delay=0)
+    try:
+        outer = _Base.__new__(_Base)
+        outer.path, outer.command, outer.request_version = "/login/xiu/grid-font", "GET", "HTTP/1.1"
+        outer.requestline = "GET /login/xiu/grid-font HTTP/1.1"
+        outer.client_address, outer.close_connection = ("127.0.0.1", 50000), True
+        outer.headers = {"Host": "127.0.0.1:8775"}
+        outer.wfile = io.BytesIO()
+        serve_object(outer, app, "GET", "/xiu/grid-font")
+    finally:
+        app.close()
+    head, _, body = outer.wfile.getvalue().partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = dict(line.split(": ", 1) for line in lines[1:])
+    assert (int(lines[0].split()[1]), body) == (200, served_font.read_bytes())
+    assert headers["Content-Type"] == "font/ttf" and headers["Cache-Control"] == xiu.FONT_CACHE
+
+
+def test_the_pages_own_css_names_the_same_fonts():
+    """The hidden text box and the failure message use the one list too (no ui-monospace)."""
+    css = (xiu.FOLDER / "xiu.css").read_text(encoding="utf-8")
+    assert "ui-monospace" not in css
+    want = ", ".join([*(f"'{f}'" if " " in f else f for f in
+                        (*xiu_font.PREFERENCES["windows"], *xiu_font.PREFERENCES["unix"])), "monospace"])
+    fonts = re.findall(r"font: [^;]*?px(?:/[\d.]+)? ([^;]+);", css)
+    assert fonts and all(f == want for f in fonts), fonts
 
 
 def test_the_routes_table_lists_the_font():

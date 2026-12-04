@@ -35,7 +35,7 @@ html, body {
   color: transparent;
   background: transparent;
   caret-color: transparent;
-  font: 16px ui-monospace, Consolas, monospace;
+  font: 16px 'Cascadia Mono', Consolas, 'Lucida Console', 'Courier New', 'DejaVu Sans Mono', 'Noto Sans Mono', 'Liberation Mono', 'Ubuntu Mono', monospace;
   white-space: pre;
 }
 
@@ -44,6 +44,6 @@ html, body {
   margin: 0;
   padding: 1.5em;
   color: #ff8a80;
-  font: 15px/1.5 ui-monospace, Consolas, monospace;
+  font: 15px/1.5 'Cascadia Mono', Consolas, 'Lucida Console', 'Courier New', 'DejaVu Sans Mono', 'Noto Sans Mono', 'Liberation Mono', 'Ubuntu Mono', monospace;
   white-space: pre-wrap;
 }

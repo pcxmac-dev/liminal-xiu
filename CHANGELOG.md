@@ -5,14 +5,20 @@
 Xiu in a browser looks as the native window does (the user: "the terminal on the right should look the same as in real
 life"; "Match the real window"). The comparison before it (native snapshot against headless Edge at a real device scale
 of 1.25, 1455x1298 px, and at 1 and 2) found the frames identical with the text hidden and, with it shown, only the
-text differing: the browser's fillText drew it 14 to 25% heavier than native's cosmic-text and swash.
+text differing: the browser's fillText drew it 12 to 23% heavier than native's cosmic-text and swash (like for like,
+the banner's rows left out: 14 to 25% with them, when the banner still named Vulkan natively and WebGPU in a browser).
 - **The same font file, the same rasteriser**: the login serves the grid font native Xiu picks, read from the host's own
   fonts at one fixed path, `/xiu/grid-font` (xiu_font.py: the folders fontdb reads, in its order, the faces' family
   names as fontdb reads them, the first family of the OS's list, the face fontdb's query picks for weight 400; only that
   one file, never a name from the request, no listing, font/ttf, font/otf or font/collection by its first bytes, kept
   for an hour, 404 when the host has none of the list). No font is bundled (D21: Cascadia Mono is OFL). The WASM fetches
   it through web-sys (no JavaScript) and draws it with cosmic-text and swash as natively; the browser's fillText draws
-  only what it lacks (CJK, emoji), and everything when the fetch fails or the file is no font.
+  only what it lacks (CJK, emoji), and everything when the fetch fails, takes over 10 s, or the file is no font.
+- **A grapheme the font holds only part of goes to the browser whole** (the review's finding): a heart, a check or a
+  warning sign with VS16 (U+2764/U+2714/U+26A0 U+FE0F), a keycap (1 U+FE0F U+20E3) and a ZWJ family were drawn in a
+  browser as the grid font's .notdef box (shaping makes the VS16 or ZWJ a space and a keycap's digit is in Cascadia, so
+  the run was not all .notdef). A grapheme with any glyph 0 is now handed on (the browser's fallback; natively Xiu's
+  hollow box where no system font has it), as 0.22.6's browser and the window draw them. Tested with those sequences.
 - **One baseline**: every glyph sits on the grid font's baseline, measured once per scale (natively 修 sat a pixel
   lower and the emoji two pixels higher, on their own fonts' lines; the browser's fillText now draws on the served
   font's baseline too).
@@ -28,9 +34,26 @@ text differing: the browser's fillText drew it 14 to 25% heavier than native's c
   after; at 1 x1.251 and x1.021; at 2 x1.140 and x1.016. 43 of the glyph line's 45 cells are now pixel-identical at
   every scale, and every row without 修 or the emoji; the two left are the browser's own (its CJK and emoji fonts). With
   no font served the browser's fonts draw everything (x1.171 at 1.25) and U+0378 is the same box as natively.
+- **Still drawn by the browser's own fonts**, so not pixel-identical to the window: everything the grid font lacks, which
+  is more than CJK and emoji. Latin-1, Greek, arrows, box drawing, shades, braille and combining marks are identical; CJK
+  and Hangul carry up to 1.34x the window's ink; symbols Cascadia lacks (U+2318, U+21E7, U+2603) come from other
+  fallback fonts than natively, and U+2717, U+2605, U+2606 and a toned emoji are heavier. Serving native's fallback
+  faces too is for stage 2. U+2800 (braille blank: in Cascadia, with no outline) is a hollow box in both, as it was
+  natively.
+- After the review: the login's font answer is kept a minute, then the fonts are read again (a font installed since is
+  served as a new window would pick it); the page's own CSS (the hidden text box, the failure message) names the same
+  list, no ui-monospace; tests tie Rust's `grid-font` to the login's `/xiu/grid-font` and serve it through
+  `serve_object` (`/login/xiu/grid-font`, no socket); LICENSE.md names js-sys and the served host font. The login's
+  pick mirrors fontdb's query, the one native logs; cosmic-text draws by its own match (a face of weight 400 exactly),
+  the same file wherever the family has a normal face (Cascadia Mono here, DejaVu Sans Mono in WSL Ubuntu).
 - Checked: cargo fmt, clippy -D warnings natively (all targets) and for wasm32 (with and without probe), Xiu's tests
-  (238), and a mutation (the old baseline restored fails its test); the login's port-free pytest selection (45, with
-  the route's tests on a stand-in handler); the comparison above at three scales.
+  (240), and mutations (the old baseline restored, and the old all-.notdef rule, each fail their tests; so do the
+  review's Python additions undone); the login's port-free pytest selection (49, with the route's tests on a stand-in
+  handler); the comparison above at three scales, unchanged by the review's fixes (x1.0209, x1.0164, x1.0159, hidden
+  0 px), and the review's marks line in headless Edge at 1.25: the heart, check, warning sign and family now drawn by
+  the browser as emoji, as in the window. Still different from the window: a keycap (the browser's colour keycap, read
+  as its shape, is a filled square; the window draws an outlined key) and a with U+20DD (the browser draws the circle,
+  clipped to the cell; the window shows the a alone).
 
 ## 0.22.6 (2026-12-03)
 

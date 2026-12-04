@@ -19,6 +19,7 @@ import re
 import struct
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -281,14 +282,18 @@ def find(platform: str | None = None, env=None, dirs=None) -> Face | None:
 
 
 _lock = threading.Lock()
-_found: list = []  # [Face | None] once looked for
+_found: list = []  # [Face | None, time.monotonic() when looked for] once looked for
+KEEP_SECONDS = 60.0  # how long an answer (a face, or none) is kept before the fonts are read again
 
 
 def grid_font(refresh: bool = False) -> Face | None:
-    """find(), once per process: looked for again when asked to, or when the file found is gone."""
+    """find(), kept KEEP_SECONDS: looked for again after that (a font installed or removed since is seen, as a new
+    native window sees it), at once when asked to or when the file found is gone."""
     with _lock:
-        if refresh or not _found or (_found[0] is not None and not _found[0].path.is_file()):
-            _found[:] = [find()]
+        now = time.monotonic()
+        if (refresh or not _found or now - _found[1] >= KEEP_SECONDS
+                or (_found[0] is not None and not _found[0].path.is_file())):
+            _found[:] = [find(), now]
         return _found[0]
 
 

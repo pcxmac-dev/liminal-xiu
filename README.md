@@ -124,8 +124,9 @@ draws with WebGPU, or WebGL when the browser gives no WebGPU adapter (`?backend=
 only; `?log=debug` logs each frame to the browser's console; `?animation=off` starts without the animation). Its text
 looks as the window's does (0.22.7): the login serves the grid font native Xiu picks, read from the host's own fonts
 (`/xiu/grid-font`: that one file, the same preference list, nothing bundled), and the WASM draws it with the window's
-own rasteriser (cosmic-text and swash), fetched by Rust through web-sys; what that font lacks (CJK, an emoji) the
-browser draws with its own fonts on the same baseline, and a character no font has is Xiu's hollow box. With no font of
+own rasteriser (cosmic-text and swash), fetched by Rust through web-sys; what that font lacks (CJK, an emoji, a symbol
+outside it, any grapheme it holds only part of) the browser draws with its own fonts on the same baseline, so those
+can differ from the window's, and a character no font has is Xiu's hollow box. With no font of
 the list on the host (404) the browser's fonts draw everything, from the same list. `whoami` says `browser`, and `exit` closes the
 session (the page stays; reload it for a new one). Build it once, and after each change, as the user (nothing
 system-wide):

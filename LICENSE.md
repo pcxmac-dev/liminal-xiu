@@ -44,7 +44,7 @@ unchanged it only needs its notice kept, a changed copy of its files would have 
 
 Direct dependencies: winit 0.30.13 (Apache-2.0), wgpu 30.0.2 (MIT OR Apache-2.0), glyphon 0.12.0 (MIT OR Apache-2.0
 OR Zlib), log, env_logger, unicode-width, unicode-segmentation, png, arboard, windows-sys, wasm-bindgen, wasm-bindgen-
-futures and web-sys (all MIT OR Apache-2.0), pollster (Apache-2.0/MIT), and Liminal's own **plugin-xiu-demos**
+futures, js-sys (in the browser build, since 0.22.7) and web-sys (all MIT OR Apache-2.0), pollster (Apache-2.0/MIT), and Liminal's own **plugin-xiu-demos**
 (pcxmac-dev/plugin-xiu-demos: the crate xiu-demos 0.1.1, fetched by git at commit f9003c3, 0BSD; the background schemes
 compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no third-party crate
 of its own beyond log and wgpu, already listed.
@@ -83,7 +83,12 @@ and runtime (Microsoft's terms: a Windows binary handed to others needs Microsof
 Microsoft's redistribution terms).
 
 At run time Xiu loads the user's own GPU driver, Vulkan loader, OpenGL and window-system libraries, and draws with the
-system's or the browser's fonts. None of them is shipped: each is under its maker's terms on the user's machine.
+system's or the browser's fonts. None of them is shipped: each is under its maker's terms on the user's machine. Since
+0.22.7 the login hands one of them, the grid font native Xiu picks (Cascadia Mono, OFL-1.1, or Consolas, Microsoft's
+terms, on Windows; DejaVu Sans Mono and the like on Linux), read-only from the host's own fonts to the browser showing
+Xiu (`/xiu/grid-font`, answered only to a request whose Host header names this machine, the one check every Xiu path
+has). It is the user's own installed copy, handed to the user's own browser; nothing of it is in the repository, a
+wheel or a build.
 
 CI only: `.github/workflows/ci.yml` runs GitHub's `actions/checkout`, `actions/setup-python`, `actions/cache` (all
 MIT) and the Rust toolchain on GitHub's runners.
