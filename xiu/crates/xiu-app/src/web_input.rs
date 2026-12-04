@@ -11,7 +11,8 @@
 //! browser sends its own as the focus leaves) is read as nobody's input.
 //!
 //! The canvas keeps its place for focus: a click on it, or a Tab into it, gives the focus to the
-//! textarea at once.
+//! textarea at once. Full screen is the whole document's (`web.rs`), so the textarea is in it and
+//! keeps the focus there.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -124,6 +125,19 @@ pub fn attach(
     });
     let _ = input.focus();
     Some(input)
+}
+
+/// The page went in or out of full screen (`fullscreenchange`, whoever did it: the button, Esc,
+/// the browser): `window` is asked for a frame, which draws the maximise or restore glyph for the
+/// page as it is now (a change that leaves the canvas's size alone brings no resize of its own).
+pub fn follow_full_screen(window: &Arc<Window>) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    listen(&document, "fullscreenchange", {
+        let window = window.clone();
+        move |_: Event| window.request_redraw()
+    });
 }
 
 /// The textarea's event `name` as plain values, and what Xiu does about it; None for an event

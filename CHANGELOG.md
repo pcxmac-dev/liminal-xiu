@@ -87,9 +87,9 @@ and look"):
   there maximises or restores it (Windows' own double-click time and distance), and a 4 px border along the edges
   resizes it (`drag_resize_window`, diagonally within 12 px of a corner, none while maximised) with the OS's sizing
   cursors. The opening place counts no frame for an undecorated window.
-- **In a browser** maximise switches the canvas to full screen and back (winit's fullscreen, no JavaScript of Xiu's
-  own), its glyph restore's while full screen (Esc leaving it too); minimise and close are drawn disabled (glyphs at
-  36%, never lit) and do nothing; nothing moves or resizes the page.
+- **In a browser** maximise switches the page to full screen and back (the whole document's, through web-sys, no
+  JavaScript of Xiu's own: see the review's fixes below), its glyph restore's while full screen (Esc leaving it too);
+  minimise and close are drawn disabled (glyphs at 36%, never lit) and do nothing; nothing moves or resizes the page.
 - The pointer's state machine (`controls::Pointer`) replaces the circle's `overlay::Toggle`: every target, the hover
   and pressed looks, the cursor (the hand on the dots, the arrow on the buttons, the sizing arrows on the border), the
   double click and the touches, tested at scales 1, 1.25 and 2. The keyboard is unchanged.
@@ -108,6 +108,27 @@ and look"):
   The native binary grows by 41 KB (9,901,056 to 9,942,528 bytes); the WASM is 8,355,928 bytes.
 - Not checked: a native window was not opened (snapshots only), so the OS's own moving, resizing, snapping, minimising
   and maximising of the undecorated window, and the double click on its strip, are untried on a screen.
+
+**After the stage 2 review:**
+- **The keyboard through full screen in a browser** (the review's finding: after maximise the focus fell to the page's
+  body and nothing typed reached the shell; after a click on the canvas keys came again, but an input method's text,
+  pastes and a phone's keyboard, which only Xiu's textarea takes, did not): winit's full screen is the canvas's alone,
+  and a browser keeps the focus only inside the full-screen element, while the textarea is the canvas's sibling. Full
+  screen is now the whole document's (`document.documentElement.requestFullscreen()` and `document.exitFullscreen()`
+  through web-sys; still no JavaScript of Xiu's own, the loader's import shims aside), so the textarea is in it and
+  keeps the focus. This departs from the spec's words "via winit": winit offers only the canvas.
+- **The glyph follows every change of full screen** (`fullscreenchange`, read in Rust): a full screen left by Esc, by
+  the page or by the browser, with the viewport already the screen's size (no resize comes), now redraws, so
+  maximise's glyph comes back (it stayed restore's).
+- **Maximise is disabled where a page may not go full screen** (`document.fullscreenEnabled` false: an iframe not
+  allowed it, a browser with no full screen for a page): drawn at 36% and doing nothing, as minimise and close
+  (`Layout::maximise`, `Pointer::set_maximise`).
+- **No double click spans a move of the window** (natively; the review's finding: a press on the strip, a drag, and a
+  press again where the pointer let go maximised the window, since the two presses are compared in the window's own
+  pixels, which a drag keeps the same): winit's `Moved` now reaches the pointer and forgets the last press
+  (`Pointer::window_moved`), as Windows, which compares places on the screen, would not see a double click there.
+- The double click's rectangle takes Windows' height too (SM_CYDOUBLECLK, the width SM_CXDOUBLECLK as before), and the
+  OS's settings go through `DoubleClick::from_os`, tested.
 
 ## 0.22.6 (2026-12-03)
 

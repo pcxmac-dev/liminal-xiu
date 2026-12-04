@@ -142,33 +142,54 @@ pub fn process_cpu_time() -> Option<std::time::Duration> {
 }
 
 /// What a double click is on this computer (0.22.7, the top strip): Windows' own setting
-/// (GetDoubleClickTime, and SM_CXDOUBLECLK at 96 DPI, logical pixels); Xiu's defaults when it
-/// cannot be read.
+/// (GetDoubleClickTime, and SM_CXDOUBLECLK and SM_CYDOUBLECLK at 96 DPI, logical pixels); Xiu's
+/// defaults for what cannot be read (`DoubleClick::from_os`).
 #[cfg(windows)]
 pub fn double_click() -> DoubleClick {
     use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXDOUBLECLK;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK};
 
-    let mut d = DoubleClick::default();
-    // SAFETY: both read a system setting and take no pointer.
-    let (ms, px) = unsafe {
+    // SAFETY: each reads a system setting and takes no pointer.
+    let (ms, width, height) = unsafe {
         (
             GetDoubleClickTime(),
             GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
+            GetSystemMetricsForDpi(SM_CYDOUBLECLK, 96),
         )
     };
-    if ms > 0 {
-        d.ms = f64::from(ms);
-    }
-    if px > 0 {
-        d.px = f64::from(px);
-    }
-    d
+    DoubleClick::from_os(ms, width, height)
 }
 
 /// Xiu's defaults elsewhere (Windows' own).
 #[cfg(not(windows))]
 pub fn double_click() -> DoubleClick {
     DoubleClick::default()
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK};
+
+    /// The double click on the top strip is this computer's: its time, and its rectangle's width
+    /// and height each from its own setting (read here the same way, at 96 DPI).
+    #[test]
+    fn a_double_click_is_windows_own_setting() {
+        let d = super::double_click();
+        // SAFETY: each reads a system setting and takes no pointer.
+        let (ms, cx, cy) = unsafe {
+            (
+                GetDoubleClickTime(),
+                GetSystemMetricsForDpi(SM_CXDOUBLECLK, 96),
+                GetSystemMetricsForDpi(SM_CYDOUBLECLK, 96),
+            )
+        };
+        assert!(ms > 0 && cx > 0 && cy > 0, "{ms} {cx} {cy}");
+        assert_eq!(
+            (d.ms, d.px, d.py),
+            (f64::from(ms), f64::from(cx), f64::from(cy))
+        );
+    }
 }

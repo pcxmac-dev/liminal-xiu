@@ -18,9 +18,17 @@
 //!
 //! Beside it the green dot shows or hides the window's controls (`xiu_core::controls`, 0.22.7),
 //! drawn as natively in the canvas's top-right corner: maximise switches the page to full screen
-//! and back (winit's fullscreen, no JavaScript of Xiu's own), its glyph restore's while full
-//! screen; minimise and close are drawn disabled and do nothing, as a page cannot do either. The
-//! controls start hidden.
+//! and back, its glyph restore's while full screen; minimise and close are drawn disabled and do
+//! nothing, as a page cannot do either. The controls start hidden.
+//!
+//! Full screen is the whole document's (`document.documentElement.requestFullscreen()` through
+//! web-sys, no JavaScript of Xiu's own), not the canvas's alone as winit's own full screen makes
+//! it: the browser keeps the keyboard's focus only inside the full-screen element, and Xiu's
+//! textarea, which takes what is typed, pasted and composed, is the canvas's sibling; in the
+//! document's full screen it keeps the focus. Every change of full screen (the button, Esc, the
+//! browser's own) redraws the chrome, so the glyph is always the one for the page as it is. Where a page may not go full screen (`document.fullscreenEnabled` is
+//! false: an iframe without `allow="fullscreen"`, a browser with no full screen for a page),
+//! maximise is drawn disabled and does nothing, as minimise and close.
 //!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
@@ -36,7 +44,7 @@ use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{Window, WindowId};
 use xiu_core::RenderBackend;
 use xiu_core::backend::{BACKEND_QUERY, query_value, web_attempt_order};
 use xiu_core::controls::{Action, DoubleClick, Host, Layout, Outcome, Pointer};
@@ -171,6 +179,14 @@ impl WebXiu {
             log::warn!("no textarea for typing could be made: keys go to the canvas");
             let _ = canvas.focus();
         }
+        // in or out of full screen, by the button, Esc or the browser: the chrome is drawn for the
+        // page as it is now
+        web_input::follow_full_screen(&window);
+        let allowed = full_screen_allowed();
+        if !allowed {
+            log::info!("this page may not go full screen: maximise is disabled");
+        }
+        self.pointer.set_maximise(allowed);
         let scale = window.scale_factor();
         self.pointer.set_scale(scale);
         let size = window.inner_size();
@@ -258,7 +274,7 @@ impl WebXiu {
         // the controls follow the canvas's corner, and the page in or out of full screen (also
         // left by Esc, or by the browser)
         let mut moved = self.pointer.set_size((size.width, size.height));
-        let restore = self.pointer.set_restore(window.fullscreen().is_some());
+        let restore = self.pointer.set_restore(full_screen());
         moved.cursor = restore.cursor.or(moved.cursor);
         show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
@@ -351,7 +367,7 @@ impl WebXiu {
                 self.after(Effect::Redraw);
             }
             Some(Action::MaximiseRestore) => {
-                let full = window.fullscreen().is_some();
+                let full = full_screen();
                 log::info!(
                     "{}",
                     if full {
@@ -360,7 +376,12 @@ impl WebXiu {
                         "full screen"
                     }
                 );
-                window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));
+                if let Err(e) = set_full_screen(!full) {
+                    log::warn!(
+                        "full screen {}: {e}",
+                        if full { "not left" } else { "refused" }
+                    );
+                }
                 self.after(Effect::Redraw);
             }
             Some(other) => log::debug!("{other:?}: not in a browser"),
@@ -474,6 +495,40 @@ fn follow(input: Option<&HtmlTextAreaElement>, writable: &mut Follow, shown: boo
     if shown && refocus && focused {
         let _ = input.blur();
         let _ = input.focus();
+    }
+}
+
+/// Whether the page is full screen now: any element of it (Xiu makes it the whole document's;
+/// a full screen made by the browser's F11 is the browser's own, not the page's, and is not).
+fn full_screen() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.fullscreen_element())
+        .is_some()
+}
+
+/// Whether the page may go full screen at all (`document.fullscreenEnabled`; false, or missing,
+/// in an iframe not allowed it and in a browser without full screen for a page).
+fn full_screen_allowed() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_some_and(|d| d.fullscreen_enabled())
+}
+
+/// Puts the whole document in full screen, the canvas and Xiu's textarea both in it (the
+/// browser keeps the focus only inside the full-screen element), or takes it out.
+fn set_full_screen(on: bool) -> Result<(), String> {
+    let document = web_sys::window()
+        .and_then(|w| w.document())
+        .ok_or("no document")?;
+    if on {
+        let root = document.document_element().ok_or("no document element")?;
+        root.request_fullscreen().map_err(|e| format!("{e:?}"))
+    } else {
+        if document.fullscreen_element().is_some() {
+            document.exit_fullscreen();
+        }
+        Ok(())
     }
 }
 

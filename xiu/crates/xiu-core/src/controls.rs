@@ -12,9 +12,11 @@
 //!   46 x 32 px, flush in the top-right corner ([`button`]), a 10 x 10 px glyph of 1 px strokes
 //!   centred in each ([`glyph`]). Natively they minimise, maximise or restore, and close (through
 //!   Xiu's own clean exit). In a browser maximise switches full screen on and off, and minimise and
-//!   close are drawn disabled and do nothing ([`Host::enabled`]).
+//!   close are drawn disabled and do nothing ([`Host::enabled`]); so is maximise where the page may
+//!   not go full screen (an iframe not allowed it, a phone's browser without it: [`Layout::maximise`]).
 //! - Natively the window has no OS frame: it is moved by dragging its top strip outside the dots
-//!   and the buttons ([`Zone::Drag`], a double click there maximises or restores, as Windows does),
+//!   and the buttons ([`Zone::Drag`], a double click there maximises or restores, as Windows does:
+//!   two presses with the window not moved between them, [`Pointer::window_moved`]),
 //!   and resized from a border a few pixels wide along its edges ([`Zone::Resize`], none while it
 //!   is maximised), with the OS's sizing cursors.
 //!
@@ -65,8 +67,9 @@ pub const MIN_SIZE_PX: (f64, f64) = (200.0, 100.0);
 /// Two presses on the top strip this close in time make a double click (Windows' default; the OS's
 /// own setting is read natively where there is one).
 pub const DOUBLE_CLICK_MS: f64 = 500.0;
-/// ... and this close in place: the side of the square, centred on the first press, the second
-/// must land in at scale 1 (Windows' SM_CXDOUBLECLK).
+/// ... and this close in place: the sides of the rectangle, centred on the first press, the second
+/// must land in at scale 1 (Windows' SM_CXDOUBLECLK across and SM_CYDOUBLECLK down, both 4 by
+/// default).
 pub const DOUBLE_CLICK_PX: f64 = 4.0;
 
 /// The green dot on a surface at `scale`: the red circle's size and row, 20 px to its right, its
@@ -311,7 +314,8 @@ pub enum Zone {
 }
 
 /// Where everything is now: the surface's size and scale, where Xiu runs, whether the controls are
-/// shown, and whether the window is maximised or full screen (`restore`).
+/// shown, whether the window is maximised or full screen (`restore`), and whether maximise can act
+/// at all (`maximise`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub size: (u32, u32),
@@ -319,6 +323,11 @@ pub struct Layout {
     pub host: Host,
     pub controls: bool,
     pub restore: bool,
+    /// Whether maximise can act here: always natively; in a browser only where the page may go
+    /// full screen (`document.fullscreenEnabled`: not in an iframe without `allow="fullscreen"`,
+    /// not in a browser that has no full screen for a page). Where it cannot, maximise is drawn
+    /// disabled and does nothing, as minimise and close are.
+    pub maximise: bool,
 }
 
 impl Layout {
@@ -331,6 +340,7 @@ impl Layout {
             host,
             controls: SHOWN_AT_START,
             restore: false,
+            maximise: true,
         }
     }
 
@@ -350,12 +360,18 @@ impl Layout {
         glyph(b, self.restore, self.button(b), self.scale)
     }
 
+    /// Whether `button` can act here (it is drawn disabled where it cannot): enabled where Xiu runs
+    /// ([`Host::enabled`]), and maximise only where it can act at all (`maximise`).
+    pub fn usable(&self, button: Button) -> bool {
+        self.host.enabled(button) && (button != Button::Maximise || self.maximise)
+    }
+
     /// Whether a click or a tap on `target` does something now: the dots always; a button while
-    /// the controls are shown, if it is enabled where Xiu runs.
+    /// the controls are shown, if it can act here ([`Layout::usable`]).
     pub fn enabled(&self, target: Target) -> bool {
         match target {
             Target::Red | Target::Green => true,
-            Target::Button(b) => self.controls && self.host.enabled(b),
+            Target::Button(b) => self.controls && self.usable(b),
         }
     }
 
@@ -522,12 +538,13 @@ pub struct Outcome {
     pub redraw: bool,
 }
 
-/// What a double click is: how close in time (milliseconds) and in place (the side of a square,
-/// logical pixels) the second press must be.
+/// What a double click is: how close in time (milliseconds) and in place (the width `px` and the
+/// height `py` of a rectangle, logical pixels) the second press must be.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DoubleClick {
     pub ms: f64,
     pub px: f64,
+    pub py: f64,
 }
 
 impl Default for DoubleClick {
@@ -535,6 +552,21 @@ impl Default for DoubleClick {
         DoubleClick {
             ms: DOUBLE_CLICK_MS,
             px: DOUBLE_CLICK_PX,
+            py: DOUBLE_CLICK_PX,
+        }
+    }
+}
+
+impl DoubleClick {
+    /// The OS's own setting as it reads it (Windows: GetDoubleClickTime, and SM_CXDOUBLECLK and
+    /// SM_CYDOUBLECLK at 96 DPI); a value that is not there (0, or below) keeps Xiu's default.
+    pub fn from_os(ms: u32, width: i32, height: i32) -> Self {
+        let d = DoubleClick::default();
+        let or = |v: i32, default: f64| if v > 0 { f64::from(v) } else { default };
+        DoubleClick {
+            ms: if ms > 0 { f64::from(ms) } else { d.ms },
+            px: or(width, d.px),
+            py: or(height, d.py),
         }
     }
 }
@@ -605,7 +637,7 @@ impl Pointer {
     /// How `button` looks now.
     pub fn look(&self, button: Button) -> Look {
         let target = Target::Button(button);
-        if !self.layout.host.enabled(button) {
+        if !self.layout.usable(button) {
             Look::Disabled
         } else if (self.armed == Some(target) && self.zone() == Zone::Target(target))
             || self.finger.is_some_and(|(_, t)| t == target)
@@ -663,6 +695,22 @@ impl Pointer {
         self.relayout(|l| l.restore = restore)
     }
 
+    /// Whether maximise can act at all (in a browser, whether the page may go full screen).
+    pub fn set_maximise(&mut self, allowed: bool) -> Outcome {
+        self.relayout(|l| l.maximise = allowed)
+    }
+
+    /// The window moved on the screen (natively; dragged by its strip, snapped, moved by the OS):
+    /// the next press on the strip is a first press, never the second of a double click. The two
+    /// presses are compared in the window's own pixels, which stay the same under a pointer that
+    /// dragged the window along, so a press, a drag, and a press again where the pointer let go
+    /// would otherwise maximise the window instead of dragging it again; Windows compares places
+    /// on the screen, where those two presses are as far apart as the window moved.
+    pub fn window_moved(&mut self) -> Outcome {
+        self.last_drag = None;
+        Outcome::default()
+    }
+
     /// What a click or a tap on `target` does.
     fn activate(&mut self, target: Target) -> Action {
         match target {
@@ -707,11 +755,12 @@ impl Pointer {
         match self.layout.zone(x, y) {
             Zone::Target(t) if self.layout.enabled(t) => self.armed = Some(t),
             Zone::Drag => {
-                let half = self.double.px * scale_of(self.layout.scale) / 2.0;
+                let s = scale_of(self.layout.scale);
+                let (half_x, half_y) = (self.double.px * s / 2.0, self.double.py * s / 2.0);
                 let double = self.last_drag.is_some_and(|(t0, x0, y0)| {
                     (0.0..=self.double.ms).contains(&(now - t0))
-                        && (x - x0).abs() <= half
-                        && (y - y0).abs() <= half
+                        && (x - x0).abs() <= half_x
+                        && (y - y0).abs() <= half_y
                 });
                 if double {
                     action = Some(Action::MaximiseRestore);
@@ -799,6 +848,7 @@ mod tests {
             host,
             controls,
             restore,
+            maximise: true,
         }
     }
 
@@ -1354,11 +1404,119 @@ mod tests {
             // the OS's own setting
             let mut slow = Pointer::new(
                 layout(Host::Native, s, false, false),
-                DoubleClick { ms: 900.0, px: 4.0 },
+                DoubleClick::from_os(900, 4, 4),
             );
             slow.moved(at.0, at.1);
             slow.pressed(0.0);
             assert_eq!(slow.pressed(800.0).action, Some(Action::MaximiseRestore));
+            // the width across and the height down, each its own (SM_CXDOUBLECLK, SM_CYDOUBLECLK)
+            let tall = DoubleClick::from_os(500, 4, 12);
+            for (dx, dy, double) in [
+                (0.0, 5.5, true),
+                (0.0, -5.0, true),
+                (0.0, 6.5, false),
+                (2.0, 0.0, true),
+                (2.5, 0.0, false),
+            ] {
+                let mut p = Pointer::new(layout(Host::Native, s, false, false), tall);
+                p.moved(at.0, at.1);
+                p.pressed(0.0);
+                p.moved(at.0 + dx * s, at.1 + dy * s);
+                let want = if double {
+                    Action::MaximiseRestore
+                } else {
+                    Action::Drag
+                };
+                assert_eq!(p.pressed(100.0).action, Some(want), "{s} {dx},{dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_os_s_double_click_setting_is_taken_where_it_reads_one() {
+        assert_eq!(DoubleClick::from_os(0, 0, 0), DoubleClick::default());
+        assert_eq!(DoubleClick::from_os(0, -1, -4), DoubleClick::default());
+        assert_eq!(
+            DoubleClick::from_os(700, 6, 10),
+            DoubleClick {
+                ms: 700.0,
+                px: 6.0,
+                py: 10.0
+            }
+        );
+        let d = DoubleClick::from_os(0, 8, 0);
+        assert_eq!((d.ms, d.px, d.py), (DOUBLE_CLICK_MS, 8.0, DOUBLE_CLICK_PX));
+        let d = DoubleClick::from_os(400, 0, 9);
+        assert_eq!((d.ms, d.px, d.py), (400.0, DOUBLE_CLICK_PX, 9.0));
+    }
+
+    #[test]
+    fn a_window_moved_between_two_presses_on_the_strip_is_no_double_click() {
+        for s in SCALES {
+            let mut p = pointer(Host::Native, s, false);
+            let at = (600.0 * s, 10.0 * s);
+            // a press on the strip drags the window along under a still pointer: the pointer is
+            // where it was in the window's own pixels when the button is let go
+            p.moved(at.0, at.1);
+            assert_eq!(p.pressed(0.0).action, Some(Action::Drag));
+            assert_eq!(p.window_moved(), Outcome::default());
+            assert_eq!(p.released().action, None);
+            // pressed again where it let go, soon after: another drag, not a maximise
+            assert_eq!(p.pressed(400.0).action, Some(Action::Drag));
+            // and that press is the first of a double click again, if the window stays
+            p.released();
+            assert_eq!(p.pressed(700.0).action, Some(Action::MaximiseRestore));
+            p.released();
+            // a move between a press and its second press, without the pointer's own move
+            assert_eq!(p.pressed(2000.0).action, Some(Action::Drag));
+            p.released();
+            p.window_moved();
+            assert_eq!(p.pressed(2100.0).action, Some(Action::Drag));
+            // a move does nothing else: no redraw, no cursor, the buttons as they were
+            let mut q = pointer(Host::Native, s, true);
+            let close = mid(q.layout().button(Button::Close));
+            q.moved(close.0, close.1);
+            let before = q.chrome(true);
+            assert_eq!(q.window_moved(), Outcome::default());
+            assert_eq!(q.chrome(true), before);
+            assert_eq!(click(&mut q, close, 3000.0), Some(Action::Close));
+        }
+    }
+
+    #[test]
+    fn where_a_page_cannot_go_full_screen_maximise_is_disabled_too() {
+        for s in SCALES {
+            let mut p = pointer(Host::Browser, s, true);
+            let at = mid(p.layout().button(Button::Maximise));
+            p.moved(at.0, at.1);
+            assert_eq!(p.look(Button::Maximise), Look::Hover);
+            let off = p.set_maximise(false);
+            assert!(off.redraw, "{s}: drawn disabled at once");
+            assert!(!p.layout().usable(Button::Maximise));
+            assert_eq!(p.look(Button::Maximise), Look::Disabled);
+            assert_eq!(
+                p.chrome(false).looks,
+                [Look::Disabled, Look::Disabled, Look::Disabled]
+            );
+            assert!(!p.layout().enabled(Target::Button(Button::Maximise)));
+            assert_eq!(click(&mut p, at, 0.0), None);
+            assert!(!p.held());
+            p.touch_started(1, at.0, at.1);
+            assert!(!p.held());
+            assert_eq!(p.touch_ended(1, at.0, at.1).action, None);
+            // the green dot still shows and hides the controls
+            assert_eq!(
+                click(&mut p, (30.0 * s, 14.0 * s), 0.0),
+                Some(Action::ToggleControls)
+            );
+            // allowed again (a page moved out of its iframe never is, but the rule is one way)
+            let mut q = pointer(Host::Browser, s, true);
+            q.set_maximise(false);
+            assert!(q.set_maximise(true).redraw);
+            assert_eq!(q.look(Button::Maximise), Look::Rest);
+            assert_eq!(click(&mut q, at, 0.0), Some(Action::MaximiseRestore));
+            // natively the flag is never cleared, and it is on as Xiu starts
+            assert!(Layout::new(Host::Native).maximise && Layout::new(Host::Browser).maximise);
         }
     }
 

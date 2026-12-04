@@ -543,6 +543,9 @@ impl ApplicationHandler for Xiu {
             WindowEvent::Moved(pos) => {
                 log::debug!("moved to {},{}", pos.x, pos.y);
                 self.observe();
+                // no double click on the strip spans a move: the press that follows a drag is
+                // another drag (`Pointer::window_moved`)
+                let _ = pointer(&mut self.pointer, &event, 0.0);
             }
             WindowEvent::RedrawRequested => {
                 if self.revealed {

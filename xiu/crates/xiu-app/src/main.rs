@@ -165,6 +165,8 @@ mod controls_source {
             "let restore = self.pointer.set_restore(os::is_maximised(&window));",
             "pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),",
             "if !decorated { return Frame::default(); }",
+            // a move between two presses on the strip makes them no double click
+            "self.observe(); // no double click on the strip spans a move: the press that follows a drag is // another drag (`Pointer::window_moved`) let _ = pointer(&mut self.pointer, &event, 0.0);",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
         }
@@ -176,15 +178,23 @@ mod controls_source {
         for pinned in [
             "pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),",
             "Some(Action::ToggleOverlay) => self.toggle_overlay(),",
-            "let full = window.fullscreen().is_some();",
-            "window.set_fullscreen((!full).then_some(Fullscreen::Borderless(None)));",
+            "let full = full_screen();",
+            "if let Err(e) = set_full_screen(!full) {",
+            "let root = document.document_element().ok_or(\"no document element\")?; root.request_fullscreen()",
+            "web_input::follow_full_screen(&window);",
+            "self.pointer.set_maximise(allowed);",
+            ".is_some_and(|d| d.fullscreen_enabled())",
             "Some(other) => log::debug!(\"{other:?}: not in a browser\"),",
-            "let restore = self.pointer.set_restore(window.fullscreen().is_some());",
+            "let restore = self.pointer.set_restore(full_screen());",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
         ] {
             assert!(w.contains(pinned), "web.rs: {pinned}");
         }
         for never in [
+            // winit's full screen is the canvas's alone, and the textarea beside it then loses
+            // the keyboard (0.22.7 stage 2's review)
+            "set_fullscreen",
+            "window.fullscreen()",
             "set_minimized",
             "drag_window",
             "drag_resize_window",

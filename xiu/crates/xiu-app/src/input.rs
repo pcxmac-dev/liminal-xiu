@@ -93,9 +93,11 @@ pub fn is_overlay_shortcut(
 /// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the dots,
 /// the window's controls, its top strip and its border (`xiu_core::controls`), `now` milliseconds
 /// into the window's clock (for a double click); none for an event that is not the pointer's.
-/// Positions are in physical pixels, natively and in a browser.
+/// Positions are in physical pixels, natively and in a browser. The window moving on the screen is
+/// the pointer's too: no double click spans it ([`Pointer::window_moved`]).
 pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome> {
     let outcome = match event {
+        WindowEvent::Moved(_) => p.window_moved(),
         WindowEvent::CursorMoved { position, .. } => p.moved(position.x, position.y),
         WindowEvent::CursorLeft { .. } => p.left(),
         WindowEvent::MouseInput {
@@ -416,6 +418,40 @@ mod tests {
         pointer(&mut t, &release, 1050.0);
         assert_eq!(
             pointer(&mut t, &press, 1300.0).unwrap().action,
+            Some(Action::MaximiseRestore)
+        );
+    }
+
+    #[test]
+    fn a_press_a_drag_and_a_press_again_where_it_let_go_drags_again() {
+        let mut t = native(1.25);
+        let press = button(ElementState::Pressed, MouseButton::Left);
+        let release = button(ElementState::Released, MouseButton::Left);
+        let moved_to = |x: i32, y: i32| WindowEvent::Moved(PhysicalPosition::new(x, y));
+        pointer(&mut t, &moved(750.0, 12.0), 0.0);
+        assert_eq!(
+            pointer(&mut t, &press, 0.0).unwrap().action,
+            Some(Action::Drag)
+        );
+        // the OS drags the window 200 px under the pointer: winit says where it went, and the
+        // pointer stays where it was in the window
+        for x in [140, 240, 340] {
+            assert_eq!(
+                pointer(&mut t, &moved_to(x, 80), 100.0),
+                Some(Outcome::default())
+            );
+        }
+        pointer(&mut t, &release, 250.0);
+        // pressed again 150 ms later, the mouse not moved: another drag, as on Windows' own title
+        // bar (its places on the screen are 200 px apart)
+        assert_eq!(
+            pointer(&mut t, &press, 400.0).unwrap().action,
+            Some(Action::Drag)
+        );
+        // a double click with the window still is one
+        pointer(&mut t, &release, 450.0);
+        assert_eq!(
+            pointer(&mut t, &press, 600.0).unwrap().action,
             Some(Action::MaximiseRestore)
         );
     }
