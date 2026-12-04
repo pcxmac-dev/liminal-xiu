@@ -400,7 +400,10 @@ mod tests {
         let at = |x: f64, y: f64| moved(x, y);
         let press = button(ElementState::Pressed, MouseButton::Left);
         let release = button(ElementState::Released, MouseButton::Left);
-        pointer(&mut t, &at(30.0, 14.0), 0.0);
+        // the green dot's centre, as the controls place it (34,14 at scale 1 since 0.22.8)
+        let g = xiu_core::controls::green(1.0);
+        assert_eq!((g.x, g.y), (34.0, 14.0));
+        pointer(&mut t, &at(g.x, g.y), 0.0);
         pointer(&mut t, &press, 0.0);
         let up = pointer(&mut t, &release, 10.0).unwrap();
         assert_eq!(up.action, Some(Action::ToggleControls));
