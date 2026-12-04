@@ -18,7 +18,16 @@ the banner's rows left out: 14 to 25% with them, when the banner still named Vul
   warning sign with VS16 (U+2764/U+2714/U+26A0 U+FE0F), a keycap (1 U+FE0F U+20E3) and a ZWJ family were drawn in a
   browser as the grid font's .notdef box (shaping makes the VS16 or ZWJ a space and a keycap's digit is in Cascadia, so
   the run was not all .notdef). A grapheme with any glyph 0 is now handed on (the browser's fallback; natively Xiu's
-  hollow box where no system font has it), as 0.22.6's browser and the window draw them. Tested with those sequences.
+  hollow box where no system font has it), as 0.22.6's browser and the window draw them. Tested on every font of the
+  OS's list the system has (all four on Windows): a keycap, a ZWJ family, an emoji, U+0378 and 修 handed on by each,
+  and every other sequence drawn exactly when the font holds all its glyphs, so the test holds wherever it runs (DejaVu
+  Sans Mono, the Linux grid font, has the heart, check and warning sign: there they are drawn, as Linux's window draws
+  them).
+- **A glyph the font holds without ink is drawn blank**: U+2800 (braille blank, what braille graphs fill their empty
+  areas with) is in Cascadia with no outline, and was a hollow box in the window and the browser alike; a grapheme
+  whose glyphs are all found is now drawn as they are, blank too (handed on only when swash cannot render one).
+- **A browser without AbortSignal.timeout** (Safari before 16, Chrome and Edge before 103, Firefox before 100; WebGL2
+  is older) fetches the grid font without the timeout rather than stopping Xiu with the binding's TypeError.
 - **One baseline**: every glyph sits on the grid font's baseline, measured once per scale (natively 修 sat a pixel
   lower and the emoji two pixels higher, on their own fonts' lines; the browser's fillText now draws on the served
   font's baseline too).
@@ -38,8 +47,7 @@ the banner's rows left out: 14 to 25% with them, when the banner still named Vul
   is more than CJK and emoji. Latin-1, Greek, arrows, box drawing, shades, braille and combining marks are identical; CJK
   and Hangul carry up to 1.34x the window's ink; symbols Cascadia lacks (U+2318, U+21E7, U+2603) come from other
   fallback fonts than natively, and U+2717, U+2605, U+2606 and a toned emoji are heavier. Serving native's fallback
-  faces too is for stage 2. U+2800 (braille blank: in Cascadia, with no outline) is a hollow box in both, as it was
-  natively.
+  faces too is for stage 2.
 - After the review: the login's font answer is kept a minute, then the fonts are read again (a font installed since is
   served as a new window would pick it); the page's own CSS (the hidden text box, the failure message) names the same
   list, no ui-monospace; tests tie Rust's `grid-font` to the login's `/xiu/grid-font` and serve it through

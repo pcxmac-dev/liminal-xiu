@@ -50,11 +50,17 @@ pub fn web_glyphs(scale: f64, bytes: Option<Vec<u8>>) -> Result<WebGlyphs, Strin
 /// list on the host, the page opened from elsewhere, no answer within [`GRID_FONT_TIMEOUT_MS`]).
 pub async fn fetch_grid_font() -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
-    // the browser's own timeout signal aborts the request and the reading of its body alike
+    // the browser's own timeout signal aborts the request and the reading of its body alike;
+    // a browser older than AbortSignal.timeout (Safari 16, Chrome 103, Firefox 100: younger than
+    // WebGL2) fetches without one rather than stopping Xiu with its TypeError
     let init = web_sys::RequestInit::new();
-    init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(
-        GRID_FONT_TIMEOUT_MS,
-    )));
+    if has_abort_timeout() {
+        init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(
+            GRID_FONT_TIMEOUT_MS,
+        )));
+    } else {
+        log::warn!("no AbortSignal.timeout in this browser: the grid font is fetched without one");
+    }
     let response = JsFuture::from(window.fetch_with_str_and_init(GRID_FONT_URL, &init))
         .await
         .map_err(|e| format!("the fetch failed: {e:?}"))?
@@ -75,6 +81,15 @@ pub async fn fetch_grid_font() -> Result<Vec<u8>, String> {
         return Err("an empty body".into());
     }
     Ok(bytes)
+}
+
+/// Whether the browser has AbortSignal.timeout (web-sys's binding throws where it is missing).
+fn has_abort_timeout() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"AbortSignal".into())
+        .ok()
+        .filter(|signal| signal.is_function())
+        .and_then(|signal| js_sys::Reflect::has(&signal, &"timeout".into()).ok())
+        .unwrap_or(false)
 }
 
 /// The OS the browser says it runs on (navigator.platform), for the font list.

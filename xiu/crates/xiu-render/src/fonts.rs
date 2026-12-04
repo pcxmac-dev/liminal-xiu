@@ -257,7 +257,9 @@ impl FontSource for FontGlyphs {
         if !holds_every_glyph(&ids) {
             return grapheme.trim().is_empty().then_some(out);
         }
-        let mut drew = false;
+        // every glyph is found: what they draw is the grapheme, a blank too (U+2800 in Cascadia
+        // Mono has no outline), unless swash cannot render one of them
+        let mut rendered = true;
         for run in buffer.layout_runs() {
             if run.glyphs.is_empty() {
                 continue;
@@ -272,6 +274,7 @@ impl FontSource for FontGlyphs {
                     .get_image(&mut self.fonts, physical.cache_key)
                     .clone()
                 else {
+                    rendered = false;
                     continue;
                 };
                 let p = image.placement;
@@ -297,12 +300,11 @@ impl FontSource for FontGlyphs {
                         };
                         let at = (ty * w + tx) as usize;
                         out[at] = out[at].max(coverage);
-                        drew = true;
                     }
                 }
             }
         }
-        (drew || grapheme.trim().is_empty()).then_some(out)
+        (rendered || grapheme.trim().is_empty()).then_some(out)
     }
 
     fn describe(&self) -> String {
@@ -490,21 +492,90 @@ mod tests {
         // an unassigned code point and 修 are not in a monospace Latin font: handed to the browser
         assert_eq!(served.draw("\u{0378}", w, h), None);
         assert_eq!(served.draw("修", w * 2, h), None);
-        // and so is a sequence the font holds only part of (the review's probe: shaping gave
-        // [0, 861], [676, 861, 0] and [0, 861, 0, 861, 0] in Cascadia Mono): a VS16 emoji, a
-        // keycap, a ZWJ family, and the lone emoji beside them
-        for sequence in [
-            "\u{2764}\u{FE0F}",
-            "\u{2714}\u{FE0F}",
-            "\u{26A0}\u{FE0F}",
+        // and every font of this OS's list the system has, served alone as the login would
+        let listed = served_list_fonts();
+        assert!(
+            listed.iter().any(|(_, f)| *f == family),
+            "{family} is of the list"
+        );
+        for (bytes, family) in listed {
+            let mut served = FontGlyphs::from_bytes(bytes, 1.25).expect("a listed font reads");
+            assert_eq!(served.family(), Some(family.as_str()));
+            hands_on_exactly_what_it_lacks(&mut served);
+        }
+    }
+
+    /// The glyph ids `text` shapes to in `font` (0: the font's .notdef).
+    fn glyph_ids(font: &mut FontGlyphs, text: &str) -> Vec<u16> {
+        font.shaped(text)
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// Every file of this OS's list the system has, each with the family it is picked by.
+    fn served_list_fonts() -> Vec<(Vec<u8>, String)> {
+        let fonts = FontSystem::new();
+        monospace_preferences(FontOs::native())
+            .iter()
+            .filter_map(|family| {
+                let id = fonts.db().query(&fontdb::Query {
+                    families: &[Family::Name(family)],
+                    ..fontdb::Query::default()
+                })?;
+                let path = match &fonts.db().face(id)?.source {
+                    fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                        path.clone()
+                    }
+                    fontdb::Source::Binary(_) => return None,
+                };
+                Some((std::fs::read(path).ok()?, family.to_string()))
+            })
+            .collect()
+    }
+
+    /// A served font draws a grapheme exactly when it holds every glyph of it, and hands on the
+    /// rest whole: never a .notdef box among glyphs it has.
+    fn hands_on_exactly_what_it_lacks(served: &mut FontGlyphs) {
+        let family = served.family().unwrap_or("its monospace").to_string();
+        let (w, h) = (served.cell().width as u16, served.cell().height as u16);
+        // handed on by every font of either list: a keycap (the digit is there, U+20E3 is not;
+        // the old all-.notdef rule drew [676, 861, 0] in Cascadia Mono and [20, 3, 0] in DejaVu
+        // Sans Mono with a .notdef box), a ZWJ family, an emoji, an unassigned code point, 修
+        for text in [
             "1\u{FE0F}\u{20E3}",
             "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
             "\u{1F642}",
+            "\u{0378}",
+            "修",
         ] {
             assert_eq!(
-                served.draw(sequence, w * 2, h),
+                served.draw(text, w * 2, h),
                 None,
-                "{sequence:?} is handed on"
+                "{family}: {text:?} is handed on"
+            );
+        }
+        // the rest depends on the font: a heart, check and warning sign with VS16 are handed on
+        // in Cascadia Mono ([0, 861]: no heart) and drawn in DejaVu Sans Mono ([2883, 3]: the
+        // heart, the VS16 a space), as each OS's own window draws them; a braille blank is a
+        // glyph without ink in Cascadia Mono (drawn blank) and missing in DejaVu Sans Mono
+        for text in [
+            "\u{2764}\u{FE0F}",
+            "\u{2714}\u{FE0F}",
+            "\u{26A0}\u{FE0F}",
+            "\u{2764}",
+            "a\u{20DD}",
+            "x\u{0332}",
+            "\u{2800}",
+            "a",
+            " ",
+        ] {
+            let ids = glyph_ids(served, text);
+            let drawn = served.draw(text, w * 2, h);
+            assert_eq!(
+                drawn.is_some(),
+                !ids.is_empty() && !ids.contains(&0),
+                "{family}: {text:?} shapes to {ids:?}"
             );
         }
     }
@@ -530,6 +601,25 @@ mod tests {
         let (w, h) = (font.cell().width as u16, font.cell().height as u16);
         assert_eq!(font.draw("\u{0378}\u{FE0F}", w, h), None);
         assert_eq!(font.draw("\u{0378}", w, h), None);
+    }
+
+    #[test]
+    fn natively_a_glyph_the_font_holds_without_ink_is_blank_not_a_box() {
+        // U+2800 (braille blank, the empty areas of braille graphs): Cascadia Mono has it, with
+        // no outline; where the grid font lacks it the hollow box stays
+        let mut native = system_glyphs(1.25);
+        let Some(font) = native.font_mut() else {
+            return;
+        };
+        let ids = glyph_ids(font, "\u{2800}");
+        let (w, h) = (font.cell().width as u16, font.cell().height as u16);
+        let drawn = crate::glyphs::GlyphSource::rasterize(&mut native, "\u{2800}", w, h);
+        if ids.is_empty() || ids.contains(&0) {
+            eprintln!("the grid font lacks U+2800 ({ids:?}): the box");
+            assert!(drawn.iter().any(|&p| p > 0), "the missing box");
+            return;
+        }
+        assert_eq!(drawn, vec![0; usize::from(w) * usize::from(h)], "{ids:?}");
     }
 
     #[test]
