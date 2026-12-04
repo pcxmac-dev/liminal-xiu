@@ -14,7 +14,7 @@ use std::path::Path;
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
 use xiu_core::cli::Snapshot;
 use xiu_core::shell::{Effect, Key, Platform, Shell, ShellInfo};
-use xiu_render::fonts::SystemGlyphs;
+use xiu_render::fonts::system_glyphs;
 use xiu_render::snapshot::{Bench, Picture, snapshot};
 
 use crate::account;
@@ -75,7 +75,7 @@ pub fn bench_frame(shell: &mut Shell, frame: usize, grid: (usize, usize)) -> xiu
 /// Draws the snapshot and writes it; the process's exit code.
 pub fn run(args: &Snapshot) -> i32 {
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
-    let glyphs = Box::new(SystemGlyphs::new(args.scale));
+    let glyphs = Box::new(system_glyphs(args.scale));
     // the shell, kept for a bench's frames: each asks it again, as the window does
     let kept: std::cell::RefCell<Option<Shell>> = std::cell::RefCell::new(None);
     let drawn = snapshot(
@@ -189,7 +189,7 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "Liminal 修 0.22.0 · Vulkan",
+                "Liminal 修 0.22.0",
                 "λ echo 修 mixed",
                 "修 mixed",
                 "λ whoami",

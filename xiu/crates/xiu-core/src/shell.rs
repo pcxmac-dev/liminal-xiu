@@ -55,7 +55,7 @@ pub struct ShellInfo {
 /// The kind of a line, for its colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
-    /// The first line: "Liminal 修 <version> · <renderer>".
+    /// The first line: "Liminal 修 <version>" (the renderer is the `backend` command's).
     Banner,
     /// A line as it was entered at the prompt.
     Input,
@@ -840,9 +840,10 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The first line: "Liminal 修 0.22.0 · Vulkan".
+/// The first line: "Liminal 修 0.22.0", the same in the window and in a browser (0.22.7); which
+/// renderer draws it is what `backend` answers.
 pub fn banner(info: &ShellInfo) -> String {
-    format!("{APP_TITLE} {} · {}", info.version, info.renderer)
+    format!("{APP_TITLE} {}", info.version)
 }
 
 /// The built-in commands and what each does, as `help` lists them.
@@ -941,7 +942,7 @@ mod tests {
     fn the_first_line_is_the_banner_then_a_prompt() {
         let s = shell();
         let v = s.view();
-        assert_eq!(v.rows[0].text, "Liminal 修 0.22.0 · Vulkan");
+        assert_eq!(v.rows[0].text, "Liminal 修 0.22.0");
         assert_eq!(v.rows[0].kind, LineKind::Banner);
         assert_eq!(v.rows[1].text, PROMPT);
         assert_eq!(v.rows.len(), 2);
@@ -956,11 +957,14 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_names_each_renderer() {
-        for renderer in ["Vulkan", "OpenGL", "WebGPU", "WebGL"] {
-            let mut i = info(Platform::Native);
-            i.renderer = renderer.into();
-            assert_eq!(banner(&i), format!("Liminal 修 0.22.0 · {renderer}"));
+    fn the_banner_is_the_same_whatever_draws_it() {
+        // the window and the browser show the same first line; `backend` names the renderer
+        for platform in [Platform::Native, Platform::Browser] {
+            for renderer in ["Vulkan", "OpenGL", "WebGPU", "WebGL"] {
+                let mut i = info(platform);
+                i.renderer = renderer.into();
+                assert_eq!(banner(&i), "Liminal 修 0.22.0");
+            }
         }
     }
 
@@ -1176,8 +1180,8 @@ mod tests {
         type_line(&mut s, "echo z");
         let _ = s.view();
         assert_ne!(wrapped_for(&s).0, after.0);
-        s.resize(20, 10);
-        assert_eq!(s.view().rows[0].text, "Liminal 修 0.22.0 · ");
+        s.resize(10, 10);
+        assert_eq!(s.view().rows[0].text, "Liminal 修");
     }
 
     #[test]
@@ -1592,7 +1596,7 @@ mod tests {
         let mut s = shell();
         s.resize(10, 10);
         // the banner wraps too: cleared, the prompt is the first row
-        assert_eq!(shown(&s), ["Liminal 修", " 0.22.0 · ", "Vulkan", PROMPT]);
+        assert_eq!(shown(&s), ["Liminal 修", " 0.22.0", PROMPT]);
         type_line(&mut s, "clear");
         // "λ " + 8 characters fill the first row exactly: the cursor starts the next one
         s.key(Key::Text("abcdefgh".into()));
@@ -1643,7 +1647,7 @@ mod tests {
         assert_eq!(s.scrolled(), 2);
         // never past the top or below the bottom
         s.scroll_by(1000);
-        assert_eq!(shown(&s)[0], "Liminal 修 0.22.0 · Vulkan");
+        assert_eq!(shown(&s)[0], "Liminal 修 0.22.0");
         assert_eq!(s.scroll_by(1), Effect::None);
         s.scroll_by(-1000);
         assert_eq!(s.scrolled(), 0);

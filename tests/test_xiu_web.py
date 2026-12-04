@@ -248,7 +248,7 @@ def test_the_versions_agree():
     tomllib = pytest.importorskip("tomllib")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     cargo = tomllib.loads((ROOT / "xiu" / "Cargo.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.22.6"
+    assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.22.7"
     assert "static/xiu/*" in project["tool"]["setuptools"]["package-data"]["liminal_login"]
     # the oldest Rust the workspace names is the one the README gives and the one CI's xiu-msrv job installs (read
     # from Cargo.toml there); cosmic-text 0.19, locked through glyphon 0.12, needs 1.89
@@ -263,7 +263,8 @@ def test_xius_route_has_its_row_in_the_logins_table(folder):
     from liminal_login import routes
 
     rows = [r for r in routes.ROUTES if r[1].startswith(xiu.PREFIX)]
-    assert [(r[0], r[1], r[3], r[4]) for r in rows] == [("GET", "/xiu/{file}", "read", "page")]
+    assert [(r[0], r[1], r[3], r[4]) for r in rows] == [("GET", "/xiu/{file}", "read", "page"),
+                                                       ("GET", "/xiu/grid-font", "read", "page")]
     app = LoginApp(folder, log=lambda m: None, failure_delay=0)
     try:
         listed = {(r["method"], r["path"]) for r in app.internal()["routes"] if r["own"]}

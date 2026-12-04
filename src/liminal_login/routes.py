@@ -68,4 +68,7 @@ ROUTES = (
                            "(built by xiu/build_web.py), for anyone; the only paths of the login that carry a "
                            "Content-Security-Policy (strict, WebAssembly allowed); its other pages send none", "read",
      "page"),
+    ("GET", "/xiu/grid-font", "Liminal Xiu in a browser: the grid font native Xiu draws with, the one file read from this "
+                              "host's own fonts (xiu_font.py; none bundled), so the page looks as the window does; 404 "
+                              "when the host has none of the list", "read", "page"),
 )

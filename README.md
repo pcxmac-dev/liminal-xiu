@@ -29,13 +29,14 @@ Then, from any terminal:
 ```
 liminal-xiu                        # opens the window: "Liminal 修", a text shell
 liminal-xiu --no-animation         # the same, without the scheme moving behind the text
-liminal-xiu --version              # liminal-xiu 0.22.6
+liminal-xiu --version              # liminal-xiu 0.22.7
 liminal-xiu --help                 # what it takes
 liminal-xiu --snapshot shot.png --size 1280x720 --overlay --type "echo 修 mixed" --type whoami
 liminal-xiu --snapshot shot.png --overlay --bench 10   # then 10 s of frames off-screen at 60 a second: their CPU and times
 ```
 
-The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its renderer ("Liminal 修 0.22.6 · Vulkan", or OpenGL), then the prompt `λ`. Type
+The window opens with the shell's text hidden (the grey circle, below); shown, its first line names Xiu and its version ("Liminal 修 0.22.7", the same in a browser; `backend` names the
+renderer), then the prompt `λ`. Type
 at it (an input method too: 修 and the rest of CJK, wide characters taking two columns); Backspace, Delete, Left/Right,
 Home/End and Enter edit and enter the line, Up/Down bring back lines entered before, the wheel and PageUp/PageDown
 scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer and its adapter), `version`, `whoami`
@@ -43,7 +44,8 @@ scroll back. The commands: `help`, `clear`, `echo ...`, `backend` (the renderer 
 below: `mystify on`, `mystify off`, or alone to switch it), `overlay` (the shell's text: `overlay off`, `overlay
 toggle`, or alone to switch it), `exit` (closes the window, as its close button does); anything else is answered in one
 line. The text is the system's (Cascadia Mono or Consolas on Windows, with Microsoft YaHei or Yu Gothic for CJK; DejaVu
-Sans Mono or Noto on Linux; a character no font has is a hollow box), at the monitor's DPI.
+Sans Mono or Noto on Linux; a character no font has is a hollow box), at the monitor's DPI, every glyph on the grid
+font's baseline (修 and an emoji too, as a browser places them).
 
 Behind the text a background scheme moves, drawn in a pass of its own before the text's (0.22.5): the schemes are
 compiled in from plug-ins (plugin-xiu-demos first, through `xiu-scheme`: no JavaScript, nothing loaded at run time);
@@ -119,8 +121,12 @@ maximised if it was left so. The place is this OS account's, kept whole: on Wind
 The same app, compiled for `wasm32-unknown-unknown` and bound with wasm-bindgen, runs in a page the login app serves at
 http://127.0.0.1:8795/xiu/ (public, as the sign-in is; where an app holds the login, at that app's `/login/xiu/`). It
 draws with WebGPU, or WebGL when the browser gives no WebGPU adapter (`?backend=webgl` or `?backend=webgpu` tries one
-only; `?log=debug` logs each frame to the browser's console; `?animation=off` starts without the animation), and the
-browser draws its glyphs with its own fonts: no font file is shipped. `whoami` says `browser`, and `exit` closes the
+only; `?log=debug` logs each frame to the browser's console; `?animation=off` starts without the animation). Its text
+looks as the window's does (0.22.7): the login serves the grid font native Xiu picks, read from the host's own fonts
+(`/xiu/grid-font`: that one file, the same preference list, nothing bundled), and the WASM draws it with the window's
+own rasteriser (cosmic-text and swash), fetched by Rust through web-sys; what that font lacks (CJK, an emoji) the
+browser draws with its own fonts on the same baseline, and a character no font has is Xiu's hollow box. With no font of
+the list on the host (404) the browser's fonts draw everything, from the same list. `whoami` says `browser`, and `exit` closes the
 session (the page stays; reload it for a new one). Build it once, and after each change, as the user (nothing
 system-wide):
 

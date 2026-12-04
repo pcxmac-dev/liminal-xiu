@@ -20,10 +20,13 @@ glyphon.workspace = true
 wgpu = { workspace = true, features = ["vulkan", "gles"] }
 pollster.workspace = true
 
-# in a browser: WebGPU, with WebGL as the fallback; the glyphs drawn by the browser's own fonts (a 2D canvas)
+# in a browser: WebGPU, with WebGL as the fallback; the glyphs from the grid font the login serves (fetched
+# through web-sys: no JavaScript), and what it lacks drawn by the browser's own fonts (a 2D canvas)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["webgpu", "webgl"] }
 wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "CanvasRenderingContext2d",
     "ContextAttributes2d",
@@ -33,6 +36,7 @@ web-sys = { workspace = true, features = [
     "Navigator",
     "OffscreenCanvas",
     "OffscreenCanvasRenderingContext2d",
+    "Response",
     "TextMetrics",
     "Window",
 ] }

@@ -182,7 +182,7 @@ impl WebXiu {
         self.window = Some(window);
     }
 
-    /// Takes the renderer once it has started, and makes the shell (its banner names it).
+    /// Takes the renderer once it has started, and makes the shell (`backend` names it).
     fn take_renderer(&mut self) {
         if self.renderer.is_some() || self.failed {
             return;

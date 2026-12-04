@@ -33,7 +33,7 @@ use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
 use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
-use xiu_render::fonts::SystemGlyphs;
+use xiu_render::fonts::system_glyphs;
 
 use crate::input::{Wheel, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_hover};
 use crate::{account, monitors, notice, os};
@@ -62,7 +62,7 @@ struct Xiu {
     /// When the first frame is tried again (none: at the next wake).
     first_retry_at: Option<Instant>,
     misses: Misses,
-    /// The shell the surface shows, made once the renderer is known (its banner names it).
+    /// The shell the surface shows, made once the renderer is known (`backend` names it).
     shell: Option<Shell>,
     wheel: Wheel,
     modifiers: ModifiersState,
@@ -178,7 +178,7 @@ impl Xiu {
         let size = window.inner_size();
         let display = event_loop.owned_display_handle();
         // the system's fonts, read once, at the scale of the monitor the window opens on
-        let glyphs = Box::new(SystemGlyphs::new(window.scale_factor()));
+        let glyphs = Box::new(system_glyphs(window.scale_factor()));
         match Renderer::start(
             window.clone(),
             || display.clone(),

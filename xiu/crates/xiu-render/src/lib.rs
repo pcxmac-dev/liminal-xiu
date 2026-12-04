@@ -23,7 +23,6 @@ use xiu_core::shell::View;
 pub mod backdrop;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
 pub mod glyphs;
 pub mod paint;
@@ -208,7 +207,9 @@ impl Renderer {
 
     /// Tries each backend in `order` on the page's `canvas`: WebGPU only when the browser gives
     /// a WebGPU adapter (asked before any surface is made, so a canvas WebGPU cannot draw on is
-    /// still free for WebGL), then WebGL. The shell's glyphs are drawn by the browser.
+    /// still free for WebGL), then WebGL. The shell's glyphs are drawn from the grid font the
+    /// login serves (the native window's own file), and by the browser for what it lacks, or for
+    /// everything when there is none (0.22.7).
     #[cfg(target_arch = "wasm32")]
     pub async fn start_web(
         canvas: web_sys::HtmlCanvasElement,
@@ -216,10 +217,26 @@ impl Renderer {
         order: &[RenderBackend],
         scale: f64,
     ) -> Result<Renderer, StartError> {
+        let mut font = match canvas::fetch_grid_font().await {
+            Ok(bytes) => {
+                log::info!(
+                    "the grid font from the login: {} bytes ({})",
+                    bytes.len(),
+                    canvas::GRID_FONT_URL
+                );
+                Some(bytes)
+            }
+            Err(why) => {
+                log::warn!(
+                    "no grid font from the login ({why}): the browser's fonts draw every glyph"
+                );
+                None
+            }
+        };
         let mut failures = Vec::new();
         for &backend in order {
             match Self::try_web(canvas.clone(), size, backend).await {
-                Ok(started) => match canvas::CanvasGlyphs::new(scale) {
+                Ok(started) => match canvas::web_glyphs(scale, font.take()) {
                     Ok(glyphs) => return Ok(Self::finish(started, Box::new(glyphs), scale)),
                     Err(why) => {
                         failures.push((backend, format!("the browser cannot draw text: {why}")));

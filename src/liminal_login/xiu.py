@@ -12,6 +12,12 @@ with a strict Content-Security-Policy: scripts from this origin only, never inli
 ('wasm-unsafe-eval'). These are the only paths of the login that carry a Content-Security-Policy: its other pages
 send none (one for the whole site is a separate change).
 
+One more path is the grid font (0.22.7, FONT_PATH: /xiu/grid-font): not a file of the folder but the one font file
+native Xiu draws its grid with, read from this host's own fonts (xiu_font.py: never bundled, D21), so the page draws
+its text from the same outlines with the same rasteriser and looks as the window does. Only that one file, found by
+xiu_font.grid_font(), never a name from the request; no listing of anything; kept by the browser for an hour; 404 when
+the host has no font of the list (the page then draws with the browser's own fonts).
+
 The frame (liminal_libs.apps.app.make_handler) answers every other path as before. Its handler is extended here by a
 subclass (`with_xiu`), put in place on the server as the login starts (LoginApp.start) and for the login an app holds
 as an object (serve_object's handler, made at once); see LoginApp.start for the moment between the two."""
@@ -24,6 +30,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from liminal_libs import web
+
+from . import xiu_font
 
 FOLDER = Path(__file__).parent / "static" / "xiu"
 PREFIX = "/xiu/"
@@ -39,6 +47,10 @@ TYPES = {
 # a file's name: letters, digits, '_' and '-' in parts joined by single dots; nothing else (no '/', '\\', ':', '%',
 # '..', a leading or trailing dot, a space)
 NAME = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
+# the grid font's path: a fixed one, answered with the one file xiu_font finds (never a name from the request)
+FONT_PATH = "/xiu/grid-font"
+# the font may be kept a while (it changes only when the host's fonts do); the rest of /xiu/ is never kept
+FONT_CACHE = "private, max-age=3600"
 # Xiu's page loads its loader, its stylesheet and its app from here and nothing else; WebAssembly is compiled only with
 # 'wasm-unsafe-eval' (no other eval); the WebGPU/WebGL canvas needs nothing more
 CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; "
@@ -86,10 +98,37 @@ def answer(handler, path: str, folder: Path | None = None) -> None:
         # holds the login), by the address's own last part
         return web.send(handler, HTTPStatus.PERMANENT_REDIRECT, b"", "text/plain",
                         {"Location": "xiu/", "Content-Security-Policy": CSP})
+    if path == FONT_PATH:
+        return answer_font(handler)
     target = xiu_file(path, folder)
     if target is None:
         return web.send(handler, HTTPStatus.NOT_FOUND, b"not found", "text/plain", {"Content-Security-Policy": CSP})
     web.send(handler, HTTPStatus.OK, target.read_bytes(), TYPES[target.suffix], {"Content-Security-Policy": CSP})
+
+
+def font_body(face=None) -> tuple[bytes, str] | None:
+    """The grid font's bytes and type: the file xiu_font.grid_font() finds (or `face`'s), None when there is none, it
+    cannot be read, it is too large, or it is not a font."""
+    face = xiu_font.grid_font() if face is None else face
+    if face is None:
+        return None
+    try:
+        if face.path.stat().st_size > xiu_font.MAX_BYTES:
+            return None
+        data = face.path.read_bytes()
+    except OSError:
+        return None
+    kind = xiu_font.font_type(data)
+    return (data, kind) if kind else None
+
+
+def answer_font(handler, face=None) -> None:
+    """Answers FONT_PATH on `handler`: the grid font, or 404 when the host has none."""
+    found = font_body(face)
+    if found is None:
+        return web.send(handler, HTTPStatus.NOT_FOUND, b"not found", "text/plain", {"Content-Security-Policy": CSP})
+    data, kind = found
+    web.send(handler, HTTPStatus.OK, data, kind, {"Content-Security-Policy": CSP, "Cache-Control": FONT_CACHE})
 
 
 def with_xiu(base, app):

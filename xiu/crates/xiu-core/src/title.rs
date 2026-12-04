@@ -1,6 +1,7 @@
 //! The window's title: "Liminal 修" (D8, D10), and once a renderer runs, which one and on what
-//! adapter ("Liminal 修 · Vulkan · NVIDIA GeForce RTX 5090"); the shell's banner names the
-//! renderer too (shell.rs). And the words shown when no renderer can draw.
+//! adapter ("Liminal 修 · Vulkan · NVIDIA GeForce RTX 5090"); in the shell the `backend` command names
+//! the renderer (shell.rs; its banner is the same everywhere since 0.22.7). And the words shown
+//! when no renderer can draw.
 
 use crate::RenderBackend;
 

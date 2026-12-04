@@ -1,25 +1,95 @@
-//! The browser's glyphs: each grapheme drawn by the browser itself, with its own fonts and its
-//! own fallback for what a font lacks (修 included), on a 2D canvas held off the page, and its
-//! coverage read back. No font file is shipped with the page. Everything here is Rust calling the
-//! browser's canvas through web-sys: no JavaScript of Xiu's own.
+//! The browser's side of the glyphs (0.22.7). The grid's font is the native one's own file,
+//! served by the login from the host's fonts at `grid-font` beside the page and fetched here
+//! ([`fetch_grid_font`]); cosmic-text and swash draw it as they do natively (`fonts.rs`). What it
+//! lacks (修, an emoji) the browser draws with its own fonts and fallback, on a 2D canvas held off
+//! the page, on the served font's baseline, and its coverage is read back ([`CanvasGlyphs`]); with
+//! no font served the canvas draws everything. A character no font has is Xiu's own hollow box,
+//! as natively: the browser's .notdef is told by comparing with an unassigned code point's.
+//! Everything here is Rust calling the browser through web-sys: no JavaScript of Xiu's own.
+
+use std::collections::HashMap;
 
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 use web_sys::{ContextAttributes2d, OffscreenCanvas, OffscreenCanvasRenderingContext2d};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
 
-use crate::glyphs::GlyphSource;
+use crate::fonts::{FontGlyphs, FontOs, css_families};
+use crate::glyphs::{
+    Fallback, GlyphSource, Layered, NOTDEF_PROBE, is_notdef, missing_box, missing_line,
+};
 
-/// The fonts asked for, in order; the browser falls back by itself for what they lack.
-pub const WEB_FONTS: &str =
-    "ui-monospace, 'Cascadia Mono', Consolas, 'DejaVu Sans Mono', 'Noto Sans Mono', monospace";
+/// Where the login serves the grid's font, relative to the page (/xiu/grid-font, or
+/// /login/xiu/grid-font where an app holds the login).
+pub const GRID_FONT_URL: &str = "grid-font";
+
+/// The browser's glyphs: the served font, and the canvas for the rest.
+pub type WebGlyphs = Layered<FontGlyphs, CanvasGlyphs>;
+
+/// The glyphs at `scale`: the served font's `bytes` when the login gave them (and they are a
+/// font cosmic-text reads), the browser's canvas for what it lacks or for everything.
+pub fn web_glyphs(scale: f64, bytes: Option<Vec<u8>>) -> Result<WebGlyphs, String> {
+    let font = bytes.and_then(|b| {
+        let font = FontGlyphs::from_bytes(b, scale);
+        if font.is_none() {
+            log::warn!(
+                "the served grid font is not one cosmic-text reads: the browser's fonts draw"
+            );
+        }
+        font
+    });
+    Ok(Layered::new(font, CanvasGlyphs::new(scale)?))
+}
+
+/// The grid's font from the login (the host's own file, [`GRID_FONT_URL`]), fetched through the
+/// browser's fetch (web-sys); an error says why there is none (an older login, no font of the
+/// list on the host, the page opened from elsewhere).
+pub async fn fetch_grid_font() -> Result<Vec<u8>, String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let response = JsFuture::from(window.fetch_with_str(GRID_FONT_URL))
+        .await
+        .map_err(|e| format!("the fetch failed: {e:?}"))?
+        .dyn_into::<web_sys::Response>()
+        .map_err(|_| "the fetch gave no response")?;
+    if !response.ok() {
+        return Err(format!("{} {}", response.status(), response.status_text()));
+    }
+    let buffer = JsFuture::from(
+        response
+            .array_buffer()
+            .map_err(|e| format!("no body: {e:?}"))?,
+    )
+    .await
+    .map_err(|e| format!("the body was not read: {e:?}"))?;
+    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+    if bytes.is_empty() {
+        return Err("an empty body".into());
+    }
+    Ok(bytes)
+}
+
+/// The OS the browser says it runs on (navigator.platform), for the font list.
+fn browser_os() -> FontOs {
+    web_sys::window()
+        .and_then(|w| w.navigator().platform().ok())
+        .map(|p| FontOs::from_platform(&p))
+        .unwrap_or(FontOs::Unix)
+}
 
 /// The browser's canvas the glyphs are drawn on, and the grid's metrics.
 pub struct CanvasGlyphs {
     canvas: OffscreenCanvas,
     context: OffscreenCanvasRenderingContext2d,
+    os: FontOs,
     font: String,
+    font_px: f32,
     cell: CellSize,
+    /// the canvas font's own baseline, and the one drawn on (the served font's when there is one)
+    own_baseline: f64,
+    given_baseline: Option<i32>,
     baseline: f64,
+    /// the browser's .notdef in each box size, drawn once per scale
+    notdef: HashMap<(u16, u16), Vec<u8>>,
 }
 
 impl CanvasGlyphs {
@@ -39,12 +109,17 @@ impl CanvasGlyphs {
         let mut glyphs = CanvasGlyphs {
             canvas,
             context,
+            os: browser_os(),
             font: String::new(),
+            font_px: 0.0,
             cell: CellSize {
                 width: 1,
                 height: 1,
             },
+            own_baseline: 0.0,
+            given_baseline: None,
             baseline: 0.0,
+            notdef: HashMap::new(),
         };
         glyphs.set_scale(scale);
         Ok(glyphs)
@@ -56,6 +131,47 @@ impl CanvasGlyphs {
         self.context.set_text_baseline("alphabetic");
         self.context.set_fill_style_str("#fff");
     }
+
+    /// `text` drawn by the browser into a box of `width` x `height`, centred across, on the
+    /// baseline: the coverage (the alpha of white drawn on a clear canvas).
+    fn draw(&mut self, text: &str, width: u16, height: u16) -> Vec<u8> {
+        let (w, h) = (u32::from(width), u32::from(height));
+        let size = usize::from(width) * usize::from(height);
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        if self.canvas.width() < w || self.canvas.height() < h {
+            self.canvas.set_width(self.canvas.width().max(w));
+            self.canvas.set_height(self.canvas.height().max(h));
+        }
+        self.prepare_context();
+        self.context
+            .clear_rect(0.0, 0.0, f64::from(w), f64::from(h));
+        // centred across its box: 修 in two cells, a Latin letter in one
+        let advance = self
+            .context
+            .measure_text(text)
+            .map(|m| m.width())
+            .unwrap_or(0.0);
+        let x = ((f64::from(w) - advance) / 2.0).round().max(0.0);
+        if self.context.fill_text(text, x, self.baseline).is_err() {
+            return vec![0; size];
+        }
+        match self
+            .context
+            .get_image_data(0.0, 0.0, f64::from(w), f64::from(h))
+        {
+            Ok(image) => image
+                .data()
+                .0
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[3])
+                .collect(),
+            Err(_) => vec![0; size],
+        }
+    }
 }
 
 impl GlyphSource for CanvasGlyphs {
@@ -65,7 +181,8 @@ impl GlyphSource for CanvasGlyphs {
 
     fn set_scale(&mut self, scale: f64) {
         let px = font_px(scale);
-        self.font = format!("{px}px {WEB_FONTS}");
+        self.font_px = px;
+        self.font = format!("{px}px {}", css_families(self.os));
         self.prepare_context();
         let height = (px * LINE_HEIGHT).round().max(1.0);
         let (width, baseline) = match self.context.measure_text("0") {
@@ -85,55 +202,47 @@ impl GlyphSource for CanvasGlyphs {
             width: width as u32,
             height: height as u32,
         };
-        self.baseline = baseline;
+        self.own_baseline = baseline;
+        self.baseline = self.given_baseline.map_or(baseline, f64::from);
+        self.notdef.clear();
         log::info!(
-            "text at {px} px (scale {scale}): cells of {}x{}",
+            "the browser's fonts at {px} px (scale {scale}): cells of {}x{}",
             self.cell.width,
             self.cell.height
         );
     }
 
     fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
-        let (w, h) = (u32::from(width), u32::from(height));
-        let size = usize::from(width) * usize::from(height);
-        if w == 0 || h == 0 {
-            return Vec::new();
+        let coverage = self.draw(grapheme, width, height);
+        if grapheme.trim().is_empty() {
+            return coverage;
         }
-        if self.canvas.width() < w || self.canvas.height() < h {
-            self.canvas.set_width(self.canvas.width().max(w));
-            self.canvas.set_height(self.canvas.height().max(h));
+        let line = missing_line(self.font_px);
+        let missing = || missing_box(width, height, line);
+        // nothing drawn for a character that is not blank: no font has it, as natively
+        if coverage.iter().all(|&c| c == 0) {
+            return missing();
         }
-        self.prepare_context();
-        self.context
-            .clear_rect(0.0, 0.0, f64::from(w), f64::from(h));
-        // centred across its box: 修 in two cells, a Latin letter in one
-        let advance = self
-            .context
-            .measure_text(grapheme)
-            .map(|m| m.width())
-            .unwrap_or(0.0);
-        let x = ((f64::from(w) - advance) / 2.0).round().max(0.0);
-        if self.context.fill_text(grapheme, x, self.baseline).is_err() {
-            return vec![0; size];
+        if !self.notdef.contains_key(&(width, height)) {
+            let reference = self.draw(NOTDEF_PROBE, width, height);
+            self.notdef.insert((width, height), reference);
         }
-        match self
-            .context
-            .get_image_data(0.0, 0.0, f64::from(w), f64::from(h))
-        {
-            // the coverage is the alpha of white drawn on a clear canvas
-            Ok(image) => image
-                .data()
-                .0
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|px| px[3])
-                .collect(),
-            Err(_) => vec![0; size],
+        if is_notdef(&coverage, &self.notdef[&(width, height)]) {
+            log::debug!("the browser has no glyph for {grapheme:?}: a hollow box instead");
+            return missing();
         }
+        coverage
     }
 
     fn describe(&self) -> String {
         format!("the browser's fonts ({})", self.font)
+    }
+}
+
+impl Fallback for CanvasGlyphs {
+    fn set_baseline(&mut self, baseline: Option<i32>) {
+        self.given_baseline = baseline;
+        self.baseline = baseline.map_or(self.own_baseline, f64::from);
+        self.notdef.clear();
     }
 }

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.22.7 (2026-12-03)
+
+Xiu in a browser looks as the native window does (the user: "the terminal on the right should look the same as in real
+life"; "Match the real window"). The comparison before it (native snapshot against headless Edge at a real device scale
+of 1.25, 1455x1298 px, and at 1 and 2) found the frames identical with the text hidden and, with it shown, only the
+text differing: the browser's fillText drew it 14 to 25% heavier than native's cosmic-text and swash.
+- **The same font file, the same rasteriser**: the login serves the grid font native Xiu picks, read from the host's own
+  fonts at one fixed path, `/xiu/grid-font` (xiu_font.py: the folders fontdb reads, in its order, the faces' family
+  names as fontdb reads them, the first family of the OS's list, the face fontdb's query picks for weight 400; only that
+  one file, never a name from the request, no listing, font/ttf, font/otf or font/collection by its first bytes, kept
+  for an hour, 404 when the host has none of the list). No font is bundled (D21: Cascadia Mono is OFL). The WASM fetches
+  it through web-sys (no JavaScript) and draws it with cosmic-text and swash as natively; the browser's fillText draws
+  only what it lacks (CJK, emoji), and everything when the fetch fails or the file is no font.
+- **One baseline**: every glyph sits on the grid font's baseline, measured once per scale (natively 修 sat a pixel
+  lower and the emoji two pixels higher, on their own fonts' lines; the browser's fillText now draws on the served
+  font's baseline too).
+- **A missing glyph** is Xiu's hollow box in a browser too: the browser's .notdef is told by comparing with an
+  unassigned code point's (U+0378), drawn once per box size and scale.
+- **One preference list** for both sides (`xiu_render::fonts::monospace_preferences`), the browser's OS from
+  navigator.platform; no ui-monospace. The login's xiu_font.py holds the same list, and a test holds the two equal.
+- **The banner** is "Liminal 修 <version>" in the window and in a browser alike; the renderer is the `backend`
+  command's.
+- The glyph sources are layered (`glyphs::Layered`: the font, then a fallback): natively the hollow box, in a browser
+  the canvas. The WASM grows by about 1 MB (7.26 to 8.33 MB: swash's scaler and the font parser now run there).
+- Measured (headless Edge over a pipe, no port; the text's ink, web against native): at 1.25 x1.198 before, x1.016
+  after; at 1 x1.251 and x1.021; at 2 x1.140 and x1.016. 43 of the glyph line's 45 cells are now pixel-identical at
+  every scale, and every row without 修 or the emoji; the two left are the browser's own (its CJK and emoji fonts). With
+  no font served the browser's fonts draw everything (x1.171 at 1.25) and U+0378 is the same box as natively.
+- Checked: cargo fmt, clippy -D warnings natively (all targets) and for wasm32 (with and without probe), Xiu's tests
+  (238), and a mutation (the old baseline restored fails its test); the login's port-free pytest selection (45, with
+  the route's tests on a stand-in handler); the comparison above at three scales.
+
 ## 0.22.6 (2026-12-03)
 
 xiu-demos merged into the overlay's main (a merge commit: plugin-xiu-demos names its xiu-scheme by 7519b3e, so that

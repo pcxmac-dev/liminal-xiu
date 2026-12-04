@@ -4,8 +4,13 @@
 //! character lands exactly on the grid whatever font it came from, CJK and Latin alike, and the
 //! cursor's column is always where the character is drawn.
 //!
-//! Natively the glyphs come from the system's fonts (`fonts.rs`, cosmic-text through glyphon);
-//! in a browser the browser draws them with its own fonts on a 2D canvas (`canvas.rs`).
+//! Both sides draw the same way (0.22.7): a [`Layered`] source, the grid's font first, drawn by
+//! cosmic-text and swash (`fonts.rs`) on the same baseline for every glyph, and a fallback for
+//! what it lacks. Natively the font is the system's grid font, with cosmic-text's own fallback
+//! for other scripts, and the fallback is Xiu's missing box ([`MissingBoxes`]). In a browser the
+//! font is the same file, served by the login from the host's own fonts and read into the WASM;
+//! the fallback is the browser's own fonts on a 2D canvas (`canvas.rs`), which also draws
+//! everything when no font was served.
 
 use std::collections::HashMap;
 
@@ -23,6 +28,161 @@ pub trait GlyphSource {
     /// The fonts it draws with, for the log.
     fn describe(&self) -> String;
 }
+
+/// A font that may lack a grapheme: the grid's font drawn by cosmic-text (`fonts.rs`).
+pub trait FontSource {
+    /// The size of one cell at the current scale, in physical pixels.
+    fn cell(&self) -> CellSize;
+    /// Sets the monitor's scale factor.
+    fn set_scale(&mut self, scale: f64);
+    /// The grid font's baseline from the top of a cell, in pixels: every glyph sits on it.
+    fn baseline(&self) -> i32;
+    /// `grapheme` drawn into a box of `width` x `height` pixels, or None when no font it holds
+    /// has it (a blank grapheme is drawn: as nothing).
+    fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>>;
+    fn describe(&self) -> String;
+}
+
+/// What draws the graphemes a [`FontSource`] lacks, on the font's baseline when there is one.
+pub trait Fallback: GlyphSource {
+    /// The baseline to draw on (the font's), or None for the fallback's own.
+    fn set_baseline(&mut self, baseline: Option<i32>);
+}
+
+/// The grid's font where it has the grapheme, the fallback for the rest (and for everything when
+/// there is no font: a browser the login served none to). The cell is the font's when there is
+/// one, and the fallback draws on the font's baseline.
+pub struct Layered<F, B> {
+    font: Option<F>,
+    fallback: B,
+}
+
+impl<F: FontSource, B: Fallback> Layered<F, B> {
+    pub fn new(font: Option<F>, mut fallback: B) -> Self {
+        fallback.set_baseline(font.as_ref().map(FontSource::baseline));
+        Layered { font, fallback }
+    }
+
+    /// Whether the grid's font is there (or only the fallback).
+    pub fn has_font(&self) -> bool {
+        self.font.is_some()
+    }
+
+    /// The grid's font, when there is one.
+    pub fn font(&self) -> Option<&F> {
+        self.font.as_ref()
+    }
+
+    pub fn font_mut(&mut self) -> Option<&mut F> {
+        self.font.as_mut()
+    }
+}
+
+impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
+    fn cell(&self) -> CellSize {
+        match &self.font {
+            Some(font) => font.cell(),
+            None => self.fallback.cell(),
+        }
+    }
+
+    fn set_scale(&mut self, scale: f64) {
+        if let Some(font) = &mut self.font {
+            font.set_scale(scale);
+        }
+        self.fallback.set_scale(scale);
+        self.fallback
+            .set_baseline(self.font.as_ref().map(FontSource::baseline));
+    }
+
+    fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+        if let Some(font) = &mut self.font
+            && let Some(coverage) = font.draw(grapheme, width, height)
+        {
+            return coverage;
+        }
+        self.fallback.rasterize(grapheme, width, height)
+    }
+
+    fn describe(&self) -> String {
+        match &self.font {
+            Some(font) => format!(
+                "{}; for what it lacks, {}",
+                font.describe(),
+                self.fallback.describe()
+            ),
+            None => self.fallback.describe(),
+        }
+    }
+}
+
+/// The native fallback: Xiu's missing box for a grapheme no font has (a blank one is nothing).
+#[derive(Debug)]
+pub struct MissingBoxes {
+    font_px: f32,
+    cell: CellSize,
+}
+
+impl MissingBoxes {
+    pub fn new(scale: f64) -> Self {
+        let mut boxes = MissingBoxes {
+            font_px: 0.0,
+            cell: CellSize {
+                width: 1,
+                height: 1,
+            },
+        };
+        boxes.set_scale(scale);
+        boxes
+    }
+}
+
+impl GlyphSource for MissingBoxes {
+    fn cell(&self) -> CellSize {
+        self.cell
+    }
+
+    fn set_scale(&mut self, scale: f64) {
+        self.font_px = xiu_core::grid::font_px(scale);
+        self.cell = CellSize {
+            width: (self.font_px * 0.6).round().max(1.0) as u32,
+            height: (self.font_px * xiu_core::grid::LINE_HEIGHT)
+                .round()
+                .max(1.0) as u32,
+        };
+    }
+
+    fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+        if grapheme.trim().is_empty() {
+            return vec![0; usize::from(width) * usize::from(height)];
+        }
+        log::debug!("no font draws {grapheme:?}: a hollow box instead");
+        missing_box(width, height, missing_line(self.font_px))
+    }
+
+    fn describe(&self) -> String {
+        "a hollow box".into()
+    }
+}
+
+impl Fallback for MissingBoxes {
+    fn set_baseline(&mut self, _baseline: Option<i32>) {}
+}
+
+/// The missing box's line at a text size of `font_px`: a 14th of it, at least one pixel.
+pub fn missing_line(font_px: f32) -> u16 {
+    (font_px / 14.0).round().max(1.0) as u16
+}
+
+/// Whether `coverage` is the browser's .notdef: the same pixels as `reference`, a code point no
+/// font has (U+0378, unassigned) drawn the same way in a box of the same size. A reference with
+/// nothing drawn says nothing (an empty .notdef cannot be told from a blank).
+pub fn is_notdef(coverage: &[u8], reference: &[u8]) -> bool {
+    reference.iter().any(|&c| c > 0) && coverage == reference
+}
+
+/// The code point drawn for the .notdef reference: unassigned in Unicode (and so in every font).
+pub const NOTDEF_PROBE: &str = "\u{0378}";
 
 /// The id of the solid box (the cursor, an underline): every pixel covered.
 pub const SOLID: u16 = 0;
@@ -161,6 +321,151 @@ mod tests {
         // too small for a box: nothing, never a panic
         assert!(missing_box(2, 2, 1).iter().all(|&c| c == 0));
         assert!(missing_box(0, 0, 1).is_empty());
+    }
+
+    /// A font with the graphemes `has`, each drawn as its first byte everywhere; its baseline 20.
+    struct StubFont {
+        has: &'static [&'static str],
+        scale: f64,
+    }
+
+    impl FontSource for StubFont {
+        fn cell(&self) -> CellSize {
+            CellSize {
+                width: (10.0 * self.scale) as u32,
+                height: 26,
+            }
+        }
+        fn set_scale(&mut self, scale: f64) {
+            self.scale = scale;
+        }
+        fn baseline(&self) -> i32 {
+            (16.0 * self.scale) as i32
+        }
+        fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
+            self.has
+                .contains(&grapheme)
+                .then(|| vec![grapheme.as_bytes()[0]; usize::from(width) * usize::from(height)])
+        }
+        fn describe(&self) -> String {
+            "the stub font".into()
+        }
+    }
+
+    /// The browser's canvas as the selection sees it: 7 everywhere, and the baseline it was given.
+    #[derive(Default)]
+    struct StubCanvas {
+        baseline: Option<Option<i32>>,
+        drew: Vec<String>,
+    }
+
+    impl GlyphSource for StubCanvas {
+        fn cell(&self) -> CellSize {
+            CellSize {
+                width: 11,
+                height: 25,
+            }
+        }
+        fn set_scale(&mut self, _scale: f64) {}
+        fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+            self.drew.push(grapheme.into());
+            vec![7; usize::from(width) * usize::from(height)]
+        }
+        fn describe(&self) -> String {
+            "the stub canvas".into()
+        }
+    }
+
+    impl Fallback for StubCanvas {
+        fn set_baseline(&mut self, baseline: Option<i32>) {
+            self.baseline = Some(baseline);
+        }
+    }
+
+    #[test]
+    fn the_served_font_draws_what_it_has_and_the_canvas_the_rest_on_its_baseline() {
+        let font = StubFont {
+            has: &["a", "0", " "],
+            scale: 1.25,
+        };
+        let mut glyphs = Layered::new(Some(font), StubCanvas::default());
+        assert!(glyphs.has_font());
+        // the font's cell, and its baseline handed to the canvas
+        assert_eq!(
+            glyphs.cell(),
+            CellSize {
+                width: 12,
+                height: 26
+            }
+        );
+        assert_eq!(glyphs.fallback.baseline, Some(Some(20)));
+        assert_eq!(glyphs.rasterize("a", 2, 2), vec![b'a'; 4]);
+        // 修, an emoji, an unassigned code point: not in the font, so the canvas's
+        assert_eq!(glyphs.rasterize("修", 2, 2), vec![7; 4]);
+        assert_eq!(glyphs.rasterize("🙂", 2, 2), vec![7; 4]);
+        assert_eq!(glyphs.rasterize("\u{0378}", 2, 2), vec![7; 4]);
+        assert_eq!(glyphs.fallback.drew, ["修", "🙂", "\u{0378}"]);
+        // a new scale: the font's new baseline goes to the canvas too
+        glyphs.set_scale(2.0);
+        assert_eq!(
+            glyphs.cell(),
+            CellSize {
+                width: 20,
+                height: 26
+            }
+        );
+        assert_eq!(glyphs.fallback.baseline, Some(Some(32)));
+        assert!(
+            glyphs
+                .describe()
+                .starts_with("the stub font; for what it lacks")
+        );
+    }
+
+    #[test]
+    fn without_a_served_font_the_canvas_draws_everything_on_its_own_baseline() {
+        let mut glyphs: Layered<StubFont, StubCanvas> = Layered::new(None, StubCanvas::default());
+        assert!(!glyphs.has_font());
+        assert_eq!(
+            glyphs.cell(),
+            CellSize {
+                width: 11,
+                height: 25
+            }
+        );
+        assert_eq!(glyphs.fallback.baseline, Some(None));
+        assert_eq!(glyphs.rasterize("a", 1, 1), vec![7]);
+        glyphs.set_scale(2.0);
+        assert_eq!(glyphs.fallback.baseline, Some(None));
+        assert_eq!(glyphs.describe(), "the stub canvas");
+    }
+
+    #[test]
+    fn natively_what_no_font_has_is_the_missing_box_and_a_blank_is_nothing() {
+        let font = StubFont {
+            has: &["a"],
+            scale: 1.0,
+        };
+        let mut glyphs = Layered::new(Some(font), MissingBoxes::new(1.25));
+        assert_eq!(glyphs.rasterize("a", 12, 20), vec![b'a'; 240]);
+        assert_eq!(glyphs.rasterize("\u{0378}", 12, 20), missing_box(12, 20, 1));
+        assert_eq!(glyphs.rasterize(" ", 12, 20), vec![0; 240]);
+        // its line: a 14th of the text's size
+        assert_eq!(missing_line(20.0), 1);
+        assert_eq!(missing_line(32.0), 2);
+        assert_eq!(missing_line(5.0), 1);
+    }
+
+    #[test]
+    fn the_browsers_notdef_is_told_by_its_pixels() {
+        let notdef = missing_box(12, 20, 1);
+        assert!(is_notdef(&notdef, &notdef));
+        let mut other = notdef.clone();
+        other[0] = 1;
+        assert!(!is_notdef(&other, &notdef));
+        // an empty reference tells nothing
+        assert!(!is_notdef(&[0; 4], &[0; 4]));
+        assert_eq!(NOTDEF_PROBE.chars().count(), 1);
     }
 
     #[test]

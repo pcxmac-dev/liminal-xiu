@@ -1,29 +1,82 @@
-//! The native glyphs: drawn from this computer's own fonts with cosmic-text (glyphon's text
-//! engine) and swash. The grid's font is the first monospace family the system has from a short
-//! list (Cascadia Mono or Consolas on Windows; DejaVu Sans Mono, Noto Sans Mono or Liberation
-//! Mono on Linux); a character it lacks comes from cosmic-text's fallback for its script (on
-//! Windows Microsoft YaHei UI for Chinese, Yu Gothic for Japanese; on Linux Noto Sans CJK), and
-//! a character no font has is drawn as a hollow box.
+//! The grid's glyphs drawn from a font file with cosmic-text (glyphon's text engine) and swash,
+//! the same code on both sides (0.22.7).
+//!
+//! Natively the fonts are this computer's own: the grid's font is the first monospace family the
+//! system has from one preference list per OS ([`monospace_preferences`]: Cascadia Mono or
+//! Consolas on Windows; DejaVu Sans Mono, Noto Sans Mono or Liberation Mono on Linux); a
+//! character it lacks comes from cosmic-text's fallback for its script (on Windows Microsoft
+//! YaHei UI for Chinese, Yu Gothic for Japanese; on Linux Noto Sans CJK), and a character no font
+//! has is drawn as a hollow box ([`system_glyphs`]).
+//!
+//! In a browser the font is the same file, served by the login from the host's own fonts (never
+//! bundled: D21) and handed here as bytes ([`FontGlyphs::from_bytes`]); what it lacks the browser
+//! draws (`canvas.rs`), on this font's baseline, with the same preference list as CSS families.
+//!
+//! Every glyph, whatever font it came from, sits on the grid font's baseline, measured once per
+//! scale ([`FontSource::baseline`]): 修 from a CJK font, whose own line would put it lower, sits
+//! where the browser puts it.
 
-use std::time::Instant;
-
+use glyphon::fontdb;
 use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
 
-use crate::glyphs::{GlyphSource, missing_box};
+use crate::glyphs::FontSource;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::glyphs::{Layered, MissingBoxes};
 
-/// The monospace families the grid's font is picked from, in order, on this OS.
-pub fn monospace_preferences() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"]
-    } else {
-        &[
+/// The OS whose fonts are asked for: the one Xiu runs on natively; in a browser, the one the
+/// browser says it runs on (navigator.platform).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontOs {
+    Windows,
+    /// Linux, and any other OS (its list is Linux's, then the browser's generic monospace).
+    Unix,
+}
+
+impl FontOs {
+    /// The OS this build runs on.
+    pub fn native() -> Self {
+        if cfg!(windows) {
+            FontOs::Windows
+        } else {
+            FontOs::Unix
+        }
+    }
+
+    /// The OS a browser's navigator.platform names ("Win32", "Win64", "Linux x86_64",
+    /// "MacIntel").
+    pub fn from_platform(platform: &str) -> Self {
+        if platform.trim().to_ascii_lowercase().starts_with("win") {
+            FontOs::Windows
+        } else {
+            FontOs::Unix
+        }
+    }
+}
+
+/// The monospace families the grid's font is picked from, in order, on `os`: one list for both
+/// sides (the login's xiu_font.py holds the same, to pick the file it serves).
+pub fn monospace_preferences(os: FontOs) -> &'static [&'static str] {
+    match os {
+        FontOs::Windows => &["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"],
+        FontOs::Unix => &[
             "DejaVu Sans Mono",
             "Noto Sans Mono",
             "Liberation Mono",
             "Ubuntu Mono",
-        ]
+        ],
     }
+}
+
+/// The same list as a CSS font-family, for a browser's canvas: each family quoted, then the
+/// generic monospace for a browser that has none of them.
+pub fn css_families(os: FontOs) -> String {
+    let mut families: Vec<String> = monospace_preferences(os)
+        .iter()
+        .map(|f| format!("'{f}'"))
+        .collect();
+    families.push("monospace".into());
+    families.join(", ")
 }
 
 /// The first of `preferences` among the `available` family names (compared without case).
@@ -41,36 +94,34 @@ pub fn pick_family<'a>(
         .find(|p| available.iter().any(|a| *a == p.to_ascii_lowercase()))
 }
 
-/// The system's fonts, and the grid's metrics at the current scale.
-pub struct SystemGlyphs {
+/// The family a served font file is used by: the first of either OS's list it holds (a font
+/// collection holds several), or else its first face's own.
+pub fn served_family(faces: &[String]) -> Option<String> {
+    let all: Vec<&str> = [FontOs::Windows, FontOs::Unix]
+        .iter()
+        .flat_map(|os| monospace_preferences(*os).iter().copied())
+        .collect();
+    pick_family(&all, faces.iter().cloned())
+        .map(str::to_string)
+        .or_else(|| faces.first().cloned())
+}
+
+/// The grid's font drawn by cosmic-text and swash, and the grid's metrics at the current scale.
+pub struct FontGlyphs {
     fonts: FontSystem,
     swash: SwashCache,
     family: Option<String>,
     font_px: f32,
     cell: CellSize,
+    baseline: i32,
+    what: &'static str,
 }
 
-impl SystemGlyphs {
-    /// Loads the system's fonts (once: it reads every font file's names) and measures the grid at
-    /// `scale`.
-    pub fn new(scale: f64) -> Self {
-        let began = Instant::now();
-        let fonts = FontSystem::new();
-        let family = pick_family(
-            monospace_preferences(),
-            fonts
-                .db()
-                .faces()
-                .flat_map(|f| f.families.iter().map(|(name, _)| name.clone())),
-        )
-        .map(str::to_string);
-        log::info!(
-            "{} system font faces loaded in {} ms; the grid's font: {}",
-            fonts.db().len(),
-            began.elapsed().as_millis(),
-            family.as_deref().unwrap_or("the system's monospace")
-        );
-        let mut glyphs = SystemGlyphs {
+impl FontGlyphs {
+    /// Draws with `fonts` in `family` (or its generic monospace) at `scale`; `what` names the
+    /// fonts for the log.
+    pub fn new(fonts: FontSystem, family: Option<String>, scale: f64, what: &'static str) -> Self {
+        let mut glyphs = FontGlyphs {
             fonts,
             swash: SwashCache::new(),
             family,
@@ -79,13 +130,53 @@ impl SystemGlyphs {
                 width: 1,
                 height: 1,
             },
+            baseline: 0,
+            what,
         };
         glyphs.set_scale(scale);
         glyphs
     }
 
+    /// The font file `bytes` (a font or a collection) alone, in the family [`served_family`]
+    /// gives; None when it holds no face cosmic-text can read.
+    pub fn from_bytes(bytes: Vec<u8>, scale: f64) -> Option<Self> {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(bytes);
+        if db.is_empty() {
+            return None;
+        }
+        let faces: Vec<String> = db
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        let family = served_family(&faces);
+        // the locale only steers cosmic-text's fallback, and a database of one file has none
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        Some(FontGlyphs::new(fonts, family, scale, "the served font"))
+    }
+
+    /// The grid's family, when one of the list was found.
+    pub fn family(&self) -> Option<&str> {
+        self.family.as_deref()
+    }
+
+    /// The file the grid's family is drawn from at the normal weight (the face cosmic-text's
+    /// query picks), for the log: natively the login serves the same file to a browser.
+    pub fn grid_file(&self) -> Option<String> {
+        let family = self.family.as_deref()?;
+        let id = self.fonts.db().query(&fontdb::Query {
+            families: &[Family::Name(family)],
+            ..fontdb::Query::default()
+        })?;
+        match &self.fonts.db().face(id)?.source {
+            fontdb::Source::File(path) => Some(path.display().to_string()),
+            fontdb::Source::SharedFile(path, _) => Some(path.display().to_string()),
+            fontdb::Source::Binary(_) => Some("bytes in memory".into()),
+        }
+    }
+
     /// `text` shaped on one line at the current size, in the grid's font (and, for what it
-    /// lacks, cosmic-text's fallback).
+    /// lacks, cosmic-text's fallback among the fonts it holds).
     fn shaped(&mut self, text: &str) -> Buffer {
         let family = self.family.clone();
         let attrs = match &family {
@@ -101,33 +192,52 @@ impl SystemGlyphs {
     }
 }
 
-impl GlyphSource for SystemGlyphs {
+/// The grid's cell and baseline from the shaped "0": its advance across (every glyph of a
+/// monospace font has it), the line's height down, and the run's baseline (cosmic-text centres
+/// the font's box in the line); a font that gives no "0" falls back to proportions of the size.
+pub fn grid_metrics(font_px: f32, zero: Option<(f32, f32)>) -> (CellSize, i32) {
+    let height = (font_px * LINE_HEIGHT).round().max(1.0) as u32;
+    let (width, baseline) = match zero {
+        Some((advance, line_y)) if advance > 0.0 => {
+            (advance.round().max(1.0) as u32, line_y.round() as i32)
+        }
+        _ => (
+            (font_px * 0.6).round().max(1.0) as u32,
+            (height as f32 * 0.77).round() as i32,
+        ),
+    };
+    (CellSize { width, height }, baseline)
+}
+
+impl FontSource for FontGlyphs {
     fn cell(&self) -> CellSize {
         self.cell
     }
 
     fn set_scale(&mut self, scale: f64) {
         self.font_px = font_px(scale);
-        let height = (self.font_px * LINE_HEIGHT).round().max(1.0) as u32;
-        // the cell is as wide as the grid font's "0" (every glyph of a monospace font is)
-        let advance = self
+        let zero = self
             .shaped("0")
             .layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|g| g.w))
-            .sum::<f32>();
-        let width = if advance > 0.0 {
-            advance.round().max(1.0) as u32
-        } else {
-            (self.font_px * 0.6).round().max(1.0) as u32
-        };
-        self.cell = CellSize { width, height };
+            .next()
+            .map(|run| (run.glyphs.iter().map(|g| g.w).sum::<f32>(), run.line_y));
+        let (cell, baseline) = grid_metrics(self.font_px, zero);
+        self.cell = cell;
+        self.baseline = baseline;
         log::info!(
-            "text at {} px (scale {scale}): cells of {width}x{height}",
-            self.font_px
+            "text at {} px (scale {scale}): cells of {}x{}, the baseline {} px down",
+            self.font_px,
+            cell.width,
+            cell.height,
+            baseline
         );
     }
 
-    fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+    fn baseline(&self) -> i32 {
+        self.baseline
+    }
+
+    fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
         let (w, h) = (i32::from(width), i32::from(height));
         let mut out = vec![0u8; usize::from(width) * usize::from(height)];
         let buffer = self.shaped(grapheme);
@@ -150,7 +260,9 @@ impl GlyphSource for SystemGlyphs {
                 };
                 let p = image.placement;
                 let left = physical.x + p.left;
-                let top = run.line_y.round() as i32 + physical.y - p.top;
+                // on the grid font's baseline, whatever font drew it (not the run's own line,
+                // which a CJK or emoji font's taller box would move)
+                let top = self.baseline + physical.y - p.top;
                 for y in 0..p.height as i32 {
                     for x in 0..p.width as i32 {
                         let (tx, ty) = (left + x, top + y);
@@ -174,22 +286,47 @@ impl GlyphSource for SystemGlyphs {
                 }
             }
         }
-        if !drew && !grapheme.trim().is_empty() {
-            log::debug!("no font draws {grapheme:?}: a hollow box instead");
-            let line = (self.font_px / 14.0).round().max(1.0) as u16;
-            return missing_box(width, height, line);
-        }
-        out
+        (drew || grapheme.trim().is_empty()).then_some(out)
     }
 
     fn describe(&self) -> String {
         format!(
-            "the system's fonts ({} faces), {} for the grid at {} px",
+            "{} ({} faces), {} for the grid at {} px",
+            self.what,
             self.fonts.db().len(),
             self.family.as_deref().unwrap_or("its monospace"),
             self.font_px
         )
     }
+}
+
+/// The native glyphs: the system's fonts, and the hollow box for what none has.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SystemGlyphs = Layered<FontGlyphs, MissingBoxes>;
+
+/// Loads the system's fonts (once: it reads every font file's names), picks the grid's font from
+/// this OS's list and measures the grid at `scale`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn system_glyphs(scale: f64) -> SystemGlyphs {
+    let began = std::time::Instant::now();
+    let fonts = FontSystem::new();
+    let family = pick_family(
+        monospace_preferences(FontOs::native()),
+        fonts
+            .db()
+            .faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.clone())),
+    )
+    .map(str::to_string);
+    let faces = fonts.db().len();
+    let glyphs = FontGlyphs::new(fonts, family, scale, "the system's fonts");
+    log::info!(
+        "{faces} system font faces loaded in {} ms; the grid's font: {} ({})",
+        began.elapsed().as_millis(),
+        glyphs.family().unwrap_or("the system's monospace"),
+        glyphs.grid_file().as_deref().unwrap_or("no file")
+    );
+    Layered::new(Some(glyphs), MissingBoxes::new(scale))
 }
 
 #[cfg(test)]
@@ -216,11 +353,186 @@ mod tests {
 
     #[test]
     fn each_os_prefers_its_own_monospace_fonts() {
-        let prefs = monospace_preferences();
+        let windows = monospace_preferences(FontOs::Windows);
+        assert_eq!(windows[..2], ["Cascadia Mono", "Consolas"]);
+        assert_eq!(monospace_preferences(FontOs::Unix)[0], "DejaVu Sans Mono");
+        let native = monospace_preferences(FontOs::native());
         if cfg!(windows) {
-            assert_eq!(prefs[..2], ["Cascadia Mono", "Consolas"]);
+            assert_eq!(native, windows);
         } else {
-            assert_eq!(prefs[0], "DejaVu Sans Mono");
+            assert_eq!(native[0], "DejaVu Sans Mono");
+        }
+    }
+
+    #[test]
+    fn a_browser_names_its_os_and_gets_the_same_list() {
+        for (platform, os) in [
+            ("Win32", FontOs::Windows),
+            ("Win64", FontOs::Windows),
+            ("Windows", FontOs::Windows),
+            ("Linux x86_64", FontOs::Unix),
+            ("Linux aarch64", FontOs::Unix),
+            ("MacIntel", FontOs::Unix),
+            ("", FontOs::Unix),
+        ] {
+            assert_eq!(FontOs::from_platform(platform), os, "{platform}");
+        }
+        assert_eq!(
+            css_families(FontOs::Windows),
+            "'Cascadia Mono', 'Consolas', 'Lucida Console', 'Courier New', monospace"
+        );
+        let unix = css_families(FontOs::Unix);
+        assert!(unix.starts_with("'DejaVu Sans Mono', 'Noto Sans Mono'"));
+        assert!(unix.ends_with(", monospace"));
+        // Xiu's own list on both sides: never the browser's ui-monospace
+        assert!(!unix.contains("ui-monospace") && !css_families(FontOs::Windows).contains("ui-"));
+    }
+
+    #[test]
+    fn a_served_file_is_used_by_the_family_of_the_list_it_holds() {
+        let f = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            served_family(&f(&["Cascadia Mono"])).as_deref(),
+            Some("Cascadia Mono")
+        );
+        // a collection: the family of the list, wherever it is
+        assert_eq!(
+            served_family(&f(&["MS Gothic", "dejavu sans mono"])).as_deref(),
+            Some("DejaVu Sans Mono")
+        );
+        // none of the list: the file's first family (the login served it as the grid's font)
+        assert_eq!(
+            served_family(&f(&["Iosevka", "Other"])).as_deref(),
+            Some("Iosevka")
+        );
+        assert_eq!(served_family(&[]), None);
+    }
+
+    #[test]
+    fn the_grid_is_measured_from_the_zero_and_its_baseline() {
+        // Cascadia Mono at 20 px: an advance of 11.72, cosmic-text's baseline 19.93
+        assert_eq!(
+            grid_metrics(20.0, Some((11.72, 19.93))),
+            (
+                CellSize {
+                    width: 12,
+                    height: 26
+                },
+                20
+            )
+        );
+        // no "0": proportions of the size
+        assert_eq!(
+            grid_metrics(20.0, None),
+            (
+                CellSize {
+                    width: 12,
+                    height: 26
+                },
+                20
+            )
+        );
+        assert_eq!(grid_metrics(20.0, Some((0.0, 19.0))).0.width, 12);
+    }
+
+    /// The system's grid font file, read as a browser gets it from the login: a font of its own,
+    /// with nothing else beside it.
+    fn served_grid_font() -> Option<(Vec<u8>, String)> {
+        let system = system_glyphs(1.25);
+        let font = system.font()?;
+        let family = font.family()?.to_string();
+        let path = font.grid_file()?;
+        Some((std::fs::read(&path).ok()?, family))
+    }
+
+    #[test]
+    fn a_served_font_draws_what_it_holds_and_hands_on_the_rest() {
+        // the selection on the web, with this computer's own grid font (none is bundled): skipped
+        // where the system has none of the list
+        let Some((bytes, family)) = served_grid_font() else {
+            eprintln!("no font of the list on this system: skipped");
+            return;
+        };
+        let mut served = FontGlyphs::from_bytes(bytes, 1.25).expect("the system's font reads");
+        assert_eq!(served.family(), Some(family.as_str()));
+        let mut native = system_glyphs(1.25);
+        // the same cell and baseline as the system's fonts give natively
+        assert_eq!(served.cell(), crate::glyphs::GlyphSource::cell(&native));
+        let (w, h) = (served.cell().width as u16, served.cell().height as u16);
+        // a Latin letter: drawn, the same pixels as natively
+        let a = served.draw("a", w, h).expect("the grid font has a");
+        assert!(a.iter().any(|&c| c > 0));
+        assert_eq!(
+            a,
+            crate::glyphs::GlyphSource::rasterize(&mut native, "a", w, h)
+        );
+        // a blank is drawn (as nothing), never handed on
+        assert_eq!(
+            served.draw(" ", w, h),
+            Some(vec![0; usize::from(w) * usize::from(h)])
+        );
+        // an unassigned code point and 修 are not in a monospace Latin font: handed to the browser
+        assert_eq!(served.draw("\u{0378}", w, h), None);
+        assert_eq!(served.draw("修", w * 2, h), None);
+    }
+
+    #[test]
+    fn every_glyph_sits_on_the_grid_fonts_baseline() {
+        let mut native = system_glyphs(1.25);
+        let Some(font) = native.font_mut() else {
+            return;
+        };
+        let (w, h) = (font.cell().width as u16, font.cell().height as u16);
+        // the bottom of a flat-bottomed letter is the baseline (the row above it is its last)
+        let bottom = |c: &[u8], w: u16| {
+            (0..usize::from(h)).rev().find(|&y| {
+                c[y * usize::from(w)..(y + 1) * usize::from(w)]
+                    .iter()
+                    .any(|&p| p > 128)
+            })
+        };
+        let Some(x) = font.draw("x", w, h) else {
+            return;
+        };
+        let baseline = font.baseline() as usize;
+        assert_eq!(bottom(&x, w), Some(baseline - 1));
+        // 修 and 🙂 from fallback fonts (whose own lines sit lower): each glyph image's top is
+        // exactly the grid baseline less the image's own height above its baseline
+        for (text, cells) in [("修", 2u16), ("🙂", 2)] {
+            let Some(drawn) = font.draw(text, w * cells, h) else {
+                continue;
+            };
+            let buffer = font.shaped(text);
+            let run = buffer.layout_runs().next().unwrap();
+            let glyph = &run.glyphs[0];
+            let physical = glyph.physical((0.0, 0.0), 1.0);
+            let image = font
+                .swash
+                .get_image(&mut font.fonts, physical.cache_key)
+                .clone()
+                .unwrap();
+            // the image's first row with anything in it (an emoji's may start transparent)
+            let bytes = match image.content {
+                SwashContent::Mask => 1,
+                _ => 4,
+            };
+            let row = image.placement.width as usize * bytes;
+            let lead = image
+                .data
+                .chunks(row)
+                .position(|r| r.iter().skip(bytes - 1).step_by(bytes).any(|&c| c > 0))
+                .unwrap() as i32;
+            let want = font.baseline() + physical.y - image.placement.top + lead;
+            let stride = usize::from(w * cells);
+            let first = (0..usize::from(h))
+                .find(|&y| drawn[y * stride..(y + 1) * stride].iter().any(|&p| p > 0))
+                .unwrap() as i32;
+            assert_eq!(
+                first,
+                want.max(0),
+                "{text}: its own line puts its top at {}",
+                run.line_y.round() as i32 + physical.y - image.placement.top
+            );
         }
     }
 }
