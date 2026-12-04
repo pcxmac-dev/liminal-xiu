@@ -438,3 +438,63 @@ def test_the_logins_log_lines_carry_the_stamp_its_pid_and_login(tmp_path):
     assert log.source == "login"
     assert re.fullmatch(rf"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{{6}}[+-]\d\d:\d\d \[pid {os.getpid()} login\] "
                         r"login: signed in", line)
+
+
+
+def test_the_floor_is_the_one_pip_is_asked_for():
+    """The library floor in words (LIBS_FLOOR) and pyproject.toml's agree (the served test checks it too, but binds a
+    port; this one does not)."""
+    import re
+    from pathlib import Path
+
+    from liminal_login import app as app_mod
+
+    asked = re.search(r'"liminal-libs>=([0-9.]+)"', (Path(__file__).resolve().parents[1] / "pyproject.toml")
+                      .read_text(encoding="utf-8"))
+    assert asked and asked.group(1) == app_mod.LIBS_FLOOR == "1.115.0"
+
+
+def test_serve_stamps_its_own_records(tmp_path, monkeypatch, installed_logs):
+    import argparse
+
+    import pytest
+
+    from liminal_login import cli as login_cli
+
+    class _Built(Exception):
+        pass
+
+    def built(*a, **k):
+        raise _Built
+
+    monkeypatch.setattr(login_cli, "_dir", lambda args: tmp_path)
+    monkeypatch.setattr(login_cli, "LoginApp", built)
+    with pytest.raises(_Built):
+        login_cli.cmd_serve(argparse.Namespace(port=None))
+    assert [(source, log.source) for source, log in installed_logs] == [("login", "login")]
+
+
+def test_the_command_line_loads_beside_an_older_library(monkeypatch):
+    """A liminal-libs before 1.115.0 (an editable install of two checkouts): cli still imports, so serve can start
+    and LIBS_TOO_OLD say in words which library it needs."""
+    import builtins
+    import importlib
+
+    from liminal_login import cli as login_cli
+
+    real = builtins.__import__
+
+    def older(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "liminal_libs.logs" and fromlist and "timed" in fromlist:
+            raise ImportError("cannot import name 'timed'")
+        return real(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", older)
+    try:
+        fallback = importlib.reload(login_cli)
+        with fallback.timed(print, "x") as t:
+            pass
+        assert t is None and fallback.install_logs("login") is None
+    finally:
+        monkeypatch.setattr(builtins, "__import__", real)
+        importlib.reload(login_cli)

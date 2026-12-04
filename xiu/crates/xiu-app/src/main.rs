@@ -57,7 +57,8 @@ fn main() {
         }
         Ok(Command::Snapshot(args)) => {
             // quiet: what went wrong, not the Vulkan loader's notes on this machine's layers
-            init_log("warn,wgpu_hal::vulkan::instance=error");
+            // the snapshot's own time (xiu_core::timed, at info) shown among the warnings
+            init_log("warn,wgpu_hal::vulkan::instance=error,xiu_core::timed=info");
             snapshot::run(&args)
         }
         Ok(Command::Window { animation }) => {
@@ -78,18 +79,8 @@ fn main() {
 /// `2026-12-04T00:49:16.123456-08:00 [pid 1234 xiu] INFO target: message` (xiu_core::stamp).
 #[cfg(not(target_arch = "wasm32"))]
 fn init_log(level: &str) {
-    use std::io::Write;
-
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .format(|buf, record| {
-            let prefix = xiu_core::stamp::prefix("xiu");
-            let message = record.args().to_string();
-            writeln!(
-                buf,
-                "{}",
-                xiu_core::stamp::record_line(&prefix, record.level().as_str(), record.target(), &message)
-            )
-        })
+        .format(|buf, record| xiu_core::stamp::write_record(buf, "xiu", record))
         .init();
 }
 

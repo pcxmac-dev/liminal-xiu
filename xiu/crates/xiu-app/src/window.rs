@@ -433,7 +433,10 @@ impl Xiu {
                 );
                 if let Some(began) = STARTED.get() {
                     // for performance review (0.22.9): from run()'s start to the first frame shown
-                    log::info!("{}", xiu_core::timed::words("startup to the first frame", began.elapsed()));
+                    log::info!(
+                        "{}",
+                        xiu_core::timed::words("startup to the first frame", began.elapsed())
+                    );
                 }
                 if !self.plan.show_cloaked_before_first_frame {
                     window.set_visible(true);

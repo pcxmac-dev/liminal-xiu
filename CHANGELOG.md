@@ -16,6 +16,14 @@ performance review"; liminal-libs 1.115.0, its floor now).
   the page's local time with microseconds and its offset, `[tab xiu]`. Timed: startup to the first frame, a
   snapshot's whole run; the system fonts' load says its time to the microsecond. The non-Windows error notice on
   stderr is stamped.
+- **The review's fixes** (Desktop/planning/logs/2026-12-04/log-timestamps/review.md): `LIBS_FLOOR` is 1.115.0, as
+  pyproject.toml asks pip (a test without a port checks the two agree); `cargo fmt` clean; `local_offset` on Unix
+  converts with `.ok()`, since an irrefutable `let Ok(..) else` on 64-bit Linux is a lint CI's `-D warnings` refuses
+  (Linux clippy run in WSL Ubuntu); env_logger's format is `xiu_core::stamp::write_record`, which a test calls; the
+  offset is checked against the zone's own (Windows' GetTimeZoneInformation, Unix's tm_gmtoff) in January and July;
+  the snapshot's time is shown (`xiu_core::timed=info` in its filter); the start's line says what it times
+  (`login: its app built`); the command line loads beside a liminal-libs older than 1.115.0 (stand-ins), so
+  `LIBS_TOO_OLD` can still say which library it needs; serve's `install_logs` call is checked by a test.
 
 ## 0.22.8 (2026-12-03)
 

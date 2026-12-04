@@ -642,7 +642,13 @@ impl log::Log for ConsoleLog {
             return;
         }
         // the logs' form (0.22.9): the page's local time with microseconds and its offset; a tab has no pid
-        let text = format!("{} [tab xiu] {}: {}", page_stamp(), record.level(), record.args()).into();
+        let text = format!(
+            "{} [tab xiu] {}: {}",
+            page_stamp(),
+            record.level(),
+            record.args()
+        )
+        .into();
         match record.level() {
             log::Level::Error => web_sys::console::error_1(&text),
             log::Level::Warn => web_sys::console::warn_1(&text),

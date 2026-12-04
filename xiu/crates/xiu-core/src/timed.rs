@@ -48,10 +48,22 @@ mod tests {
 
     #[test]
     fn a_steps_time_is_said_in_milliseconds_with_one_decimal() {
-        assert_eq!(words("fonts", Duration::from_micros(123_456)), "fonts: 123.5 ms");
-        assert_eq!(words("start", Duration::from_micros(2_000)), "start: 2.0 ms");
-        assert_eq!(words("snapshot", Duration::from_secs(3)), "snapshot: 3000.0 ms");
+        assert_eq!(
+            words("fonts", Duration::from_micros(123_456)),
+            "fonts: 123.5 ms"
+        );
+        assert_eq!(
+            words("start", Duration::from_micros(2_000)),
+            "start: 2.0 ms"
+        );
+        assert_eq!(
+            words("snapshot", Duration::from_secs(3)),
+            "snapshot: 3000.0 ms"
+        );
         let timed = Timed::new("x");
-        assert!(timed.line(Duration::from_millis(5)) == "x: 5.0 ms" && timed.elapsed() < Duration::from_secs(60));
+        assert!(
+            timed.line(Duration::from_millis(5)) == "x: 5.0 ms"
+                && timed.elapsed() < Duration::from_secs(60)
+        );
     }
 }

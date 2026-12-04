@@ -110,7 +110,7 @@ FIRST_AT_THE_MACHINE = ("a domain's login makes its first user at its own machin
 # and an install made without its dependencies (an editable one of two checkouts) runs whatever they hold: on an older
 # library web has no from_this_machine, and every sign-in answered 500 with the reason in the log alone (the review of
 # LOG-C1's fix, 2026-11-25). Said in words to whoever asks, until the library is the one it needs
-LIBS_FLOOR = "1.98.0"
+LIBS_FLOOR = "1.115.0"
 LIBS_TOO_OLD = (f"liminal-login {__version__} needs liminal-libs {LIBS_FLOOR} or newer, and this one is {LIBS_VERSION}: "
                 "update the library, then start this app again")
 # Sign-up by email, closed unless turned on (0.20.0; the last check of LOG-C1's fix, 2026-11-25; the user: "Closed
