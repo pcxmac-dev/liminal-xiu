@@ -214,16 +214,23 @@ let b = \"//\"; "
     #[test]
     fn the_window_tells_the_schemes_its_monitors_refresh_and_the_page_says_nothing() {
         // 0.22.8: natively winit's rate of the monitor the window is on, at the open (once the
-        // window is kept) and after a move or a change of scale (another monitor, maybe), said
-        // again only when it changed; a browser has no way to know its display's rate
+        // window is kept), at the reveal, and after a move, a resize, a change of scale or the
+        // window seen again (another monitor, maybe); while the monitor names none (a Wayland
+        // surface before it is mapped), the next drawn frames ask again; said again only when it
+        // changed; a browser has no way to know its display's rate
         let w = flat(&code(WINDOW));
         for pinned in [
             "let rate = window .current_monitor() .and_then(|m| m.refresh_rate_millihertz());",
-            "if self.refresh_told == Some(rate) { return; } self.refresh_told = Some(rate); match crate::schemes::tell_refresh(rate) {",
+            "if !self.refresh.heard(rate) { return; } match crate::schemes::tell_refresh(rate) {",
+            "fn tell_refresh(&mut self) { self.refresh.rearm(); self.ask_refresh(); }",
             "self.window = Some(window); self.tell_refresh(); self.try_first_frame(event_loop);",
+            "self.revealed = true; event_loop.set_control_flow(ControlFlow::Wait); if animation.is_some() { window.request_redraw(); } self.tell_refresh(); }",
+            "let outcome = renderer.render(&view, animation, chrome); if self.refresh.after_frame() { self.ask_refresh(); }",
+            "self.observe(); self.tell_refresh(); self.misses.rearm(); if self.revealed {",
             "self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0);",
             "log::debug!(\"scale factor now {scale_factor}\"); self.tell_refresh();",
-            "refresh_told: None,",
+            "self.occluded = occluded; if !occluded { self.tell_refresh(); }",
+            "refresh: crate::schemes::RefreshAsk::default(),",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
         }

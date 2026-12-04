@@ -862,6 +862,164 @@ mod tests {
         }
     }
 
+    /// A font of two glyphs built here (0.22.8 review), so `draw`'s use of the COLR rule is tested
+    /// on every machine: .notdef and U+1F642 mapped to glyph 1, both without an outline, as a
+    /// COLRv1 emoji's base glyph is; with `colr` a COLR table (version 0, no records: swash finds
+    /// no layers in it and renders the empty outline) is in its directory.
+    fn inkless_font(colr: bool) -> Vec<u8> {
+        fn be(parts: &[&[u8]]) -> Vec<u8> {
+            parts.concat()
+        }
+        let (u16b, i16b, u32b) = (
+            |v: u16| v.to_be_bytes().to_vec(),
+            |v: i16| v.to_be_bytes().to_vec(),
+            |v: u32| v.to_be_bytes().to_vec(),
+        );
+        let head = be(&[
+            &u16b(1),
+            &u16b(0),
+            &u32b(0x0001_0000),
+            &u32b(0),
+            &u32b(0x5F0F_3CF5),
+            &u16b(0x000B),
+            &u16b(1000),
+            &[0; 16],
+            &i16b(0),
+            &i16b(-200),
+            &i16b(600),
+            &i16b(800),
+            &u16b(0),
+            &u16b(8),
+            &i16b(2),
+            &i16b(0),
+            &i16b(0),
+        ]);
+        assert_eq!(head.len(), 54);
+        let hhea = be(&[
+            &u16b(1),
+            &u16b(0),
+            &i16b(800),
+            &i16b(-200),
+            &i16b(0),
+            &u16b(600),
+            &i16b(0),
+            &i16b(0),
+            &i16b(600),
+            &i16b(1),
+            &i16b(0),
+            &i16b(0),
+            &[0; 8],
+            &i16b(0),
+            &u16b(2),
+        ]);
+        assert_eq!(hhea.len(), 36);
+        let maxp = be(&[&u32b(0x0000_5000), &u16b(2)]);
+        let hmtx = be(&[&u16b(600), &i16b(0), &u16b(600), &i16b(0)]);
+        // format 12 (Windows, full Unicode): one group, U+1F642 to glyph 1
+        let cmap = be(&[
+            &u16b(0),
+            &u16b(1),
+            &u16b(3),
+            &u16b(10),
+            &u32b(12),
+            &u16b(12),
+            &u16b(0),
+            &u32b(28),
+            &u32b(0),
+            &u32b(1),
+            &u32b(0x1F642),
+            &u32b(0x1F642),
+            &u32b(1),
+        ]);
+        let loca = be(&[&u16b(0), &u16b(0), &u16b(0)]);
+        let glyf = vec![0u8; 4];
+        let names: [(u16, &str); 2] = [(1, "Xiu Inkless Test"), (6, "XiuInklessTest")];
+        let strings: Vec<Vec<u8>> = names
+            .iter()
+            .map(|(_, s)| s.encode_utf16().flat_map(u16::to_be_bytes).collect())
+            .collect();
+        let mut name = be(&[&u16b(0), &u16b(2), &u16b(6 + 12 * 2)]);
+        let mut at = 0u16;
+        for ((id, _), s) in names.iter().zip(&strings) {
+            let len = s.len() as u16;
+            name.extend(be(&[
+                &u16b(3),
+                &u16b(1),
+                &u16b(0x409),
+                &u16b(*id),
+                &u16b(len),
+                &u16b(at),
+            ]));
+            at += len;
+        }
+        name.extend(strings.concat());
+        let post = be(&[
+            &u32b(0x0003_0000),
+            &u32b(0),
+            &i16b(-100),
+            &i16b(50),
+            &u32b(1),
+            &[0; 16],
+        ]);
+        let colr_table = be(&[&u16b(0), &u16b(0), &u32b(14), &u32b(14), &u16b(0)]);
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name),
+            (b"post", post),
+        ];
+        if colr {
+            tables.push((b"COLR", colr_table));
+        }
+        tables.sort_by_key(|(tag, _)| **tag);
+        let count = tables.len() as u16;
+        let mut out = be(&[&u32b(0x0001_0000), &u16b(count), &[0; 6]]);
+        let mut offset = 12 + 16 * tables.len();
+        let mut data = Vec::new();
+        for (tag, table) in &tables {
+            out.extend(be(&[
+                tag.as_slice(),
+                &u32b(0),
+                &u32b(offset as u32),
+                &u32b(table.len() as u32),
+            ]));
+            data.extend(table);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            offset = 12 + 16 * tables.len() + data.len();
+        }
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn draw_hands_on_an_inkless_glyph_of_a_colour_font_and_keeps_a_plain_fonts_blank() {
+        // the same empty glyph for U+1F642: from a font with a COLR table it is a colour glyph
+        // swash could not paint (handed on, never a blank cell); from one without, the font's own
+        // blank (drawn blank). Without the rule in `draw` the first would come out blank too.
+        let text = "\u{1F642}";
+        let colour = inkless_font(true);
+        let plain = inkless_font(false);
+        assert!(has_table(&colour, 0, *b"COLR") && !has_table(&plain, 0, *b"COLR"));
+        let mut plain = FontGlyphs::from_bytes(plain, 1.25).expect("the plain font reads");
+        let (w, h) = (plain.cell().width as u16 * 2, plain.cell().height as u16);
+        assert_eq!(glyph_ids(&mut plain, text), vec![1], "found, not .notdef");
+        let blank = plain.draw(text, w, h).expect("found and rendered: drawn");
+        assert!(
+            blank.iter().all(|&c| c == 0),
+            "and blank, as the font has it"
+        );
+        let mut colour = FontGlyphs::from_bytes(colour, 1.25).expect("the colour font reads");
+        assert_eq!(glyph_ids(&mut colour, text), vec![1]);
+        assert_eq!(colour.draw(text, w, h), None, "handed on");
+    }
+
     /// Fonts with a COLR table to draw emoji with: the files XIU_TEST_FONTS names (paths as the
     /// OS separates them; e.g. a COLRv1-only Noto Color Emoji, which no OS here has as the
     /// emoji font Xiu falls back to) and the system's own colour faces.

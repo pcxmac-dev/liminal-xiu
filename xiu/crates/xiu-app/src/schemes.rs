@@ -52,6 +52,64 @@ pub fn tell_refresh(millihertz: Option<u32>) -> Option<f64> {
     seconds
 }
 
+/// When the window asks its monitor's rate again (0.22.8 review). Some systems name the
+/// monitor only once the window is on the screen: under Wayland a surface has entered no output
+/// until it is mapped, and entering one sends no event (winit has no `Moved` there), so the rate
+/// asked at the open is none. While the monitor has said no rate, each of the next
+/// [`RefreshAsk::FRAMES`] drawn frames asks again; an event that may change the monitor (the
+/// reveal, a move, a resize, a change of scale, the window seen again) starts them over. Once a
+/// rate is heard, frames ask no more. A rate is said to the plug-ins only when it changed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshAsk {
+    /// The rate last said, in millihertz (none: not yet; `Some(None)`: the monitor said none).
+    told: Option<Option<u32>>,
+    /// The drawn frames that may still ask while no rate is known.
+    frames_left: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for RefreshAsk {
+    fn default() -> Self {
+        RefreshAsk {
+            told: None,
+            frames_left: Self::FRAMES,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RefreshAsk {
+    /// About two seconds of frames at 60 Hz: long enough for a compositor to say where the
+    /// window is, short enough that a monitor with no rate is not asked every frame.
+    pub const FRAMES: u32 = 120;
+
+    /// An event that may have put the window on another monitor: the frames ask again.
+    pub fn rearm(&mut self) {
+        self.frames_left = Self::FRAMES;
+    }
+
+    /// Whether a drawn frame asks the monitor: only while no rate is known, a limited number
+    /// of times.
+    pub fn after_frame(&mut self) -> bool {
+        if matches!(self.told, Some(Some(_))) || self.frames_left == 0 {
+            return false;
+        }
+        self.frames_left -= 1;
+        true
+    }
+
+    /// Whether the rate just read is news for the plug-ins (none was said yet, or it changed);
+    /// remembered.
+    pub fn heard(&mut self, rate: Option<u32>) -> bool {
+        if self.told == Some(rate) {
+            return false;
+        }
+        self.told = Some(rate);
+        true
+    }
+}
+
 /// What the window, the page and a snapshot hand the painter: the registry and its listeners
 /// together, so none of them draws the schemes without telling them about the text.
 pub fn compiled() -> Schemes {
@@ -106,5 +164,35 @@ mod tests {
         assert_eq!(super::tell_refresh(None), None);
         assert_eq!(xiu_demos::refresh(), None);
         xiu_demos::set_refresh(before);
+    }
+
+    #[test]
+    fn a_monitor_that_names_no_rate_at_the_open_is_asked_again_by_the_frames() {
+        // Wayland: no output entered at the open, so none; a later frame hears the rate
+        let mut ask = super::RefreshAsk::default();
+        assert!(ask.heard(None), "the first answer is always said");
+        assert!(!ask.heard(None), "the same answer is not said twice");
+        let mut asked = 0;
+        while ask.after_frame() {
+            asked += 1;
+        }
+        assert_eq!(
+            asked,
+            super::RefreshAsk::FRAMES,
+            "the frames ask a limited number of times"
+        );
+        assert!(!ask.after_frame());
+        // a reveal, move, resize, scale or the window seen again starts them over
+        ask.rearm();
+        assert!(ask.after_frame());
+        assert!(ask.heard(Some(60_000)), "the rate, once heard, is said");
+        assert!(!ask.after_frame(), "a known rate is not asked per frame");
+        ask.rearm();
+        assert!(
+            !ask.after_frame(),
+            "nor after an event; the event itself asks"
+        );
+        assert!(!ask.heard(Some(60_000)));
+        assert!(ask.heard(Some(144_000)), "another monitor's rate is said");
     }
 }

@@ -85,9 +85,9 @@ struct Xiu {
     pointer: Pointer,
     /// The input method, allowed while the shell's text is shown and off while it is hidden.
     ime: Follow,
-    /// The refresh rate the schemes were last told, in millihertz (0.22.8; none: not yet, or
-    /// the monitor said none).
-    refresh_told: Option<Option<u32>>,
+    /// The refresh rate the schemes were last told, and whether a drawn frame asks again
+    /// (0.22.8: a Wayland surface names its monitor only once it is on the screen).
+    refresh: crate::schemes::RefreshAsk,
 }
 
 impl Xiu {
@@ -113,24 +113,31 @@ impl Xiu {
             occluded: false,
             pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),
             ime: Follow::new(overlay::SHOWN_AT_START),
-            refresh_told: None,
+            refresh: crate::schemes::RefreshAsk::default(),
         }
     }
 
     /// Tells the schemes the refresh of the monitor the window is on (winit's rate of the
-    /// monitor's current video mode; 0.22.8): at the open, and after a move or a change of scale,
-    /// which may have taken the window to another monitor. Said again only when it changed.
+    /// monitor's current video mode; 0.22.8): at the open, at the reveal, and after a move, a
+    /// resize, a change of scale or the window seen again, which may have taken it to another
+    /// monitor; while the monitor names no rate, the next drawn frames ask too
+    /// ([`crate::schemes::RefreshAsk`]). Said again only when it changed.
     fn tell_refresh(&mut self) {
+        self.refresh.rearm();
+        self.ask_refresh();
+    }
+
+    /// Reads the monitor's rate and tells the schemes when it is news.
+    fn ask_refresh(&mut self) {
         let Some(window) = &self.window else {
             return;
         };
         let rate = window
             .current_monitor()
             .and_then(|m| m.refresh_rate_millihertz());
-        if self.refresh_told == Some(rate) {
+        if !self.refresh.heard(rate) {
             return;
         }
-        self.refresh_told = Some(rate);
         match crate::schemes::tell_refresh(rate) {
             Some(s) => log::info!(
                 "the schemes are told the display's refresh: {:.3} ms",
@@ -435,6 +442,8 @@ impl Xiu {
                 if animation.is_some() {
                     window.request_redraw();
                 }
+                // on the screen now: a Wayland surface has entered its output
+                self.tell_refresh();
             }
             FirstStep::TryAgain => {
                 log::debug!("the first frame was not presented ({outcome:?}): trying again");
@@ -472,10 +481,14 @@ impl Xiu {
         let chrome = self
             .pointer
             .chrome(self.shell.as_ref().is_none_or(Shell::overlay));
-        let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
+        let (Some(_), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
         let outcome = renderer.render(&view, animation, chrome);
+        if self.refresh.after_frame() {
+            self.ask_refresh();
+        }
+        let Some(window) = &self.window else { return };
         match self.misses.after(outcome) {
             Next::Nothing => {
                 // the animation's next frame: presenting waits for the display (vsync)
@@ -566,6 +579,7 @@ impl ApplicationHandler for Xiu {
                     show_cursor(&window, outcome);
                 }
                 self.observe();
+                self.tell_refresh();
                 self.misses.rearm();
                 if self.revealed {
                     // drawn at once, at the new size: the old frame is never stretched to fit
@@ -601,6 +615,9 @@ impl ApplicationHandler for Xiu {
             WindowEvent::Occluded(occluded) => {
                 log::debug!("occluded: {occluded}");
                 self.occluded = occluded;
+                if !occluded {
+                    self.tell_refresh();
+                }
                 if !occluded && let Some(window) = &self.window {
                     self.misses.rearm();
                     window.request_redraw();

@@ -10,15 +10,18 @@ schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0
   0.22.3), each its own scene, made only while chosen. **Until demos 0.3.0 is pushed, `xiu/Cargo.toml` names it by a
   path to its local worktree (`../../demos-030/crates/xiu-demos`): this commit builds only beside that worktree.** Once
   pushed, the line becomes `xiu-demos = { git = "https://github.com/pcxmac-dev/plugin-xiu-demos", rev =
-  "aa284fb10f977a16d23056d283eb7addd50780c6" }` and the lock's `xiu-demos` entry gains that source again.
+  "eed6a5de101b97fcc367e6f47ea45ca79a88a117" }` and the lock's `xiu-demos` entry gains that source again.
 - **`scheme list`** shows both, the ball first and said to be the default (`ball (default)`), the one drawn marked;
   `scheme set ball` and `scheme set mystify` switch at once (xiu-scheme's host makes the new scheme and drops the one
   before with its GPU work: a host switched after 6 s draws exactly what the other scheme draws alone, no pixel apart,
   plugin-xiu-demos's pictures). The overlay's circle, the green dot and the controls are unchanged.
 - **The display's refresh**: natively the window tells plug-in schemes its monitor's refresh rate (winit's rate of the
-  monitor's current video mode, `xiu_demos::set_refresh`), at the open and after a move or a change of scale (another
-  monitor, maybe), said again only when it changed; the ball's quality judges its late frames against it. A browser has
-  no way to say its display's rate, so the page leaves it unsaid and the ball judges by the frames alone.
+  monitor's current video mode, `xiu_demos::set_refresh`), at the open, at the reveal, and after a move, a resize, a
+  change of scale or the window seen again (another monitor, maybe), said again only when it changed; the ball's quality
+  judges its late frames against it. Where the monitor names no rate at first (under Wayland a surface has entered no
+  output until it is on the screen, and entering one sends no event: winit has no `Moved` there), each of the next 120
+  drawn frames asks again, and an event starts them over (`schemes::RefreshAsk`; the review). A browser has no way to
+  say its display's rate, so the page leaves it unsaid and the ball judges by the frames alone.
 - **A browser without AbortSignal.timeout still times out** (0.22.7's review): there the grid font's fetch carries an
   AbortController's signal, aborted after 10 s by a timer of the window's through a Rust closure (web-sys, no
   JavaScript); the timer is cleared when the fetch is over, however it ends. Only a browser older than AbortController
@@ -35,8 +38,12 @@ schemes", "lets have the ball as the first scheme"), with plugin-xiu-demos 0.3.0
   fetch's way chosen by what the browser has and the controller and timer pinned in canvas.rs's source; a table read
   from a font's directory (a font, a face of a collection, broken bytes, the system's own files); the COLR rule's truth
   table; every emoji of a colour font drawn or handed on, never blank (with `XIU_TEST_FONTS` naming the COLRv1 font: all
-  four handed on; with the rule undone they are blank and the test fails; Segoe UI Emoji draws them). Snapshots of both
-  schemes, the list and the switches.
+  four handed on; with the rule undone they are blank and the test fails; Segoe UI Emoji draws them); and, on every
+  machine without a font from outside (the review), `draw` on a font of two glyphs built in the test, its U+1F642 an
+  empty glyph as a COLRv1 emoji's base glyph is: with a COLR table it is handed on, without one it is drawn blank, and
+  with the rule taken out of `draw` the test fails; the refresh asked again by the frames while none is known, a set
+  number of times, started over by an event, never once a rate is known. Snapshots of both schemes (Mystify alone with
+  the text hidden again by a typed `overlay off`), the list and the switches.
 
 ## 0.22.7 (2026-12-03)
 
