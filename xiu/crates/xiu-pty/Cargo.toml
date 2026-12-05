@@ -1,0 +1,30 @@
+[package]
+name = "xiu-pty"
+description = "Liminal Xiu's pseudo-terminals: ConPTY on Windows (0.23.0), a tab's threads and their rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Native only: never built for the browser (design §3.1). The Unix half (rustix 1.1's pty) comes with 0.23.2.
+[dependencies]
+log.workspace = true
+# the tab's lock, let go fairly between chunks (design §3.2, rule 2); in the lock already through wgpu and winit
+parking_lot = "0.12.5"
+
+# ConPTY, the pipes, the job object, the environment block, the program's folder and the DLL search order (§4.1);
+# every feature of the windows-sys 0.61 the lock holds already
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

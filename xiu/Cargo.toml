@@ -1,9 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/xiu-core", "crates/xiu-scheme", "crates/xiu-render", "crates/xiu-app"]
+members = [
+    "crates/xiu-core",
+    "crates/xiu-scheme",
+    "crates/xiu-render",
+    "crates/xiu-app",
+    # the ConPTY spike (0.23.0, O7·T10 design §19 step 0): the pseudo-terminals and their small console host
+    "crates/xiu-pty",
+    "crates/xiu-pty-host",
+]
 
 [workspace.package]
-version = "0.22.10"
+version = "0.23.0"
 edition = "2024"
 # the newest floor in the locked graph: cosmic-text 0.19 (through glyphon 0.12) needs 1.89 (CI's xiu-msrv job)
 rust-version = "1.89"
@@ -14,6 +22,7 @@ repository = "https://github.com/pcxmac-dev/liminal-xiu"
 xiu-core = { path = "crates/xiu-core" }
 xiu-render = { path = "crates/xiu-render" }
 xiu-scheme = { path = "crates/xiu-scheme" }
+xiu-pty = { path = "crates/xiu-pty" }
 # The background schemes compiled in (0.22.5): plugin-xiu-demos at a commit of its own, 0.3.0 since 0.22.8 (`ball` first,
 # the default, then `mystify`; xiu-app's src/schemes.rs adds them to the registry). It implements crates/xiu-scheme as
 # liminal-xiu has it: the [patch] below.

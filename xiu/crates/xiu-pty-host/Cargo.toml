@@ -1,0 +1,33 @@
+[package]
+name = "xiu-pty-host"
+description = "liminal-xiu-pty, Xiu's small pty host: the stream over pipes (0.23.2); 0.23.0's hidden C1 recorder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "liminal-xiu-pty"
+path = "src/main.rs"
+
+# A console program with no window and no graphics (design §3.1): it starts in milliseconds and builds for Linux
+# inside WSL as well.
+[dependencies]
+xiu-core.workspace = true
+xiu-pty.workspace = true
+log.workspace = true
+# the recording shared by the session's reader and the script's runner; in the lock already
+parking_lot = "0.12.5"
+
+# the recorder's checks: whether standard input and output are pipes, the windows listed by class before and after
+# a session, the error mode a close-while-starting probe passes on, and wsl.exe started with no window
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

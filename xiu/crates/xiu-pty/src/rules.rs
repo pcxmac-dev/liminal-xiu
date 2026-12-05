@@ -1,0 +1,542 @@
+//! The decisions behind a tab's threads (design §3.2), kept apart from the threads so each is tested by its order,
+//! with no thread, pipe or process:
+//!
+//! - [`Outbox`]: what the writer sends next. Rule 3: putting something in a queue never blocks (replies drop and are
+//!   counted when their 64 KiB are full; your input passes an admission rule against its 1 MiB). Rule 4: replies
+//!   only between input items, never inside a paste. Rule 5: Ctrl+C behind a queued paste drops its unsent rest,
+//!   closes its bracket if one is open, then sends 0x03. A resize goes ahead of the next write;
+//! - [`CloseGate`]: rule 6, `ClosePseudoConsole` only once the session has produced output or 2 s have passed;
+//! - [`WakeFlag`]: rule 8, one wake of the UI pending at a time, however fast output comes;
+//! - [`FairLock`]: rule 2, the tab's lock let go fairly after each chunk, so a flood never starves the UI thread;
+//! - [`Clock`]: the time the rules read, a fake one in the tests.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::size::Size;
+
+/// The most the reader takes in one read, and parses under the tab's lock at once (rule 2).
+pub const READ_CHUNK: usize = 64 * 1024;
+/// The input queue: your keys and pastes (rule 3).
+pub const INPUT_CAP: usize = 1024 * 1024;
+/// The reply queue: the emulator's answers to DA, DSR, CPR, DECRQM and the OSC queries (rule 3).
+pub const REPLY_CAP: usize = 64 * 1024;
+/// The largest paste (question 5 (a)): a larger one is refused in words.
+pub const PASTE_CAP: usize = 1024 * 1024;
+/// The most the writer writes at once, so Ctrl+C and a resize can come between two parts of a paste.
+pub const WRITE_CHUNK: usize = 4096;
+/// How long a session may go without output before its pseudoconsole may be closed anyway (rule 6).
+pub const CLOSE_AFTER: Duration = Duration::from_secs(2);
+
+/// Bracketed paste's start and end (mode 2004).
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
+/// Ctrl+C.
+pub const INTERRUPT: u8 = 0x03;
+
+/// The time the rules read: monotonic, from any start.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+
+/// The real clock.
+pub struct SystemClock(Instant);
+
+impl SystemClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+
+/// What the UI thread's admission rule said of a key or a paste (rule 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Queued.
+    Queued,
+    /// A paste that does not fit yet: it waits for room, which the tab's chrome shows.
+    Wait,
+    /// A paste larger than question 5's cap: refused in words.
+    Refused,
+    /// A key that did not fit: dropped, and the tab flashes once.
+    Dropped,
+}
+
+/// What the writer does next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// `ResizePseudoConsole` (or `TIOCSWINSZ`).
+    Resize(Size),
+    /// These bytes to the pty.
+    Write(Vec<u8>),
+}
+
+/// An input item: its bytes as they go to the pty (a bracketed paste's brackets included), how many are sent, and
+/// whether it is a paste (bracketed or not).
+#[derive(Debug)]
+struct Item {
+    bytes: Vec<u8>,
+    sent: usize,
+    paste: Option<bool>,
+}
+
+/// What the writer sends, in the order §3.2 sets.
+#[derive(Debug, Default)]
+pub struct Outbox {
+    input: VecDeque<Item>,
+    /// Bytes of the input queue not yet written (the item being written included).
+    input_bytes: usize,
+    /// The item being written, once its first part has gone.
+    current: Option<Item>,
+    replies: VecDeque<Vec<u8>>,
+    reply_bytes: usize,
+    resize: Option<Size>,
+    stopped: bool,
+    /// Replies dropped because their queue was full, and their bytes (`term.cap`).
+    pub replies_dropped: u64,
+    pub reply_bytes_dropped: u64,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A key's bytes: queued when they fit, else dropped.
+    pub fn key(&mut self, bytes: &[u8]) -> Admit {
+        if self.stopped || self.input_bytes + bytes.len() > INPUT_CAP {
+            return Admit::Dropped;
+        }
+        self.push_input(bytes.to_vec(), None);
+        Admit::Queued
+    }
+
+    /// A paste: refused over the cap; queued when it fits, or when the queue is empty (so a paste at the cap is never
+    /// kept waiting by its own brackets); else it waits for room.
+    pub fn paste(&mut self, text: &[u8], bracketed: bool) -> Admit {
+        if text.len() > PASTE_CAP {
+            return Admit::Refused;
+        }
+        if self.stopped {
+            return Admit::Dropped;
+        }
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        if bracketed {
+            bytes.extend_from_slice(PASTE_START);
+        }
+        bytes.extend_from_slice(text);
+        if bracketed {
+            bytes.extend_from_slice(PASTE_END);
+        }
+        if self.input_bytes != 0 && self.input_bytes + bytes.len() > INPUT_CAP {
+            return Admit::Wait;
+        }
+        self.push_input(bytes, Some(bracketed));
+        Admit::Queued
+    }
+
+    fn push_input(&mut self, bytes: Vec<u8>, paste: Option<bool>) {
+        self.input_bytes += bytes.len();
+        self.input.push_back(Item {
+            bytes,
+            sent: 0,
+            paste,
+        });
+    }
+
+    /// A reply from the emulator: queued, or dropped and counted when the queue is full. Never blocks (rule 3).
+    pub fn reply(&mut self, bytes: Vec<u8>) -> bool {
+        if self.stopped || self.reply_bytes + bytes.len() > REPLY_CAP {
+            self.replies_dropped += 1;
+            self.reply_bytes_dropped += bytes.len() as u64;
+            return false;
+        }
+        self.reply_bytes += bytes.len();
+        self.replies.push_back(bytes);
+        true
+    }
+
+    /// A new size: it goes ahead of the next write; a later size replaces one not yet applied.
+    pub fn resize(&mut self, size: Size) {
+        if !self.stopped {
+            self.resize = Some(size.clamped());
+        }
+    }
+
+    /// Ctrl+C (rule 5): every paste not yet fully sent is dropped; if one is being written its bracket is closed at
+    /// once; then 0x03 follows the keys typed before it. Returns the paste bytes dropped. Bytes already in the pty's
+    /// own buffer cannot be taken back.
+    pub fn interrupt(&mut self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        let mut dropped = 0;
+        let mut ending: Vec<u8> = Vec::new();
+        if let Some(item) = self.current.take() {
+            match item.paste {
+                Some(bracketed) => {
+                    let rest = item.bytes.len() - item.sent;
+                    self.input_bytes -= rest;
+                    if bracketed {
+                        // the start already went (wholly or in part): finish it, then close the bracket
+                        if item.sent < PASTE_START.len() {
+                            ending.extend_from_slice(&PASTE_START[item.sent..]);
+                        }
+                        ending.extend_from_slice(PASTE_END);
+                        dropped += rest.saturating_sub(
+                            PASTE_END.len() + PASTE_START.len().saturating_sub(item.sent),
+                        );
+                    } else {
+                        dropped += rest;
+                    }
+                }
+                None => self.current = Some(item), // a key's bytes finish: they are small and were typed before
+            }
+        }
+        let before = self.input.len();
+        let mut kept = VecDeque::with_capacity(before);
+        for item in self.input.drain(..) {
+            if item.paste.is_some() {
+                self.input_bytes -= item.bytes.len();
+                let brackets = if item.paste == Some(true) {
+                    PASTE_START.len() + PASTE_END.len()
+                } else {
+                    0
+                };
+                dropped += item.bytes.len() - brackets;
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.input = kept;
+        if !ending.is_empty() {
+            // the closing bracket completes the paste being written: it goes before anything else
+            self.input_bytes += ending.len();
+            self.input.push_front(Item {
+                bytes: ending,
+                sent: 0,
+                paste: None,
+            });
+        }
+        // 0x03 in the order you typed it: after the keys queued before it
+        self.push_input(vec![INTERRUPT], None);
+        dropped
+    }
+
+    /// No more input, replies or sizes: the session is closing. Everything queued is dropped.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        self.input.clear();
+        self.current = None;
+        self.input_bytes = 0;
+        self.replies.clear();
+        self.reply_bytes = 0;
+        self.resize = None;
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Bytes of input queued and not yet written.
+    pub fn input_bytes(&self) -> usize {
+        self.input_bytes
+    }
+
+    /// Bytes of replies queued.
+    pub fn reply_bytes(&self) -> usize {
+        self.reply_bytes
+    }
+
+    /// What the writer does next, if anything: a pending size first; then the rest of the item being written
+    /// (nothing comes inside it); then a reply, only between items; then the next item's first part.
+    pub fn next_action(&mut self) -> Option<Action> {
+        if let Some(size) = self.resize.take() {
+            return Some(Action::Resize(size));
+        }
+        if self.current.is_none() {
+            if let Some(reply) = self.replies.pop_front() {
+                self.reply_bytes -= reply.len();
+                return Some(Action::Write(reply));
+            }
+            self.current = self.input.pop_front();
+        }
+        let item = self.current.as_mut()?;
+        let end = (item.sent + WRITE_CHUNK).min(item.bytes.len());
+        let part = item.bytes[item.sent..end].to_vec();
+        item.sent = end;
+        self.input_bytes -= part.len();
+        if item.sent == item.bytes.len() {
+            self.current = None;
+        }
+        Some(Action::Write(part))
+    }
+}
+
+/// Rule 6's gate: the pseudoconsole is closed only once the session has produced output or 2 s have passed since
+/// its start, since closing one whose child is still starting makes the child show a 0xC0000142 error dialog.
+#[derive(Clone, Copy, Debug)]
+pub struct CloseGate {
+    started: Duration,
+    output_seen: bool,
+}
+
+impl CloseGate {
+    /// A gate for a session started at `now`.
+    pub fn new(now: Duration) -> Self {
+        Self {
+            started: now,
+            output_seen: false,
+        }
+    }
+
+    /// The session wrote its first bytes.
+    pub fn output(&mut self) {
+        self.output_seen = true;
+    }
+
+    /// Whether the pseudoconsole may be closed at `now`.
+    pub fn open(&self, now: Duration) -> bool {
+        self.output_seen || now.saturating_sub(self.started) >= CLOSE_AFTER
+    }
+
+    /// How long until it may be closed without output, at `now`.
+    pub fn remaining(&self, now: Duration) -> Duration {
+        if self.output_seen {
+            Duration::ZERO
+        } else {
+            CLOSE_AFTER.saturating_sub(now.saturating_sub(self.started))
+        }
+    }
+}
+
+/// Rule 8: at most one wake of the UI pending. The reader raises it after each chunk; only the raise that finds it
+/// lowered sends the wake; the UI lowers it when it takes the frame.
+#[derive(Debug, Default)]
+pub struct WakeFlag(AtomicBool);
+
+impl WakeFlag {
+    /// Raises the flag: true when this call should send the wake (no wake was pending).
+    pub fn raise(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+
+    /// The UI took the frame: the next output wakes it again.
+    pub fn lower(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Rule 2: the tab's state under a lock that is let go fairly, so a thread waiting for it (the UI's) gets it before
+/// the reader takes it again for the next chunk.
+#[derive(Debug, Default)]
+pub struct FairLock<T>(parking_lot::Mutex<T>);
+
+impl<T> FairLock<T> {
+    pub fn new(value: T) -> Self {
+        Self(parking_lot::Mutex::new(value))
+    }
+
+    /// Runs `f` under the lock, then lets the lock go fairly.
+    pub fn with_fair<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.0.lock();
+        let r = f(&mut guard);
+        parking_lot::MutexGuard::unlock_fair(guard);
+        r
+    }
+
+    /// Runs `f` under the lock (the UI's short copy of what changed).
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        f(&mut self.0.lock())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(out: &mut Outbox) -> Vec<Action> {
+        std::iter::from_fn(|| out.next_action()).collect()
+    }
+
+    fn bytes(actions: &[Action]) -> Vec<u8> {
+        actions
+            .iter()
+            .flat_map(|a| match a {
+                Action::Write(b) => b.clone(),
+                Action::Resize(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_never_lands_inside_a_paste_only_between_items() {
+        let mut out = Outbox::new();
+        let text = vec![b'x'; WRITE_CHUNK * 3];
+        assert_eq!(out.key(b"a"), Admit::Queued);
+        assert_eq!(out.paste(&text, true), Admit::Queued);
+        assert_eq!(out.key(b"b"), Admit::Queued);
+        // the key goes, then the paste's first part
+        assert_eq!(out.next_action(), Some(Action::Write(b"a".to_vec())));
+        let first = out.next_action().unwrap();
+        // the program asks something while the paste is being written
+        assert!(out.reply(b"\x1b[0n".to_vec()));
+        let mut rest = vec![first];
+        rest.extend(drain(&mut out));
+        let all = bytes(&rest);
+        let mut want = PASTE_START.to_vec();
+        want.extend(&text);
+        want.extend(PASTE_END);
+        want.extend(b"\x1b[0n");
+        want.push(b'b');
+        assert_eq!(
+            all, want,
+            "the reply comes after the whole paste, before the next item"
+        );
+    }
+
+    #[test]
+    fn replies_go_first_between_items() {
+        let mut out = Outbox::new();
+        out.key(b"a");
+        out.reply(b"R".to_vec());
+        assert_eq!(bytes(&drain(&mut out)), b"Ra");
+    }
+
+    #[test]
+    fn a_full_reply_queue_drops_and_counts_and_never_blocks() {
+        let mut out = Outbox::new();
+        let reply = vec![b'r'; 1024];
+        let mut queued = 0;
+        for _ in 0..100 {
+            if out.reply(reply.clone()) {
+                queued += 1;
+            }
+        }
+        assert_eq!(queued, REPLY_CAP / 1024);
+        assert_eq!(out.replies_dropped, 100 - queued as u64);
+        assert_eq!(out.reply_bytes_dropped, (100 - queued as u64) * 1024);
+        assert!(out.reply_bytes() <= REPLY_CAP);
+    }
+
+    #[test]
+    fn the_admission_rule_queues_waits_refuses_and_drops() {
+        let mut out = Outbox::new();
+        assert_eq!(out.paste(&vec![b'p'; PASTE_CAP + 1], true), Admit::Refused);
+        // at the cap, into an empty queue: admitted though its brackets pass the queue's size
+        assert_eq!(out.paste(&vec![b'p'; PASTE_CAP], true), Admit::Queued);
+        assert!(out.input_bytes() > INPUT_CAP);
+        assert_eq!(out.paste(b"more", false), Admit::Wait);
+        assert_eq!(out.key(b"k"), Admit::Dropped);
+        drain(&mut out);
+        assert_eq!(out.input_bytes(), 0);
+        assert_eq!(out.paste(b"more", false), Admit::Queued);
+        assert_eq!(out.key(b"k"), Admit::Queued);
+    }
+
+    #[test]
+    fn ctrl_c_behind_a_queued_paste_drops_its_rest_closes_the_bracket_and_sends_0x03() {
+        let mut out = Outbox::new();
+        let text = vec![b'x'; WRITE_CHUNK * 4];
+        out.paste(&text, true);
+        out.paste(b"second paste", false);
+        let first = out.next_action().unwrap(); // the bracket and part of the text have gone
+        let dropped = out.interrupt();
+        let mut sent = vec![first];
+        sent.extend(drain(&mut out));
+        let all = bytes(&sent);
+        let mut want = PASTE_START.to_vec();
+        want.extend(&text[..WRITE_CHUNK - PASTE_START.len()]);
+        want.extend(PASTE_END);
+        want.push(INTERRUPT);
+        assert_eq!(all, want);
+        assert_eq!(
+            dropped,
+            text.len() - (WRITE_CHUNK - PASTE_START.len()) + b"second paste".len()
+        );
+        assert_eq!(out.input_bytes(), 0);
+    }
+
+    #[test]
+    fn ctrl_c_before_a_paste_starts_drops_it_whole_with_no_bracket() {
+        let mut out = Outbox::new();
+        out.key(b"ls");
+        out.paste(b"rm -rf x\n", true);
+        out.interrupt();
+        assert_eq!(bytes(&drain(&mut out)), b"ls\x03");
+    }
+
+    #[test]
+    fn a_resize_goes_ahead_of_the_next_write_even_inside_a_paste() {
+        let mut out = Outbox::new();
+        out.paste(&vec![b'x'; WRITE_CHUNK * 2], false);
+        out.next_action();
+        out.resize(Size::cells(80, 24));
+        out.resize(Size::cells(100, 30)); // the later size replaces the one not yet applied
+        assert_eq!(
+            out.next_action(),
+            Some(Action::Resize(Size::cells(100, 30)))
+        );
+        assert!(matches!(out.next_action(), Some(Action::Write(_))));
+        assert_eq!(out.next_action(), None);
+        out.resize(Size::cells(5000, 0));
+        assert_eq!(
+            out.next_action(),
+            Some(Action::Resize(Size::cells(1000, 1)))
+        );
+    }
+
+    #[test]
+    fn a_stopped_outbox_sends_nothing_and_takes_nothing() {
+        let mut out = Outbox::new();
+        out.key(b"a");
+        out.reply(b"r".to_vec());
+        out.stop();
+        assert_eq!(out.next_action(), None);
+        assert_eq!(out.key(b"a"), Admit::Dropped);
+        assert!(!out.reply(b"r".to_vec()));
+        assert_eq!(out.interrupt(), 0);
+        assert_eq!(out.next_action(), None);
+    }
+
+    #[test]
+    fn the_close_gate_opens_on_output_or_after_two_seconds() {
+        let start = Duration::from_millis(500);
+        let mut gate = CloseGate::new(start);
+        assert!(!gate.open(start));
+        assert!(!gate.open(start + Duration::from_millis(1999)));
+        assert_eq!(
+            gate.remaining(start + Duration::from_millis(1500)),
+            Duration::from_millis(500)
+        );
+        assert!(gate.open(start + CLOSE_AFTER));
+        let mut early = CloseGate::new(start);
+        early.output();
+        assert!(early.open(start));
+        assert_eq!(early.remaining(start), Duration::ZERO);
+        gate.output();
+        assert!(gate.open(start));
+    }
+
+    #[test]
+    fn one_wake_is_pending_however_many_chunks_come() {
+        let flag = WakeFlag::default();
+        assert!(flag.raise());
+        assert!(!flag.raise());
+        assert!(!flag.raise());
+        flag.lower();
+        assert!(flag.raise());
+    }
+}

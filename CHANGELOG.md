@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.23.0 (2026-12-05)
+
+Xiu as a real terminal, step 0: the ConPTY spike (O7·T10, design §19 step 0; the design of 2026-12-05 and its answers).
+Nothing changes in the window or the page yet: the new crates are built and tested, and C1 recorded what ConPTY does.
+
+- **xiu-pty** (new, native): a tab's pseudo-terminal, Windows' half.
+  - **ConPTY** (§4.1, in its order): two synchronous pipes; `CreatePseudoConsole` with the size clamped to 1,000 × 500
+    and no flags for a tab (never `PSEUDOCONSOLE_INHERIT_CURSOR`, win32-input-mode or passthrough); Xiu's copies of the
+    console's ends closed and the input kept open for the whole session; an attribute list with
+    `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`; `STARTF_USESTDHANDLES` with no standard handles; `CreateProcessW` with no
+    handles inherited, suspended, `CREATE_UNICODE_ENVIRONMENT`, never `CREATE_NO_WINDOW`, `DETACHED_PROCESS` or
+    `CREATE_NEW_CONSOLE`; a **job object per tab** (`BREAKAWAY_OK`, never `KILL_ON_JOB_CLOSE`), the child put in it
+    while suspended, then resumed; "what still runs" from the job's process list (names only); a forced end
+    (`TerminateJobObject`) only at your order. Windows' own ConPTY, or Microsoft's `conpty.dll` loaded by its full
+    path only. `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` for the programs that start it.
+  - **The environment block** (§4.3): your account's current environment (`CreateEnvironmentBlock` with the process's
+    token), other terminals' marks and an outer Xiu's address removed, `TERM=xterm-256color`, `COLORTERM=truecolor`,
+    `TERM_PROGRAM=liminal-xiu` and its version added, sorted and de-duplicated as Windows compares names, UTF-16 with
+    its two NULs.
+  - **Program resolution** (§4.1, step 1): cmd (`%ComSpec%` only when it names cmd.exe in the system folder), Windows
+    PowerShell, wsl.exe and OpenSSH from the system folder (`GetSystemDirectoryW`); pwsh from `%ProgramFiles%` or an
+    absolute PATH entry; never from Xiu's own folder or the current one. Command lines quoted by the C runtime's rules.
+  - **§3.2's threads and rules**: a reader (one 64 KiB chunk at a time under the tab's lock, let go fairly), a writer
+    (replies only between input items, never inside a paste; a resize ahead of the next write; Ctrl+C behind a paste
+    drops its rest, closes its bracket, then 0x03), a waiter, and a closer that alone calls `ClosePseudoConsole`, only
+    once the session has written or 2 s have passed; the input pipe closed only after it. Queues never block: replies
+    drop and are counted past 64 KiB, input passes an admission rule against 1 MiB (a paste over 1 MiB refused). One
+    wake of the UI pending at a time. Exit codes and NTSTATUS values said in words.
+- **xiu-pty-host** (new, the console program `liminal-xiu-pty`): refuses a terminal (its standard input and output must
+  be pipes); the stream itself comes with 0.23.2. Two hidden modes for C1: `--record SCRIPT --out FILE [--conpty
+  inbox|DLL]` runs a script's sessions under the tab's real code and records ConPTY's output exactly (JSON lines,
+  every byte) and readably, answering the queries as Xiu will, listing the visible windows by class before and after
+  each session, ending each cleanly; `--pipe-check` checks `wsl.exe --exec /bin/cat` over pipes (every byte value, the
+  round trip, the end of input), built and tested against an in-process echo, not run in this step.
+- **C1** (§16.2, with your yes for Windows PowerShell and cmd, both ConPTYs): 24 recordings in
+  Desktop/planning/logs/2026-12-05/xiu-0.23.0/c1, §4.5's eight questions answered there and in design-4.5.md (the
+  proposed rewrite of §4.5). No console window appeared in any session; every shell ended, two of them (Microsoft's
+  ConPTY closed 0 ms after the start, question 8) only by the forced end after 10 s.
+- Tests: 47 in xiu-pty, 18 in xiu-pty-host, none starting a process or opening a window (stand-ins, in-process pipes,
+  fake clocks; each race by its order). The workspace's version is 0.23.0 (Cargo.toml, Cargo.lock's members; the lock's
+  third-party entries unchanged). LICENSE.md names parking_lot and windows-sys's new features.
+
 ## 0.22.10 (2026-12-04)
 
 On liminal-libs 1.116.1 (D23's T37 and its review fixes; `LIBS_FLOOR` and pyproject.toml's floor now): the login's

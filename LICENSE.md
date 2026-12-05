@@ -3,7 +3,8 @@
 ## This repository's code
 
 Everything in this repository is Liminal's own code, released under the **BSD Zero Clause License (0BSD)**: the Python
-login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-scheme, xiu-render, xiu-app). The
+login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-scheme, xiu-render, xiu-app, and
+since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`). The
 full text is in [LICENSE](LICENSE). You may use, copy, modify and distribute it for any purpose, with or without a fee,
 and nothing is asked of you in return: no notice to keep, no credit to give, no conditions. It comes with no warranty.
 (Until 2026-12-03 the Rust workspace said `license = "MIT"`; it now says `0BSD`.)
@@ -49,8 +50,21 @@ futures, js-sys (in the browser build, since 0.22.7) and web-sys (all MIT OR Apa
 compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no third-party crate
 of its own beyond log and wgpu, already listed.
 
-The lock file holds 314 entries: 5 are ours (xiu-core, xiu-scheme, xiu-render and xiu-app in this repository, xiu-demos
-from plugin-xiu-demos) and 309 third-party crates (the same 309 as before plugin-xiu-demos came in). Their licence
+Since 0.23.0 (the ConPTY spike, O7·T10 design §19 step 0) **xiu-pty** and **xiu-pty-host** name two crates directly that
+were already in the lock: **parking_lot** 0.12.5 (MIT OR Apache-2.0; the tab's lock let go fairly) and **windows-sys**
+0.61.2 (MIT OR Apache-2.0) with features of its own that only add bindings: `Win32_Storage_FileSystem`,
+`Win32_System_Environment`, `Win32_System_JobObjects`, `Win32_System_LibraryLoader`, `Win32_System_Pipes`,
+`Win32_System_SystemInformation`, `Win32_System_Diagnostics_Debug` (xiu-pty-host) and the ones xiu-app and xiu-core
+named already. No crate is new to the lock: its third-party entries are unchanged.
+
+**Microsoft's ConPTY package** (`Microsoft.Windows.Console.ConPTY` 1.25.261109001 from nuget.org, `conpty.dll` and
+`OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
+outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
+asked first and would carry its MIT notice.
+
+The lock file holds 313 `[[package]]` entries (counted 2026-12-05, two more than at 0.22.10: xiu-pty and xiu-pty-host):
+7 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty and xiu-pty-host in this repository, xiu-demos from
+plugin-xiu-demos) and 306 third-party crates (the 2026-12-03 count said 309). Their licence
 families, as each crate declares them (counted on 2026-12-03): MIT OR Apache-2.0 in its spellings (186), MIT (64),
 Apache-2.0 (11), Unlicense OR MIT (9), choices including Zlib (14), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 (4), Zlib (3), BSD-3-Clause (2), BSD-2-Clause (1), ISC (1), BSL-1.0 (2: clipboard-win and error-code, Windows),
