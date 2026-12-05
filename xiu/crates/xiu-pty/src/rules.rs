@@ -3,9 +3,12 @@
 //!
 //! - [`Outbox`]: what the writer sends next. Rule 3: putting something in a queue never blocks (replies drop and are
 //!   counted when their 64 KiB are full; your input passes an admission rule against its 1 MiB). Rule 4: replies
-//!   only between input items, never inside a paste. Rule 5: Ctrl+C behind a queued paste drops its unsent rest,
-//!   closes its bracket if one is open, then sends 0x03. A resize goes ahead of the next write;
-//! - [`CloseGate`]: rule 6, `ClosePseudoConsole` only once the session has produced output or 2 s have passed;
+//!   only between input items, never inside a paste, nor between a paste cut short and its closing bracket. Rule 5:
+//!   Ctrl+C behind a queued paste drops its unsent rest, finishes its bracket if one is open (the unsent rest of it,
+//!   never a second one), then sends 0x03. A resize goes ahead of the next write, and the close waits for a resize
+//!   in flight;
+//! - [`CloseGate`]: rule 6, `ClosePseudoConsole` only once the session has produced output or [`CLOSE_AFTER`] has
+//!   passed;
 //! - [`WakeFlag`]: rule 8, one wake of the UI pending at a time, however fast output comes;
 //! - [`FairLock`]: rule 2, the tab's lock let go fairly after each chunk, so a flood never starves the UI thread;
 //! - [`Clock`]: the time the rules read, a fake one in the tests.
@@ -26,8 +29,14 @@ pub const REPLY_CAP: usize = 64 * 1024;
 pub const PASTE_CAP: usize = 1024 * 1024;
 /// The most the writer writes at once, so Ctrl+C and a resize can come between two parts of a paste.
 pub const WRITE_CHUNK: usize = 4096;
-/// How long a session may go without output before its pseudoconsole may be closed anyway (rule 6).
-pub const CLOSE_AFTER: Duration = Duration::from_secs(2);
+/// How long a session may go without output before its pseudoconsole may be closed anyway (rule 6). C1 closed 4 of 4
+/// sessions wrongly before any output (0xC0000142 inbox; a close Microsoft's ConPTY ignored), so this fallback is
+/// long: a host silent for 10 s is broken rather than slow, and [`CLOSE_WATCH`] then catches a close that did
+/// nothing. The close waits on the closer thread; the tab can leave the screen at once.
+pub const CLOSE_AFTER: Duration = Duration::from_secs(10);
+/// How long a child may outlive its pseudoconsole's close before the session says so
+/// ([`crate::session::Event::CloseIgnored`]): the window then asks you before it ends the tab's job.
+pub const CLOSE_WATCH: Duration = Duration::from_secs(10);
 
 /// Bracketed paste's start and end (mode 2004).
 pub const PASTE_START: &[u8] = b"\x1b[200~";
@@ -103,8 +112,12 @@ pub struct Outbox {
     replies: VecDeque<Vec<u8>>,
     reply_bytes: usize,
     resize: Option<Size>,
+    /// A size handed to the writer and not yet applied: the close waits for it (`ResizePseudoConsole` and
+    /// `ClosePseudoConsole` must never overlap on one pseudoconsole).
+    resizing: bool,
     stopped: bool,
-    /// Replies dropped because their queue was full, and their bytes (`term.cap`).
+    /// Replies dropped because their queue was full, and their bytes (`term.cap`); never those refused after
+    /// [`Outbox::stop`], which the close drained rather than the queue dropped.
     pub replies_dropped: u64,
     pub reply_bytes_dropped: u64,
 }
@@ -158,7 +171,10 @@ impl Outbox {
 
     /// A reply from the emulator: queued, or dropped and counted when the queue is full. Never blocks (rule 3).
     pub fn reply(&mut self, bytes: Vec<u8>) -> bool {
-        if self.stopped || self.reply_bytes + bytes.len() > REPLY_CAP {
+        if self.stopped {
+            return false;
+        }
+        if self.reply_bytes + bytes.len() > REPLY_CAP {
             self.replies_dropped += 1;
             self.reply_bytes_dropped += bytes.len() as u64;
             return false;
@@ -175,29 +191,33 @@ impl Outbox {
         }
     }
 
-    /// Ctrl+C (rule 5): every paste not yet fully sent is dropped; if one is being written its bracket is closed at
-    /// once; then 0x03 follows the keys typed before it. Returns the paste bytes dropped. Bytes already in the pty's
-    /// own buffer cannot be taken back.
+    /// Ctrl+C (rule 5): every paste not yet fully sent is dropped; if one is being written its bracket is finished
+    /// at once, before anything else (rule 4: no reply comes between); then 0x03 follows the keys typed before it.
+    /// Returns the paste bytes dropped (text only, never brackets). Bytes already in the pty's own buffer cannot be
+    /// taken back.
     pub fn interrupt(&mut self) -> usize {
         if self.stopped {
             return 0;
         }
         let mut dropped = 0;
-        let mut ending: Vec<u8> = Vec::new();
         if let Some(item) = self.current.take() {
             match item.paste {
                 Some(bracketed) => {
                     let rest = item.bytes.len() - item.sent;
                     self.input_bytes -= rest;
                     if bracketed {
-                        // the start already went (wholly or in part): finish it, then close the bracket
-                        if item.sent < PASTE_START.len() {
-                            ending.extend_from_slice(&PASTE_START[item.sent..]);
+                        let (ending, text_dropped) = paste_ending(&item.bytes, item.sent);
+                        dropped += text_dropped;
+                        if !ending.is_empty() {
+                            // the rest of the bracket structure completes the paste being written: it stays the
+                            // item being written, so neither a reply nor a key comes before it
+                            self.input_bytes += ending.len();
+                            self.current = Some(Item {
+                                bytes: ending,
+                                sent: 0,
+                                paste: None,
+                            });
                         }
-                        ending.extend_from_slice(PASTE_END);
-                        dropped += rest.saturating_sub(
-                            PASTE_END.len() + PASTE_START.len().saturating_sub(item.sent),
-                        );
                     } else {
                         dropped += rest;
                     }
@@ -221,21 +241,13 @@ impl Outbox {
             }
         }
         self.input = kept;
-        if !ending.is_empty() {
-            // the closing bracket completes the paste being written: it goes before anything else
-            self.input_bytes += ending.len();
-            self.input.push_front(Item {
-                bytes: ending,
-                sent: 0,
-                paste: None,
-            });
-        }
         // 0x03 in the order you typed it: after the keys queued before it
         self.push_input(vec![INTERRUPT], None);
         dropped
     }
 
-    /// No more input, replies or sizes: the session is closing. Everything queued is dropped.
+    /// No more input, replies or sizes: the session is closing. Everything queued is dropped; a size already handed
+    /// to the writer is still in flight until [`Outbox::resized`].
     pub fn stop(&mut self) {
         self.stopped = true;
         self.input.clear();
@@ -250,6 +262,16 @@ impl Outbox {
         self.stopped
     }
 
+    /// The writer applied (or failed to apply) the size [`Outbox::next_action`] handed it.
+    pub fn resized(&mut self) {
+        self.resizing = false;
+    }
+
+    /// Whether a size handed to the writer is still being applied: the close waits until it is not.
+    pub fn is_resizing(&self) -> bool {
+        self.resizing
+    }
+
     /// Bytes of input queued and not yet written.
     pub fn input_bytes(&self) -> usize {
         self.input_bytes
@@ -261,9 +283,11 @@ impl Outbox {
     }
 
     /// What the writer does next, if anything: a pending size first; then the rest of the item being written
-    /// (nothing comes inside it); then a reply, only between items; then the next item's first part.
+    /// (nothing comes inside it); then a reply, only between items; then the next item's first part. A size handed
+    /// out is in flight until [`Outbox::resized`].
     pub fn next_action(&mut self) -> Option<Action> {
         if let Some(size) = self.resize.take() {
+            self.resizing = true;
             return Some(Action::Resize(size));
         }
         if self.current.is_none() {
@@ -285,8 +309,28 @@ impl Outbox {
     }
 }
 
-/// Rule 6's gate: the pseudoconsole is closed only once the session has produced output or 2 s have passed since
-/// its start, since closing one whose child is still starting makes the child show a 0xC0000142 error dialog.
+/// What finishes a bracketed paste that Ctrl+C cuts short once `sent` of its `bytes` (the opening bracket, the text,
+/// the closing bracket) are written: the unsent rest of the opening bracket, then the unsent rest of the closing one
+/// (all of it when none of it went), so the program sees one well-formed pair and never `\e[2\e[201~`. Also the
+/// text bytes dropped.
+fn paste_ending(bytes: &[u8], sent: usize) -> (Vec<u8>, usize) {
+    let text_end = bytes.len() - PASTE_END.len();
+    let mut ending = Vec::new();
+    if sent < PASTE_START.len() {
+        ending.extend_from_slice(&PASTE_START[sent..]);
+    }
+    if sent > text_end {
+        ending.extend_from_slice(&bytes[sent..]);
+    } else {
+        ending.extend_from_slice(PASTE_END);
+    }
+    let text_sent = sent.clamp(PASTE_START.len(), text_end);
+    (ending, text_end - text_sent)
+}
+
+/// Rule 6's gate: the pseudoconsole is closed only once the session has produced output or [`CLOSE_AFTER`] has
+/// passed since its start, since closing one whose child is still starting ends the child with 0xC0000142 (inbox;
+/// an error dialog unless errors are quiet) or is ignored (Microsoft's ConPTY 1.25), as C1 recorded.
 #[derive(Clone, Copy, Debug)]
 pub struct CloseGate {
     started: Duration,
@@ -512,13 +556,14 @@ mod tests {
     }
 
     #[test]
-    fn the_close_gate_opens_on_output_or_after_two_seconds() {
+    fn the_close_gate_opens_on_output_or_after_ten_seconds() {
+        assert_eq!(CLOSE_AFTER, Duration::from_secs(10));
         let start = Duration::from_millis(500);
         let mut gate = CloseGate::new(start);
         assert!(!gate.open(start));
-        assert!(!gate.open(start + Duration::from_millis(1999)));
+        assert!(!gate.open(start + Duration::from_millis(9999)));
         assert_eq!(
-            gate.remaining(start + Duration::from_millis(1500)),
+            gate.remaining(start + Duration::from_millis(9500)),
             Duration::from_millis(500)
         );
         assert!(gate.open(start + CLOSE_AFTER));
@@ -538,5 +583,143 @@ mod tests {
         assert!(!flag.raise());
         flag.lower();
         assert!(flag.raise());
+    }
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn after_ctrl_c_the_cut_pastes_closing_bracket_goes_before_any_reply() {
+        let mut out = Outbox::new();
+        let text = vec![b'x'; WRITE_CHUNK * 3];
+        out.paste(&text, true);
+        out.key(b"k");
+        let first = out.next_action().unwrap(); // the opening bracket and part of the text are written
+        assert!(out.reply(b"\x1b[0n".to_vec())); // the program asked something meanwhile
+        out.interrupt();
+        let mut all = vec![first];
+        all.extend(drain(&mut out));
+        let b = bytes(&all);
+        let end = find(&b, PASTE_END).expect("the bracket is closed");
+        let reply = find(&b, b"\x1b[0n").expect("the reply is sent");
+        let tail = String::from_utf8_lossy(&b[b.len() - 16..]).into_owned();
+        assert!(
+            end < reply,
+            "the reply went inside the bracketed paste: {tail:?}"
+        );
+        // then, between items, the reply; the key typed before Ctrl+C; 0x03
+        assert!(b.ends_with(b"x\x1b[201~\x1b[0nk\x03"), "{tail:?}");
+    }
+
+    #[test]
+    fn ctrl_c_at_every_cut_point_finishes_the_brackets_once() {
+        // every length whose first part ends before, inside or after the closing bracket
+        for len in 0..=WRITE_CHUNK + PASTE_START.len() + PASTE_END.len() {
+            let text: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut out = Outbox::new();
+            out.paste(&text, true);
+            let first = out.next_action().unwrap();
+            let dropped = out.interrupt();
+            let mut all = vec![first];
+            all.extend(drain(&mut out));
+            let kept = len.min(WRITE_CHUNK - PASTE_START.len());
+            let mut want = PASTE_START.to_vec();
+            want.extend(&text[..kept]);
+            want.extend(PASTE_END);
+            want.push(INTERRUPT);
+            let got = bytes(&all);
+            assert!(
+                got == want,
+                "a {len}-byte paste cut after its first part ends {:?}",
+                String::from_utf8_lossy(&got[got.len().saturating_sub(16)..])
+            );
+            assert_eq!(
+                dropped,
+                len - kept,
+                "the text dropped of a {len}-byte paste"
+            );
+            assert_eq!(out.input_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn replies_refused_after_the_stop_are_not_counted_as_dropped() {
+        let mut out = Outbox::new();
+        out.stop();
+        assert!(!out.reply(b"r".to_vec()));
+        assert_eq!((out.replies_dropped, out.reply_bytes_dropped), (0, 0));
+    }
+
+    #[test]
+    fn a_size_handed_to_the_writer_is_in_flight_until_applied_even_after_the_stop() {
+        let mut out = Outbox::new();
+        assert!(!out.is_resizing());
+        out.resize(Size::cells(80, 25));
+        assert!(!out.is_resizing(), "queued is not yet in flight");
+        assert_eq!(out.next_action(), Some(Action::Resize(Size::cells(80, 25))));
+        assert!(out.is_resizing());
+        out.stop();
+        assert!(
+            out.is_resizing(),
+            "the stop does not end a resize in flight"
+        );
+        out.resized();
+        assert!(!out.is_resizing());
+    }
+
+    /// parking_lot shows no waiters, so no test can know the other thread is parked: rule 2 is pinned by its source,
+    /// and by the hand-off below.
+    #[test]
+    fn the_fair_lock_is_let_go_fairly_by_its_source() {
+        const SOURCE: &str = include_str!("rules.rs");
+        let body = SOURCE
+            .split("pub fn with_fair<R>")
+            .nth(1)
+            .and_then(|rest| rest.split("pub fn with<R>").next())
+            .unwrap();
+        assert!(body.contains("parking_lot::MutexGuard::unlock_fair(guard);"));
+        assert!(!body.contains("drop(guard)"));
+    }
+
+    /// The holder lets the lock go fairly with a thread parked on it: the lock is handed over, so the holder's
+    /// immediate `try_lock` fails. It can fail falsely only when the other thread had not yet parked (a loaded
+    /// machine), so 18 of 20 are asked.
+    #[test]
+    fn a_waiting_thread_gets_the_fair_lock_before_its_holder_can_take_it_again() {
+        use std::sync::Arc;
+        let mut handed = 0;
+        for _ in 0..20 {
+            let lock = Arc::new(FairLock::new(()));
+            let asking = Arc::new(AtomicBool::new(false));
+            let tried = Arc::new(AtomicBool::new(false));
+            let (l, a, t) = (lock.clone(), asking.clone(), tried.clone());
+            let other = lock.with_fair(|_| {
+                let other = std::thread::spawn(move || {
+                    a.store(true, Ordering::Release);
+                    l.with(|_| {
+                        while !t.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                    });
+                });
+                while !asking.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(10)); // time to park
+                other
+            });
+            let again = lock.0.try_lock();
+            if again.is_none() {
+                handed += 1;
+            }
+            drop(again);
+            tried.store(true, Ordering::Release);
+            other.join().unwrap();
+        }
+        assert!(
+            handed >= 18,
+            "the lock was handed over {handed} times of 20"
+        );
     }
 }

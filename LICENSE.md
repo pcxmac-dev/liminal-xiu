@@ -54,8 +54,10 @@ Since 0.23.0 (the ConPTY spike, O7·T10 design §19 step 0) **xiu-pty** and **xi
 were already in the lock: **parking_lot** 0.12.5 (MIT OR Apache-2.0; the tab's lock let go fairly) and **windows-sys**
 0.61.2 (MIT OR Apache-2.0) with features of its own that only add bindings: `Win32_Storage_FileSystem`,
 `Win32_System_Environment`, `Win32_System_JobObjects`, `Win32_System_LibraryLoader`, `Win32_System_Pipes`,
-`Win32_System_SystemInformation`, `Win32_System_Diagnostics_Debug` (xiu-pty-host) and the ones xiu-app and xiu-core
-named already. No crate is new to the lock: its third-party entries are unchanged.
+`Win32_System_SystemInformation`, `Win32_System_Com` and `Win32_UI_Shell` (Program Files as Windows names it),
+`Win32_System_Diagnostics_Debug` and `Win32_Security_Cryptography` (xiu-pty-host: the recorder's error mode and its
+own SHA-256) and the ones xiu-app and xiu-core named already. No crate is new to the lock: its third-party entries are
+unchanged.
 
 **Microsoft's ConPTY package** (`Microsoft.Windows.Console.ConPTY` 1.25.261109001 from nuget.org, `conpty.dll` and
 `OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
@@ -64,15 +66,17 @@ asked first and would carry its MIT notice.
 
 The lock file holds 313 `[[package]]` entries (counted 2026-12-05, two more than at 0.22.10: xiu-pty and xiu-pty-host):
 7 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty and xiu-pty-host in this repository, xiu-demos from
-plugin-xiu-demos) and 306 third-party crates (the 2026-12-03 count said 309). Their licence
-families, as each crate declares them (counted on 2026-12-03): MIT OR Apache-2.0 in its spellings (186), MIT (64),
-Apache-2.0 (11), Unlicense OR MIT (9), choices including Zlib (14), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+plugin-xiu-demos) and 306 third-party crates. Their licence families, as each crate declares them (recounted
+2026-12-05 from `cargo metadata --locked`, the 306 exactly): MIT OR Apache-2.0 in its spellings (186), MIT (64),
+Apache-2.0 (11), Unlicense OR MIT (6), choices including Zlib (17), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 (4), Zlib (3), BSD-3-Clause (2), BSD-2-Clause (1), ISC (1), BSL-1.0 (2: clipboard-win and error-code, Windows),
 Apache-2.0 AND MIT (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1: unicode-ident, Unicode data), choices offering BSD or
 0BSD (5), and two that offer a copyleft choice beside a permissive one: **self_cell** (Apache-2.0 OR GPL-2.0-only:
 Liminal takes Apache-2.0) and **r-efi** (MIT OR Apache-2.0 OR LGPL-2.1-or-later: built for UEFI targets only, never
-here). Three are UNKNOWN (to check): **objc2-app-kit**, **objc2-core-graphics** and **objc2-io-surface** 0.3.2,
-macOS-only (through arboard) and never built here.
+here). The 2026-12-03 count (309, with Unlicense OR MIT 9, Zlib choices 14 and three UNKNOWN) differs: the three it
+called UNKNOWN, **objc2-app-kit**, **objc2-core-graphics** and **objc2-io-surface** 0.3.2 (macOS-only, through arboard,
+never built here), declare Zlib OR Apache-2.0 OR MIT in the registry's metadata, and the lock holds six Unlicense OR
+MIT crates (aho-corasick, memchr, same-file, termcolor, walkdir, winapi-util), not nine.
 
 All of these are notice-only for us: a distributed Xiu executable or `.wasm` must carry each crate's copyright notice
 and licence text (Apache-2.0 also asks for any NOTICE file; none of these crates has one). Some crates ship no licence

@@ -8,6 +8,8 @@
 
 mod args;
 // the recorder's parts are Windows' in 0.23.0 (ConPTY); they build and are tested everywhere
+#[cfg(windows)]
+mod digest;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod form;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -23,12 +25,16 @@ mod winlist;
 
 use args::Mode;
 
+/// The command line could not be read (sysexits' `EX_USAGE`).
+const EXIT_USAGE: i32 = 64;
 /// Its standard input or output is not a pipe.
-const EXIT_NOT_PIPES: i32 = 64;
+const EXIT_NOT_PIPES: i32 = 65;
 /// A mode this build does not have yet (the stream before 0.23.2; the recorder off Windows).
 const EXIT_NOT_YET: i32 = 69;
 
 fn main() {
+    // no DLL from the current folder or PATH, before anything else loads one (§4.1, "at its start")
+    let hardened = harden();
     let version = env!("CARGO_PKG_VERSION");
     let code = match args::parse(std::env::args().skip(1)) {
         Ok(Mode::Version) => {
@@ -46,20 +52,23 @@ fn main() {
             conpty,
         }) => {
             Stamped::install();
-            harden();
+            say_if_not(hardened);
             record(&script, &out, conpty.as_deref())
         }
         Ok(Mode::PipeCheck { distro, out }) => {
             Stamped::install();
-            harden();
+            say_if_not(hardened);
             pipe_check(&distro, out.as_deref())
         }
-        Err(why) => {
-            eprintln!("liminal-xiu-pty: {why}");
-            EXIT_NOT_PIPES
-        }
+        Err(why) => usage(&why),
     };
     std::process::exit(code);
+}
+
+/// A command line that cannot be read: said, and its own exit code (not the one for "not pipes").
+fn usage(why: &str) -> i32 {
+    eprintln!("liminal-xiu-pty: {why}");
+    EXIT_USAGE
 }
 
 /// The stream's mode: nothing but pipes on both standard handles; the stream itself arrives in 0.23.2. It writes
@@ -97,13 +106,20 @@ fn std_handles_are_pipes() -> bool {
     is_pipe("0") && is_pipe("1")
 }
 
-/// No DLL from the current folder or PATH (§4.1, "at its start").
-fn harden() {
+/// No DLL from the current folder or PATH (§4.1, "at its start"): the first thing `main` does, in every mode.
+/// False when it did not take; the hidden modes log that once their log is installed (the stream's mode writes
+/// nothing on standard error).
+fn harden() -> bool {
     #[cfg(windows)]
-    if !xiu_pty::windows::default_dll_directories() {
+    return xiu_pty::windows::default_dll_directories();
+    #[cfg(not(windows))]
+    true
+}
+
+fn say_if_not(hardened: bool) {
+    if !hardened {
         log::warn!(
-            "SetDefaultDllDirectories failed: {}",
-            std::io::Error::last_os_error()
+            "SetDefaultDllDirectories failed: DLLs may still be searched for in the current folder"
         );
     }
 }
@@ -130,10 +146,10 @@ fn pipe_check(distro: &str, out: Option<&std::path::Path>) -> i32 {
     log::info!("pipe-check: wsl.exe -d {distro} --exec /bin/cat over pipes");
     match pipecheck::run_wsl(distro) {
         Ok((report, how)) => {
-            let line = format!("pipe-check: {}; {how}", report.lines());
-            log::info!("{line}");
+            let summary = format!("pipe-check: {}; {how}", report.lines());
+            log::info!("{summary}");
             if let Some(out) = out {
-                let _ = std::fs::write(out, format!("{} {line}\n", xiu_core::stamp::now()));
+                let _ = std::fs::write(out, format!("{} {summary}\n", xiu_core::stamp::now()));
             }
             if report.passes() { 0 } else { 1 }
         }
@@ -180,5 +196,39 @@ impl log::Log for Stamped {
     fn flush(&self) {
         use std::io::Write;
         let _ = std::io::stdout().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// n3: a bad command line and standard handles that are not pipes end with different codes.
+    #[test]
+    fn a_bad_command_line_has_its_own_exit_code() {
+        assert_eq!(usage("unknown argument: --x"), EXIT_USAGE);
+        assert_ne!(EXIT_USAGE, EXIT_NOT_PIPES);
+        assert_ne!(EXIT_NOT_PIPES, EXIT_NOT_YET);
+    }
+
+    /// n4: `SetDefaultDllDirectories` comes first, in every mode (the stream's included).
+    #[test]
+    fn the_dll_search_is_hardened_first_in_every_mode() {
+        const SOURCE: &str = include_str!("main.rs");
+        let main = SOURCE.split("fn main() {").nth(1).unwrap();
+        let first = main
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .unwrap();
+        assert_eq!(first, "let hardened = harden();");
+        assert_eq!(
+            main.split("fn usage(")
+                .next()
+                .unwrap()
+                .matches("harden()")
+                .count(),
+            1
+        );
     }
 }

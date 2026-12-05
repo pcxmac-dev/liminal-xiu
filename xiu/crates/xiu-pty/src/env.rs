@@ -41,6 +41,15 @@ pub struct Additions {
     pub tab: Option<String>,
 }
 
+/// A variable's name or value as Windows holds it: UTF-16 units, kept exactly end to end (a value may hold an
+/// unpaired surrogate, which no `String` can carry). Names are folded only to be compared.
+pub type Wide = Vec<u16>;
+
+/// `text` as UTF-16 units.
+pub fn wide(text: &str) -> Wide {
+    text.encode_utf16().collect()
+}
+
 /// Whether `name` is one of [`REMOVED`] (without regard to case on Windows, where names are not case-sensitive).
 pub fn is_removed(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -50,53 +59,65 @@ pub fn is_removed(name: &str) -> bool {
     })
 }
 
+/// [`is_removed`] for a name as Windows holds it: [`REMOVED`] is ASCII, so a unit that is not cannot match.
+fn is_removed_wide(name: &[u16]) -> bool {
+    is_removed(&String::from_utf16_lossy(name))
+}
+
+const EQUALS: u16 = b'=' as u16;
+
 /// The child's variables: `source` without [`REMOVED`], then Xiu's own, each name once (a later one replacing an
 /// earlier of the same name, without regard to case), sorted as Windows sorts an environment block. Pairs whose name
-/// is empty or holds `=` after its first character are dropped (a block cannot carry them); the `=C:` kind of
-/// per-drive folder, whose name starts with `=`, is kept.
-pub fn child_vars(source: &[(String, String)], add: &Additions) -> Vec<(String, String)> {
-    let mut vars: Vec<(String, String)> = Vec::new();
-    let mut put = |name: &str, value: &str| {
-        if name.is_empty()
-            || after_first(name).contains('=')
-            || name.contains('\0')
-            || value.contains('\0')
+/// is empty or holds `=` after its first unit are dropped (a block cannot carry them); the `=C:` kind of per-drive
+/// folder, whose name starts with `=`, is kept. Names and values stay as their units.
+pub fn child_vars(source: &[(Wide, Wide)], add: &Additions) -> Vec<(Wide, Wide)> {
+    let mut vars: Vec<(Wide, Wide)> = Vec::new();
+    let mut put = |name: &[u16], value: &[u16]| {
+        if name.is_empty() || name[1..].contains(&EQUALS) || name.contains(&0) || value.contains(&0)
         {
             return;
         }
         let key = fold_units(name);
         match vars.iter_mut().find(|(n, _)| fold_units(n) == key) {
-            Some(slot) => *slot = (name.to_owned(), value.to_owned()),
-            None => vars.push((name.to_owned(), value.to_owned())),
+            Some(slot) => *slot = (name.to_vec(), value.to_vec()),
+            None => vars.push((name.to_vec(), value.to_vec())),
         }
     };
     for (name, value) in source {
-        if !is_removed(name) {
+        if !is_removed_wide(name) {
             put(name, value);
         }
     }
-    put("TERM", "xterm-256color");
-    put("COLORTERM", "truecolor");
-    put("TERM_PROGRAM", "liminal-xiu");
-    put("TERM_PROGRAM_VERSION", &add.version);
+    put(&wide("TERM"), &wide("xterm-256color"));
+    put(&wide("COLORTERM"), &wide("truecolor"));
+    put(&wide("TERM_PROGRAM"), &wide("liminal-xiu"));
+    put(&wide("TERM_PROGRAM_VERSION"), &wide(&add.version));
     if let Some(socket) = &add.socket {
-        put("XIU_SOCKET", socket);
+        put(&wide("XIU_SOCKET"), &wide(socket));
     }
     if let Some(tab) = &add.tab {
-        put("XIU_TAB", tab);
+        put(&wide("XIU_TAB"), &wide(tab));
     }
     vars.sort_by_cached_key(|(name, _)| fold_units(name));
     vars
 }
 
+/// The value of `name` among `vars` (without regard to case), as text; `None` when absent or not valid UTF-16.
+pub fn lookup(vars: &[(Wide, Wide)], name: &str) -> Option<String> {
+    let key = fold_units(&wide(name));
+    vars.iter()
+        .find(|(n, _)| fold_units(n) == key)
+        .and_then(|(_, v)| String::from_utf16(v).ok())
+}
+
 /// The block `CreateProcessW` takes with `CREATE_UNICODE_ENVIRONMENT`: each `NAME=value` in UTF-16 ended by a NUL,
 /// and one more NUL at the end (two at the end of an empty block, as Windows asks).
-pub fn windows_block(vars: &[(String, String)]) -> Vec<u16> {
+pub fn windows_block(vars: &[(Wide, Wide)]) -> Vec<u16> {
     let mut block = Vec::new();
     for (name, value) in vars {
-        block.extend(name.encode_utf16());
-        block.push(u16::from(b'='));
-        block.extend(value.encode_utf16());
+        block.extend_from_slice(name);
+        block.push(EQUALS);
+        block.extend_from_slice(value);
         block.push(0);
     }
     if block.is_empty() {
@@ -106,32 +127,23 @@ pub fn windows_block(vars: &[(String, String)]) -> Vec<u16> {
     block
 }
 
-/// Reads a block as `CreateEnvironmentBlock` returns it (the same form) back into pairs. Strings without `=` past
-/// their first character are skipped.
-pub fn parse_windows_block(block: &[u16]) -> Vec<(String, String)> {
+/// Reads a block as `CreateEnvironmentBlock` returns it (the same form) back into pairs, unit for unit. Strings
+/// without `=` past their first unit are skipped.
+pub fn parse_windows_block(block: &[u16]) -> Vec<(Wide, Wide)> {
     block
         .split(|&u| u == 0)
         .take_while(|s| !s.is_empty())
         .filter_map(|s| {
-            let text = String::from_utf16_lossy(s);
-            let first = text.len() - after_first(&text).len();
-            let at = after_first(&text).find('=')? + first;
-            Some((text[..at].to_owned(), text[at + 1..].to_owned()))
+            let at = s[1..].iter().position(|&u| u == EQUALS)? + 1;
+            Some((s[..at].to_vec(), s[at + 1..].to_vec()))
         })
         .collect()
 }
 
-/// `text` after its first character (a name may start with `=`, as the per-drive folders' do).
-fn after_first(text: &str) -> &str {
-    let mut chars = text.chars();
-    chars.next();
-    chars.as_str()
-}
-
 /// A name as Windows compares names: its UTF-16 units upper-cased one by one ("sorted alphabetically by name, case
 /// insensitive, Unicode order, without regard to locale", CreateProcessW's page).
-fn fold_units(name: &str) -> Vec<u16> {
-    name.encode_utf16().map(upcase_unit).collect()
+fn fold_units(name: &[u16]) -> Vec<u16> {
+    name.iter().map(|&u| upcase_unit(u)).collect()
 }
 
 fn upcase_unit(u: u16) -> u16 {
@@ -151,10 +163,22 @@ fn upcase_unit(u: u16) -> u16 {
 mod tests {
     use super::*;
 
-    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter()
-            .map(|(n, v)| (n.to_string(), v.to_string()))
+    fn pairs(list: &[(&str, &str)]) -> Vec<(Wide, Wide)> {
+        list.iter().map(|(n, v)| (wide(n), wide(v))).collect()
+    }
+
+    fn text(vars: &[(Wide, Wide)]) -> Vec<(String, String)> {
+        vars.iter()
+            .map(|(n, v)| (String::from_utf16_lossy(n), String::from_utf16_lossy(v)))
             .collect()
+    }
+
+    fn names(vars: &[(Wide, Wide)]) -> Vec<String> {
+        text(vars).into_iter().map(|(n, _)| n).collect()
+    }
+
+    fn has(vars: &[(Wide, Wide)], name: &str, value: &str) -> bool {
+        text(vars).contains(&(name.to_string(), value.to_string()))
     }
 
     fn add() -> Additions {
@@ -188,9 +212,8 @@ mod tests {
             ("TERMINAL_EMULATOR", "kept: not a mark of ours to remove"),
         ]);
         let vars = child_vars(&source, &add());
-        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
-            names,
+            names(&vars),
             [
                 "COLORTERM",
                 "Path",
@@ -201,8 +224,8 @@ mod tests {
                 "TERM_PROGRAM_VERSION"
             ]
         );
-        assert!(!vars.iter().any(|(_, v)| v.contains("outer")));
-        assert!(vars.contains(&("TERM_PROGRAM_VERSION".into(), "0.23.0".into())));
+        assert!(!text(&vars).iter().any(|(_, v)| v.contains("outer")));
+        assert!(has(&vars, "TERM_PROGRAM_VERSION", "0.23.0"));
     }
 
     #[test]
@@ -214,13 +237,15 @@ mod tests {
             ("PATH", "b"),
         ]);
         let vars = child_vars(&source, &add());
-        assert!(vars.contains(&("TERM".into(), "xterm-256color".into())));
-        assert!(vars.contains(&("COLORTERM".into(), "truecolor".into())));
-        let paths: Vec<_> = vars
-            .iter()
+        assert!(has(&vars, "TERM", "xterm-256color"));
+        assert!(has(&vars, "COLORTERM", "truecolor"));
+        let paths: Vec<_> = text(&vars)
+            .into_iter()
             .filter(|(n, _)| n.eq_ignore_ascii_case("path"))
             .collect();
-        assert_eq!(paths, [&("PATH".to_string(), "b".to_string())]);
+        assert_eq!(paths, [("PATH".to_string(), "b".to_string())]);
+        assert_eq!(lookup(&vars, "Path").as_deref(), Some("b"));
+        assert_eq!(lookup(&vars, "nothing"), None);
     }
 
     #[test]
@@ -233,7 +258,7 @@ mod tests {
             ("Z", "4"),
         ]);
         let vars = child_vars(&source, &add());
-        let names: Vec<&str> = vars.iter().map(|(n, _)| n.as_str()).collect();
+        let names = names(&vars);
         // '=' (0x3D) before letters; '_' (0x5F) after 'Z' (0x5A) once both are upper-cased
         assert_eq!(names[..3], ["=C:", "A", "b"]);
         assert_eq!(names[names.len() - 2..], ["Z", "_u"]);
@@ -247,8 +272,8 @@ mod tests {
             tab: Some("00ff".into()),
         };
         let vars = child_vars(&pairs(&[("XIU_SOCKET", "old")]), &a);
-        assert!(vars.contains(&("XIU_SOCKET".into(), "\\\\.\\pipe\\xiu-1".into())));
-        assert!(vars.contains(&("XIU_TAB".into(), "00ff".into())));
+        assert!(has(&vars, "XIU_SOCKET", "\\\\.\\pipe\\xiu-1"));
+        assert!(has(&vars, "XIU_TAB", "00ff"));
     }
 
     #[test]
@@ -264,7 +289,11 @@ mod tests {
     fn names_a_block_cannot_carry_are_dropped() {
         let source = pairs(&[("", "x"), ("A=B", "x"), ("N", "a\0b"), ("é=", "x")]);
         let vars = child_vars(&source, &add());
-        assert!(!vars.iter().any(|(_, v)| v == "x" || v.contains('\0')));
+        assert!(
+            !text(&vars)
+                .iter()
+                .any(|(_, v)| v == "x" || v.contains('\0'))
+        );
     }
 
     #[test]
@@ -273,6 +302,24 @@ mod tests {
         assert_eq!(
             parse_windows_block(&block),
             pairs(&[("=C:", "C:\\w"), ("K", "a=b")])
+        );
+    }
+
+    /// m4: Windows' UTF-16 may hold an unpaired surrogate; the child gets the value unchanged, never U+FFFD.
+    #[test]
+    fn a_value_with_an_unpaired_surrogate_reaches_the_child_unchanged() {
+        let mut block = wide("A=x");
+        block.push(0xD800);
+        block.extend([0, 0]);
+        let vars = parse_windows_block(&block);
+        assert_eq!(windows_block(&vars), block);
+        let child = child_vars(&vars, &add());
+        let a = child.iter().find(|(n, _)| n == &wide("A")).unwrap();
+        assert_eq!(a.1, [u16::from(b'x'), 0xD800]);
+        assert_eq!(
+            lookup(&child, "A"),
+            None,
+            "not text, so not looked up as text"
         );
     }
 }

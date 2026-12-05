@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 /// What the check found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// Bytes written: every one-byte ping written, then the bulk.
     pub sent: usize,
     pub received: usize,
+    /// The one-byte round trips asked for; each must come back within its wait.
+    pub pings: usize,
     /// The first offset where what came back differs, if any.
     pub first_difference: Option<usize>,
     /// Each one-byte round trip, in milliseconds.
@@ -23,9 +26,11 @@ pub struct Report {
 }
 
 impl Report {
-    /// Byte-clean, prompt (the median round trip under 50 ms) and passing the end of input on.
+    /// Byte-clean (every byte written came back, every ping in time), prompt (the median round trip under 50 ms)
+    /// and passing the end of input on.
     pub fn passes(&self) -> bool {
         self.sent == self.received
+            && self.round_trips_ms.len() == self.pings
             && self.first_difference.is_none()
             && self.end_passed_on
             && self.median_ms().is_some_and(|m| m < 50.0)
@@ -44,7 +49,7 @@ impl Report {
     pub fn lines(&self) -> String {
         format!(
             "sent {} bytes, received {}, first difference {:?}, end of input passed on: {}, bulk {:.1} ms, \
-             one-byte round trips: median {:.2} ms of {}; passes: {}",
+             one-byte round trips: median {:.2} ms of {} back of {}; passes: {}",
             self.sent,
             self.received,
             self.first_difference,
@@ -52,6 +57,7 @@ impl Report {
             self.bulk_ms,
             self.median_ms().unwrap_or(f64::NAN),
             self.round_trips_ms.len(),
+            self.pings,
             self.passes()
         )
     }
@@ -68,9 +74,26 @@ pub fn pattern(rounds: usize) -> Vec<u8> {
     out
 }
 
+/// How long a one-byte ping may take to come back before the check fails.
+const PING_WAIT: Duration = Duration::from_secs(5);
+
 /// Runs the check over `writer` (the other side's input) and `reader` (its output). The writer is dropped at the
 /// end, so its end of input is what must come back as the end of the output.
-pub fn check<R, W>(reader: R, mut writer: W, rounds: usize, pings: usize) -> std::io::Result<Report>
+pub fn check<R, W>(reader: R, writer: W, rounds: usize, pings: usize) -> std::io::Result<Report>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    check_with(reader, writer, rounds, pings, PING_WAIT)
+}
+
+fn check_with<R, W>(
+    reader: R,
+    mut writer: W,
+    rounds: usize,
+    pings: usize,
+    ping_wait: Duration,
+) -> std::io::Result<Report>
 where
     R: Read + Send + 'static,
     W: Write,
@@ -90,7 +113,11 @@ where
             }
         }
     });
-    let mut report = Report::default();
+    let mut report = Report {
+        pings,
+        ..Report::default()
+    };
+    let mut written = 0usize;
     let mut got: Vec<u8> = Vec::new();
     let take = |want: usize, got: &mut Vec<u8>, until: Instant| -> bool {
         while got.len() < want {
@@ -101,14 +128,15 @@ where
         }
         true
     };
-    // one-byte round trips first
+    // one-byte round trips first; one that does not come back fails the check (passes() counts them)
     for i in 0..pings {
         let b = [b'a' + (i % 26) as u8];
         let t = Instant::now();
         writer.write_all(&b)?;
         writer.flush()?;
+        written += 1;
         let want = got.len() + 1;
-        if !take(want, &mut got, Instant::now() + Duration::from_secs(5)) {
+        if !take(want, &mut got, Instant::now() + ping_wait) {
             break;
         }
         report
@@ -122,6 +150,7 @@ where
     let t = Instant::now();
     for part in data.chunks(4096) {
         writer.write_all(part)?;
+        written += part.len();
     }
     writer.flush()?;
     take(
@@ -130,7 +159,7 @@ where
         Instant::now() + Duration::from_secs(20),
     );
     report.bulk_ms = t.elapsed().as_secs_f64() * 1000.0;
-    report.sent = data.len() + pings_back.len();
+    report.sent = written;
     report.received = got.len() + pings_back.len();
     report.first_difference = data
         .iter()
@@ -258,6 +287,7 @@ mod tests {
         let (r, w, t) = echo();
         let report = check(r, w, 16, 5).unwrap();
         assert_eq!(report.sent, 16 * 256 + 5);
+        assert_eq!(report.round_trips_ms.len(), 5);
         assert_eq!(report.received, report.sent);
         assert_eq!(report.first_difference, None);
         assert!(report.end_passed_on);
@@ -294,5 +324,61 @@ mod tests {
         assert!(!report.passes());
         drop(hold_tx);
         t.join().unwrap();
+    }
+
+    /// m3: every ping must come back in time, even when the byte counts agree.
+    #[test]
+    fn a_ping_not_back_in_time_fails_even_with_every_byte_counted() {
+        let report = Report {
+            sent: 4 + 256,
+            received: 4 + 256,
+            pings: 5,
+            first_difference: None,
+            round_trips_ms: vec![1.0; 4],
+            end_passed_on: true,
+            bulk_ms: 1.0,
+        };
+        assert!(!report.passes(), "{}", report.lines());
+        let all_back = Report {
+            round_trips_ms: vec![1.0; 5],
+            sent: 5 + 256,
+            received: 5 + 256,
+            ..report
+        };
+        assert!(all_back.passes(), "{}", all_back.lines());
+    }
+
+    /// m3: a ping byte lost on the way fails the check, whatever came after it.
+    #[test]
+    fn a_lost_ping_byte_fails_the_check() {
+        let (mut in_r, in_w) = std::io::pipe().unwrap();
+        let (out_r, mut out_w) = std::io::pipe().unwrap();
+        let t = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut seen = 0usize;
+            while let Ok(n) = in_r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = Vec::new();
+                for &b in &buf[..n] {
+                    seen += 1;
+                    if seen != 2 {
+                        kept.push(b); // the second ping is lost on the way
+                    }
+                }
+                if out_w.write_all(&kept).is_err() {
+                    break;
+                }
+            }
+        });
+        let report = check_with(out_r, in_w, 2, 5, Duration::from_millis(300)).unwrap();
+        t.join().unwrap();
+        assert_eq!(
+            report.sent,
+            2 + 2 * 256,
+            "the bytes written: two pings, then the bulk"
+        );
+        assert!(!report.passes(), "{}", report.lines());
     }
 }

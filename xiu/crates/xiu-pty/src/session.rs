@@ -3,17 +3,21 @@
 //!
 //! 1. the reader blocks only in its own read (on Windows, a blocking `ReadFile` on the console's output pipe, which
 //!    ends once the pseudoconsole has closed; until then it keeps draining, which a close before Windows 11 24H2
-//!    needs);
+//!    needs); if the tab's state panics on a chunk, it keeps draining and discards ([`Event::FeedFailed`]);
 //! 2. it parses one chunk (at most 64 KiB) under the tab's lock, then lets the lock go fairly ([`FairLock`]);
 //! 3. putting something in a queue never blocks: the emulator's replies drop and are counted when full;
 //! 4. the writer writes replies only between input items; 5. Ctrl+C behind a paste ([`Outbox::interrupt`]);
 //! 6. the close runs on the closer thread, never on the reader's or the caller's, and only once the session has
-//!    produced output or 2 s have passed ([`CloseGate`]); the input pipe stays open until the close is done (closing
-//!    it first ends the child with 0xC000013A);
+//!    produced output or [`CLOSE_AFTER`](crate::rules::CLOSE_AFTER) has passed ([`CloseGate`]); it waits for a
+//!    resize in flight (`ResizePseudoConsole` and `ClosePseudoConsole` never overlap); the input pipe stays open
+//!    until the close is done (closing it first ends the child with 0xC000013A), and [`Event::Closed`] says both are
+//!    closed; a child that outlives its close by [`CLOSE_WATCH`] is told ([`Event::CloseIgnored`]); a session
+//!    dropped without its close still gets one;
 //! 7. no `PSEUDOCONSOLE_INHERIT_CURSOR` (the ConPTY layer's flags);
 //! 8. one wake pending at a time ([`WakeFlag`]).
 
 use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -21,7 +25,9 @@ use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
-use crate::rules::{Action, Admit, Clock, CloseGate, FairLock, Outbox, READ_CHUNK, WakeFlag};
+use crate::rules::{
+    Action, Admit, CLOSE_WATCH, Clock, CloseGate, FairLock, Outbox, READ_CHUNK, WakeFlag,
+};
 use crate::{Ended, Proc, Pty, Size, Spawned};
 
 /// What the tab's state does with the pty's output: the emulator from 0.23.1; the recorder in `liminal-xiu-pty
@@ -41,8 +47,13 @@ pub enum Event {
     OutputEnded,
     /// The child ended.
     Exited(Ended),
-    /// The pseudoconsole was closed (the closer thread is done).
+    /// The pseudoconsole and then the input were closed (the closer's close is done).
     Closed,
+    /// The child still runs [`CLOSE_WATCH`] after its pseudoconsole's close (C1: Microsoft's ConPTY can ignore a
+    /// close): the window says so and asks you before it ends the tab's job; Xiu never ends it by itself.
+    CloseIgnored,
+    /// The tab's state panicked on a chunk of output: the output is drained and discarded from then on.
+    FeedFailed,
     /// A write to the pty failed: no more input reaches it.
     WriteFailed,
 }
@@ -50,34 +61,92 @@ pub enum Event {
 /// The handler of a session's events.
 pub type Notify = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// A thread's body.
+pub(crate) type Body = Box<dyn FnOnce() + Send>;
+
+/// How a session starts its threads: `std::thread::Builder`, or a stand-in that fails, in the tests.
+pub(crate) type Spawner =
+    Arc<dyn Fn(&'static str, Body) -> std::io::Result<JoinHandle<()>> + Send + Sync>;
+
+fn os_threads() -> Spawner {
+    Arc::new(|name, body| thread::Builder::new().name(name.into()).spawn(body))
+}
+
+/// What the closer waits for once the pseudoconsole is closed.
+struct Ends {
+    /// The input's write end: the writer takes it when it starts and parks it here when it stops, so that it is
+    /// closed only after the pseudoconsole (rule 6), whether or not the writer ever ran.
+    input: Option<Box<dyn Write + Send>>,
+    /// The writer has stopped, or never started.
+    writer_done: bool,
+    /// The child has ended.
+    child_ended: bool,
+}
+
 struct Shared {
     outbox: Mutex<Outbox>,
     work: Condvar,
+    /// The writer applied a size: the closer waits on it while a resize is in flight.
+    resized: Condvar,
     gate: Mutex<CloseGate>,
     gate_changed: Condvar,
     wake: WakeFlag,
-    /// The writer's end of the input, kept here once the writer stops, until the close is done (rule 6).
-    parked_writer: Mutex<Option<Box<dyn Write + Send>>>,
+    ends: Mutex<Ends>,
+    ends_changed: Condvar,
     closing: AtomicBool,
     closed: AtomicBool,
     clock: Arc<dyn Clock>,
     notify: Notify,
 }
 
-/// A running tab: its pty and its threads.
+impl Shared {
+    /// The writer stopped: its end of the input is parked until the pseudoconsole is closed (rule 6), or closed now
+    /// when that is done already.
+    fn writer_stopped(&self, writer: Option<Box<dyn Write + Send>>) {
+        let late = {
+            let mut ends = self.ends.lock();
+            ends.writer_done = true;
+            if self.closed.load(Ordering::Acquire) {
+                writer
+            } else {
+                if writer.is_some() {
+                    ends.input = writer;
+                }
+                None
+            }
+        };
+        self.ends_changed.notify_all();
+        drop(late);
+    }
+}
+
+/// A running tab: its pty and its threads. Dropped without [`Session::close`], it still closes its pty.
 pub struct Session {
     shared: Arc<Shared>,
     pty: Arc<dyn Pty>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    spawn: Spawner,
 }
 
 impl Session {
-    /// Starts the reader, writer and waiter threads on `spawned`; `state` takes the output under its fair lock.
+    /// Starts the reader, writer and waiter threads on `spawned`; `state` takes the output under its fair lock. If
+    /// a thread cannot start, the threads already started and the pseudoconsole are closed by a closer, as a close
+    /// would, and the error is returned.
     pub fn start<F: Feed + 'static>(
         spawned: Spawned,
         state: Arc<FairLock<F>>,
         notify: Notify,
         clock: Arc<dyn Clock>,
+    ) -> std::io::Result<Session> {
+        Self::start_with(spawned, state, notify, clock, os_threads())
+    }
+
+    pub(crate) fn start_with<F: Feed + 'static>(
+        spawned: Spawned,
+        state: Arc<FairLock<F>>,
+        notify: Notify,
+        clock: Arc<dyn Clock>,
+        spawn: Spawner,
     ) -> std::io::Result<Session> {
         let Spawned {
             reader,
@@ -87,44 +156,72 @@ impl Session {
         let shared = Arc::new(Shared {
             outbox: Mutex::new(Outbox::new()),
             work: Condvar::new(),
+            resized: Condvar::new(),
             gate: Mutex::new(CloseGate::new(clock.now())),
             gate_changed: Condvar::new(),
             wake: WakeFlag::default(),
-            parked_writer: Mutex::new(None),
+            ends: Mutex::new(Ends {
+                input: Some(writer),
+                writer_done: false,
+                child_ended: false,
+            }),
+            ends_changed: Condvar::new(),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             clock,
             notify,
         });
-        let mut threads = Vec::new();
-        let s = shared.clone();
-        threads.push(
-            thread::Builder::new()
-                .name("xiu-pty-reader".into())
-                .spawn(move || read_loop(reader, &s, &state))?,
-        );
-        let s = shared.clone();
-        let p = pty.clone();
-        threads.push(
-            thread::Builder::new()
-                .name("xiu-pty-writer".into())
-                .spawn(move || write_loop(writer, &s, &*p))?,
-        );
-        let s = shared.clone();
-        let p = pty.clone();
-        threads.push(
-            thread::Builder::new()
-                .name("xiu-pty-waiter".into())
-                .spawn(move || {
-                    let ended = p.wait();
-                    (s.notify)(Event::Exited(ended));
-                })?,
-        );
-        Ok(Session {
+        let session = Session {
             shared,
             pty,
-            threads: Mutex::new(threads),
-        })
+            threads: Mutex::new(Vec::new()),
+            spawn,
+        };
+        let s = session.shared.clone();
+        let reader_started = session.spawn_thread(
+            "xiu-pty-reader",
+            Box::new(move || read_loop(reader, &s, &state)),
+        );
+        let s = session.shared.clone();
+        let p = session.pty.clone();
+        let writer_started = reader_started.and_then(|_| {
+            session.spawn_thread("xiu-pty-writer", Box::new(move || write_loop(&s, &*p)))
+        });
+        if writer_started.is_err() {
+            // the writer never ran: its end of the input stays parked for the closer
+            session.shared.writer_stopped(None);
+        }
+        let s = session.shared.clone();
+        let p = session.pty.clone();
+        let started = writer_started.and_then(|_| {
+            session.spawn_thread(
+                "xiu-pty-waiter",
+                Box::new(move || {
+                    let ended = p.wait();
+                    s.ends.lock().child_ended = true;
+                    s.ends_changed.notify_all();
+                    (s.notify)(Event::Exited(ended));
+                }),
+            )
+        });
+        match started {
+            Ok(()) => Ok(session),
+            Err(e) => {
+                log::error!(
+                    "term.open: a thread of the tab could not start ({e}); its pseudoconsole is closed"
+                );
+                if let Err(close) = session.close() {
+                    log::error!("term.open: nor could its closer ({close})");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn spawn_thread(&self, name: &'static str, body: Body) -> std::io::Result<()> {
+        let handle = (self.spawn)(name, body)?;
+        self.threads.lock().push(handle);
+        Ok(())
     }
 
     /// The child's process id.
@@ -167,8 +264,9 @@ impl Session {
         self.shared.wake.lower();
     }
 
-    /// The tab's processes (the job's).
-    pub fn running(&self) -> Vec<Proc> {
+    /// The tab's processes (the job's), or `None` when they cannot be told (no job, or the job could not be read):
+    /// an unknown tab is asked about before it closes, never taken for an idle one (§14).
+    pub fn running(&self) -> Option<Vec<Proc>> {
         self.pty.running()
     }
 
@@ -177,29 +275,34 @@ impl Session {
         self.pty.end_forcibly()
     }
 
-    /// Whether the close is done.
+    /// Whether the close is done: the pseudoconsole and the input closed.
     pub fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::Acquire)
     }
 
     /// The graceful close (rule 6): the writer stops, and the closer thread closes the pseudoconsole once the
-    /// session has produced output or 2 s have passed. Returns at once; [`Event::Closed`] says when it is done. A
-    /// second call does nothing.
+    /// session has produced output or [`CLOSE_AFTER`](crate::rules::CLOSE_AFTER) has passed. Returns at once;
+    /// [`Event::Closed`] says when it is done. A second call does nothing, unless the first could not start the
+    /// closer.
     pub fn close(&self) -> std::io::Result<()> {
         if self.shared.closing.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         let s = self.shared.clone();
         let p = self.pty.clone();
-        let closer = thread::Builder::new()
-            .name("xiu-pty-closer".into())
-            .spawn(move || close_when_open(&s, &*p))?;
-        self.threads.lock().push(closer);
-        Ok(())
+        let started =
+            self.spawn_thread("xiu-pty-closer", Box::new(move || close_when_open(&s, &*p)));
+        if started.is_err() {
+            // no closer runs: a later close (or the drop) tries again
+            self.shared.closing.store(false, Ordering::Release);
+        }
+        started
     }
 
     /// C1's probe of why rule 6 has its gate (question 8: a tab closed while its child is still starting): the
-    /// close on the closer thread without waiting for output or 2 s. Never used by a tab.
+    /// close on the closer thread without waiting for output. Only in the recorder's build (feature `c1`); never
+    /// used by a tab.
+    #[cfg(feature = "c1")]
     #[doc(hidden)]
     pub fn close_without_its_gate_for_c1(&self) -> std::io::Result<()> {
         self.shared.gate.lock().output();
@@ -221,8 +324,19 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    /// A tab dropped without its close (an early return, a panic) still has its pty closed: the closer starts,
+    /// gate and all; the dropping thread never waits for it.
+    fn drop(&mut self) {
+        if let Err(e) = self.close() {
+            log::error!("term.close: a session dropped open could not start its closer: {e}");
+        }
+    }
+}
+
 fn read_loop<F: Feed>(mut reader: Box<dyn Read + Send>, s: &Shared, state: &FairLock<F>) {
     let mut buf = vec![0u8; READ_CHUNK];
+    let mut broken = false;
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) | Err(_) => break,
@@ -233,11 +347,27 @@ fn read_loop<F: Feed>(mut reader: Box<dyn Read + Send>, s: &Shared, state: &Fair
             gate.output();
         }
         s.gate_changed.notify_all();
-        let replies = state.with_fair(|st| {
-            let mut replies = Vec::new();
-            st.feed(&buf[..n], &mut replies);
-            replies
-        });
+        if broken {
+            continue; // drained and discarded, so the console never blocks on a full pipe
+        }
+        let fed = catch_unwind(AssertUnwindSafe(|| {
+            state.with_fair(|st| {
+                let mut replies = Vec::new();
+                st.feed(&buf[..n], &mut replies);
+                replies
+            })
+        }));
+        let replies = match fed {
+            Ok(replies) => replies,
+            Err(_) => {
+                broken = true;
+                log::error!(
+                    "term.read: the tab's state failed on a chunk; its output is discarded from now on"
+                );
+                (s.notify)(Event::FeedFailed);
+                continue;
+            }
+        };
         if !replies.is_empty() {
             let mut outbox = s.outbox.lock();
             for r in replies {
@@ -253,7 +383,11 @@ fn read_loop<F: Feed>(mut reader: Box<dyn Read + Send>, s: &Shared, state: &Fair
     (s.notify)(Event::OutputEnded);
 }
 
-fn write_loop(mut writer: Box<dyn Write + Send>, s: &Shared, pty: &dyn Pty) {
+fn write_loop(s: &Shared, pty: &dyn Pty) {
+    let Some(mut writer) = s.ends.lock().input.take() else {
+        s.writer_stopped(None);
+        return;
+    };
     loop {
         let action = {
             let mut outbox = s.outbox.lock();
@@ -270,7 +404,11 @@ fn write_loop(mut writer: Box<dyn Write + Send>, s: &Shared, pty: &dyn Pty) {
         let ok = match action {
             None => break,
             Some(Action::Resize(size)) => {
-                if let Err(e) = pty.resize(size) {
+                let result = pty.resize(size);
+                // the size is applied: a close waiting for it may go on
+                s.outbox.lock().resized();
+                s.resized.notify_all();
+                if let Err(e) = result {
                     // a refused size is not fatal: the next one is tried as it comes
                     log::debug!("the pty refused {}x{}: {e}", size.cols, size.rows);
                 }
@@ -287,11 +425,8 @@ fn write_loop(mut writer: Box<dyn Write + Send>, s: &Shared, pty: &dyn Pty) {
             break;
         }
     }
-    // the input stays open until the pseudoconsole is closed (rule 6): kept here, dropped by the closer
-    let mut parked = s.parked_writer.lock();
-    if !s.closed.load(Ordering::Acquire) {
-        *parked = Some(writer);
-    }
+    // the input stays open until the pseudoconsole is closed (rule 6): parked, closed by the closer
+    s.writer_stopped(Some(writer));
 }
 
 fn close_when_open(s: &Shared, pty: &dyn Pty) {
@@ -304,36 +439,78 @@ fn close_when_open(s: &Shared, pty: &dyn Pty) {
                 .wait_for(&mut gate, wait.max(Duration::from_millis(1)));
         }
     }
-    s.outbox.lock().stop();
-    s.work.notify_all();
-    pty.close();
     {
-        let mut parked = s.parked_writer.lock();
-        s.closed.store(true, Ordering::Release);
-        parked.take(); // the input's end, closed only now
+        let mut outbox = s.outbox.lock();
+        outbox.stop();
+        s.work.notify_all();
+        // a size already handed to the writer is applied first: the close never frees the pseudoconsole while
+        // ResizePseudoConsole is using it
+        while outbox.is_resizing() {
+            s.resized.wait(&mut outbox);
+        }
     }
+    pty.close();
+    let closed_at = s.clock.now();
+    let input = {
+        let mut ends = s.ends.lock();
+        // the writer parks the input once it sees the stop; one blocked in a write the close did not break is
+        // waited for no longer than the watch
+        while !ends.writer_done && s.clock.now().saturating_sub(closed_at) < CLOSE_WATCH {
+            s.ends_changed
+                .wait_for(&mut ends, Duration::from_millis(50));
+        }
+        s.closed.store(true, Ordering::Release);
+        ends.input.take()
+    };
+    drop(input); // the input's end, closed only now
     (s.notify)(Event::Closed);
+    // the watch: a child that outlives its close is told, never ended
+    let ignored = {
+        let mut ends = s.ends.lock();
+        while !ends.child_ended && s.clock.now().saturating_sub(closed_at) < CLOSE_WATCH {
+            s.ends_changed
+                .wait_for(&mut ends, Duration::from_millis(50));
+        }
+        !ends.child_ended
+    };
+    if ignored {
+        log::warn!(
+            "term.close: pid {} still runs {} s after its pseudoconsole's close",
+            pty.pid(),
+            CLOSE_WATCH.as_secs()
+        );
+        (s.notify)(Event::CloseIgnored);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::CLOSE_AFTER;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::Instant;
 
-    /// A clock the test moves.
+    /// A clock the test moves; it counts its reads, so a test knows the closer has looked again.
     #[derive(Default)]
-    struct FakeClock(Mutex<Duration>);
+    struct FakeClock {
+        now: Mutex<Duration>,
+        reads: AtomicUsize,
+    }
 
     impl FakeClock {
         fn advance(&self, by: Duration) {
-            *self.0.lock() += by;
+            *self.now.lock() += by;
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(Ordering::SeqCst)
         }
     }
 
     impl Clock for FakeClock {
         fn now(&self) -> Duration {
-            *self.0.lock()
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            *self.now.lock()
         }
     }
 
@@ -351,13 +528,40 @@ mod tests {
         fn has(&self, what: &str) -> bool {
             self.0.lock().iter().any(|e| e == what)
         }
+        fn at(&self, what: &str) -> usize {
+            self.0.lock().iter().position(|e| e == what).unwrap()
+        }
     }
 
-    /// A pty that records which thread closed it, and ends its child when told.
+    /// A gate a fake blocks on while it is set.
+    #[derive(Clone, Default)]
+    struct Hold(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Hold {
+        fn set(&self, on: bool) {
+            *self.0.0.lock() = on;
+            self.0.1.notify_all();
+        }
+        /// Blocks while set; true when it had to wait.
+        fn pass(&self) -> bool {
+            let mut held = self.0.0.lock();
+            let waited = *held;
+            while *held {
+                self.0.1.wait(&mut held);
+            }
+            waited
+        }
+    }
+
+    /// A pty that records which thread closed it, holds a resize open while told to (a `ResizePseudoConsole` in
+    /// flight), notes a close that came during one, and ends its child when told.
     struct FakePty {
         log: Log,
         closed_on: Mutex<Option<String>>,
         exit: Mutex<Option<mpsc::Receiver<Ended>>>,
+        resize_hold: Hold,
+        in_resize: AtomicBool,
+        overlap: AtomicBool,
     }
 
     impl Pty for FakePty {
@@ -365,7 +569,12 @@ mod tests {
             42
         }
         fn resize(&self, size: Size) -> std::io::Result<()> {
+            self.in_resize.store(true, Ordering::SeqCst);
+            self.log
+                .push(format!("resize begin {}x{}", size.cols, size.rows));
+            self.resize_hold.pass();
             self.log.push(format!("resize {}x{}", size.cols, size.rows));
+            self.in_resize.store(false, Ordering::SeqCst);
             Ok(())
         }
         fn wait(&self) -> Ended {
@@ -373,12 +582,15 @@ mod tests {
             rx.and_then(|r| r.recv().ok()).unwrap_or(Ended::Unknown)
         }
         fn close(&self) {
+            if self.in_resize.load(Ordering::SeqCst) {
+                self.overlap.store(true, Ordering::SeqCst);
+            }
             let name = thread::current().name().unwrap_or("?").to_string();
             self.log.push(format!("close on {name}"));
             *self.closed_on.lock() = Some(name);
         }
-        fn running(&self) -> Vec<Proc> {
-            Vec::new()
+        fn running(&self) -> Option<Vec<Proc>> {
+            None
         }
         fn end_forcibly(&self) -> std::io::Result<()> {
             Ok(())
@@ -406,20 +618,18 @@ mod tests {
         }
     }
 
-    /// Input written: logged; blocks while `hold` is set (a program that never reads), fails once `broken`.
+    /// Input written: logged; blocks while held (a program that never reads), saying once that it is blocked.
     struct LogWriter {
         log: Log,
-        hold: Arc<(Mutex<bool>, Condvar)>,
-        dropped: Arc<AtomicBool>,
+        hold: Hold,
     }
 
     impl Write for LogWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let (lock, cv) = &*self.hold;
-            let mut held = lock.lock();
-            while *held {
-                cv.wait(&mut held);
+            if *self.hold.0.0.lock() {
+                self.log.push("write blocked");
             }
+            self.hold.pass();
             self.log
                 .push(format!("write {}", String::from_utf8_lossy(buf)));
             Ok(buf.len())
@@ -432,18 +642,23 @@ mod tests {
     impl Drop for LogWriter {
         fn drop(&mut self) {
             self.log.push("input closed");
-            self.dropped.store(true, Ordering::Release);
         }
     }
 
-    /// The state: logs each chunk fed and answers `?` with a reply.
+    /// The state: logs each chunk fed, answers `?` with a reply, and panics on the chunk it is told to.
     struct Echo {
         log: Log,
         reply: Vec<u8>,
+        fed: usize,
+        panic_on: Option<usize>,
     }
 
     impl Feed for Echo {
         fn feed(&mut self, chunk: &[u8], replies: &mut Vec<Vec<u8>>) {
+            self.fed += 1;
+            if self.panic_on == Some(self.fed) {
+                panic!("a broken emulator (this panic is the test's)");
+            }
             self.log
                 .push(format!("feed {}", String::from_utf8_lossy(chunk)));
             if chunk.contains(&b'?') {
@@ -452,42 +667,46 @@ mod tests {
         }
     }
 
-    struct Rig {
-        session: Session,
+    /// Everything a session is started on, and the test's ends of it.
+    struct Parts {
+        spawned: Option<Spawned>,
         log: Log,
         out: Option<mpsc::Sender<Vec<u8>>>,
         exit: mpsc::Sender<Ended>,
-        hold: Arc<(Mutex<bool>, Condvar)>,
+        hold: Hold,
         clock: Arc<FakeClock>,
         pty: Arc<FakePty>,
+        notify: Notify,
         events: mpsc::Receiver<Event>,
         state: Arc<FairLock<Echo>>,
-        input_dropped: Arc<AtomicBool>,
     }
 
-    fn rig(reply: &[u8]) -> Rig {
+    fn parts(reply: &[u8]) -> Parts {
         let log = Log::default();
         let (out_tx, out_rx) = mpsc::channel();
         let (exit_tx, exit_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
-        let hold = Arc::new((Mutex::new(false), Condvar::new()));
-        let dropped = Arc::new(AtomicBool::new(false));
+        let hold = Hold::default();
         let pty = Arc::new(FakePty {
             log: log.clone(),
             closed_on: Mutex::new(None),
             exit: Mutex::new(Some(exit_rx)),
+            resize_hold: Hold::default(),
+            in_resize: AtomicBool::new(false),
+            overlap: AtomicBool::new(false),
         });
-        let clock = Arc::new(FakeClock::default());
         let state = Arc::new(FairLock::new(Echo {
             log: log.clone(),
             reply: reply.to_vec(),
+            fed: 0,
+            panic_on: None,
         }));
         let ev_tx = Mutex::new(ev_tx);
         let notify: Notify = Arc::new(move |e| {
             let _ = ev_tx.lock().send(e);
         });
-        let session = Session::start(
-            Spawned {
+        Parts {
+            spawned: Some(Spawned {
                 reader: Box::new(ChanReader {
                     rx: out_rx,
                     pending: Vec::new(),
@@ -495,27 +714,62 @@ mod tests {
                 writer: Box::new(LogWriter {
                     log: log.clone(),
                     hold: hold.clone(),
-                    dropped: dropped.clone(),
                 }),
                 pty: pty.clone(),
-            },
-            state.clone(),
-            notify,
-            clock.clone(),
-        )
-        .unwrap();
-        Rig {
-            session,
+            }),
             log,
             out: Some(out_tx),
             exit: exit_tx,
             hold,
-            clock,
+            clock: Arc::new(FakeClock::default()),
             pty,
+            notify,
             events: ev_rx,
             state,
-            input_dropped: dropped,
         }
+    }
+
+    impl Parts {
+        fn start(&mut self, spawn: Spawner) -> std::io::Result<Session> {
+            Session::start_with(
+                self.spawned.take().unwrap(),
+                self.state.clone(),
+                self.notify.clone(),
+                self.clock.clone(),
+                spawn,
+            )
+        }
+        fn send(&self, chunk: &[u8]) {
+            self.out.as_ref().unwrap().send(chunk.to_vec()).unwrap();
+        }
+    }
+
+    struct Rig {
+        session: Session,
+        p: Parts,
+    }
+
+    impl std::ops::Deref for Rig {
+        type Target = Parts;
+        fn deref(&self) -> &Parts {
+            &self.p
+        }
+    }
+
+    fn rig(reply: &[u8]) -> Rig {
+        let mut p = parts(reply);
+        let session = p.start(os_threads()).unwrap();
+        Rig { session, p }
+    }
+
+    /// Threads as the system starts them, except those named in `fail` while it holds them.
+    fn failing(fail: Arc<Mutex<Vec<&'static str>>>) -> Spawner {
+        Arc::new(move |name, body| {
+            if fail.lock().contains(&name) {
+                return Err(std::io::Error::other(format!("{name} refused by the test")));
+            }
+            thread::Builder::new().name(name.into()).spawn(body)
+        })
     }
 
     fn wait_for(what: impl Fn() -> bool) {
@@ -526,11 +780,11 @@ mod tests {
         }
     }
 
-    fn wait_event(r: &Rig, want: Event) {
+    fn wait_event(p: &Parts, want: Event) {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            match r.events.recv_timeout(left) {
+            match p.events.recv_timeout(left) {
                 Ok(e) if e == want => return,
                 Ok(_) => continue,
                 Err(_) => panic!("no {want:?}"),
@@ -538,21 +792,23 @@ mod tests {
         }
     }
 
-    fn finish(mut r: Rig) {
-        r.out.take();
-        let _ = r.exit.send(Ended::Exit(0));
-        let (lock, cv) = &*r.hold;
-        *lock.lock() = false;
-        cv.notify_all();
-        r.session.close().unwrap();
-        r.clock.advance(Duration::from_secs(3));
-        r.session.join();
+    /// Ends the session: the child and the output end, the close is done, every thread joined. The events left.
+    fn finish(r: Rig) -> Vec<Event> {
+        let Rig { session, mut p } = r;
+        p.out.take();
+        let _ = p.exit.send(Ended::Exit(0));
+        p.hold.set(false);
+        p.pty.resize_hold.set(false);
+        session.close().unwrap();
+        p.clock.advance(CLOSE_AFTER + CLOSE_WATCH);
+        session.join();
+        p.events.try_iter().collect()
     }
 
     #[test]
     fn the_close_runs_on_the_closer_thread_never_the_callers_or_the_readers() {
         let r = rig(b"");
-        r.out.as_ref().unwrap().send(b"hello".to_vec()).unwrap();
+        r.send(b"hello");
         wait_for(|| r.log.has("feed hello"));
         r.session.close().unwrap();
         wait_event(&r, Event::Closed);
@@ -562,31 +818,53 @@ mod tests {
     }
 
     #[test]
-    fn the_close_waits_for_output_or_two_seconds_and_the_input_stays_open_until_it() {
+    fn the_close_waits_for_output_or_ten_seconds_and_the_input_stays_open_until_it() {
         let r = rig(b"");
         r.session.close().unwrap();
         // no output, the clock still: no close
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(100));
         assert!(!r.log.has("close on xiu-pty-closer"));
         assert!(
-            !r.input_dropped.load(Ordering::Acquire),
+            !r.log.has("input closed"),
             "the input closed before the pseudoconsole"
         );
-        r.clock.advance(Duration::from_millis(1999));
-        thread::sleep(Duration::from_millis(150));
+        r.clock.advance(CLOSE_AFTER - Duration::from_millis(1));
+        let seen = r.clock.reads();
+        wait_for(|| r.clock.reads() >= seen + 2); // the closer looked at the clock again
         assert!(!r.log.has("close on xiu-pty-closer"));
         r.clock.advance(Duration::from_millis(1));
         wait_event(&r, Event::Closed);
-        let log = r.log.all();
-        let close = log
-            .iter()
-            .position(|e| e == "close on xiu-pty-closer")
-            .unwrap();
-        let input = log.iter().position(|e| e == "input closed").unwrap();
+        // Closed means the pseudoconsole and then the input are closed
+        assert!(r.log.has("input closed"), "{:?}", r.log.all());
         assert!(
-            close < input,
-            "the pseudoconsole closes before its input: {log:?}"
+            r.log.at("close on xiu-pty-closer") < r.log.at("input closed"),
+            "the pseudoconsole closes before its input: {:?}",
+            r.log.all()
         );
+        finish(r);
+    }
+
+    /// M1: `Closed` means the input is closed too, even when the writer was blocked in a write as the close came.
+    #[test]
+    fn the_input_closes_after_a_blocked_writer_stops_and_only_then_is_closed_told() {
+        let r = rig(b"");
+        r.send(b"prompt");
+        wait_for(|| r.log.has("feed prompt"));
+        r.hold.set(true);
+        r.session.key(b"a");
+        wait_for(|| r.log.has("write blocked"));
+        r.session.close().unwrap();
+        wait_for(|| r.log.has("close on xiu-pty-closer"));
+        let seen = r.clock.reads();
+        wait_for(|| r.clock.reads() >= seen + 2); // the closer is waiting for the writer
+        assert!(
+            !r.events.try_iter().any(|e| e == Event::Closed),
+            "Closed was told while the input was still open"
+        );
+        assert!(!r.log.has("input closed"));
+        r.hold.set(false);
+        wait_event(&r, Event::Closed);
+        assert!(r.log.at("close on xiu-pty-closer") < r.log.at("input closed"));
         finish(r);
     }
 
@@ -594,113 +872,90 @@ mod tests {
     fn output_opens_the_close_gate_at_once() {
         let r = rig(b"");
         r.session.close().unwrap();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
         assert!(!r.log.has("close on xiu-pty-closer"));
-        r.out
-            .as_ref()
-            .unwrap()
-            .send(b"first output".to_vec())
-            .unwrap();
+        r.send(b"first output");
         wait_event(&r, Event::Closed);
+        finish(r);
+    }
+
+    /// `ClosePseudoConsole` frees the pseudoconsole, so it never runs while the writer is inside
+    /// `ResizePseudoConsole` on the same handle (B1): the fake's resize is held open while the close is asked.
+    #[test]
+    fn the_close_never_runs_while_a_resize_is_inside_the_pty() {
+        let r = rig(b"");
+        r.send(b"prompt"); // the gate opens
+        wait_for(|| r.log.has("feed prompt"));
+        r.pty.resize_hold.set(true);
+        r.session.resize(Size::cells(80, 25));
+        wait_for(|| r.log.has("resize begin 80x25")); // the writer is inside the pty's resize
+        r.session.close().unwrap();
+        // a close that does not wait shows within microseconds; give it half a second
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until && !r.log.has("close on xiu-pty-closer") {
+            thread::sleep(Duration::from_millis(2));
+        }
+        r.pty.resize_hold.set(false);
+        wait_event(&r, Event::Closed);
+        assert!(!r.pty.overlap.load(Ordering::SeqCst), "{:?}", r.log.all());
+        assert!(r.log.at("resize 80x25") < r.log.at("close on xiu-pty-closer"));
         finish(r);
     }
 
     #[test]
     fn a_reader_kept_busy_while_input_never_drains_queues_then_drops_replies() {
         let r = rig(&[b'r'; 1024]);
-        // the program never reads its input: every write blocks
-        *r.hold.0.lock() = true;
+        // the program never reads its input: the writer blocks inside the paste's first part
+        r.hold.set(true);
         assert_eq!(
             r.session.paste(&vec![b'p'; 1024 * 1024], true),
             Admit::Queued
         );
-        // and floods queries
+        wait_for(|| r.log.has("write blocked"));
+        // and floods queries: 64 replies of 1 KiB fill their queue, the other 136 drop
         for i in 0..200 {
-            r.out
-                .as_ref()
-                .unwrap()
-                .send(format!("{i}?").into_bytes())
-                .unwrap();
+            r.send(format!("{i}?").as_bytes());
         }
-        wait_for(|| r.log.has("feed 199?"));
+        r.send(b"end"); // fed after every reply above is queued or dropped
+        wait_for(|| r.log.has("feed end"));
         let fed = r
             .log
             .all()
             .iter()
             .filter(|e| e.starts_with("feed "))
             .count();
-        assert_eq!(fed, 200, "the reader kept parsing");
-        assert!(
-            r.session.replies_dropped() >= 200 - 64,
-            "replies dropped and counted when full"
-        );
-        assert!(r.session.replies_dropped() <= 200);
+        assert_eq!(fed, 201, "the reader kept parsing");
+        assert_eq!(r.session.replies_dropped(), 136);
         finish(r);
     }
 
+    /// The reader parses under the tab's fair lock (rule 2; the lock itself is pinned in rules.rs).
     #[test]
-    fn the_ui_thread_gets_the_lock_between_two_chunks() {
-        let r = rig(b"");
-        let tx = r.out.as_ref().unwrap().clone();
-        // the reader holds the lock while it feeds chunk 1; the UI asks for the lock meanwhile
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let state = r.state.clone();
-        let ui_log = r.log.clone();
-        let g = gate.clone();
-        let ui = thread::spawn(move || {
-            let (lock, cv) = &*g;
-            let mut started = lock.lock();
-            while !*started {
-                cv.wait(&mut started);
-            }
-            drop(started);
-            state.with(|_| ui_log.push("ui"));
-        });
-        // hold the state while both chunks are queued, so the reader is waiting for it with chunk 1 in hand
-        r.state.with(|_| {
-            tx.send(b"one".to_vec()).unwrap();
-            tx.send(b"two".to_vec()).unwrap();
-            thread::sleep(Duration::from_millis(50));
-            let (lock, cv) = &*gate;
-            *lock.lock() = true;
-            cv.notify_all();
-            thread::sleep(Duration::from_millis(50));
-        });
-        ui.join().unwrap();
-        drop(tx);
-        wait_for(|| r.log.has("feed two"));
-        let log: Vec<String> = r
-            .log
-            .all()
-            .into_iter()
-            .filter(|e| e == "ui" || e.starts_with("feed"))
-            .collect();
-        let ui_at = log.iter().position(|e| e == "ui").unwrap();
-        let two_at = log.iter().position(|e| e == "feed two").unwrap();
-        assert!(
-            ui_at < two_at,
-            "the UI waited behind more than one chunk: {log:?}"
-        );
-        finish(r);
+    fn the_reader_feeds_under_the_fair_lock() {
+        const SOURCE: &str = include_str!("session.rs");
+        let body = SOURCE.split("fn read_loop<F: Feed>").nth(1).unwrap();
+        let body = body.split("\nfn ").next().unwrap();
+        assert!(body.contains("state.with_fair(|st| {"));
+        assert!(!body.contains("state.with(|"));
     }
 
     #[test]
     fn a_resize_reaches_the_pty_before_the_next_write() {
         let r = rig(b"");
-        *r.hold.0.lock() = true;
+        r.hold.set(true);
         r.session.key(b"a");
-        thread::sleep(Duration::from_millis(30)); // the writer is now blocked on "a"
+        wait_for(|| r.log.has("write blocked")); // the writer is blocked on "a"
         r.session.resize(Size::cells(80, 25));
         r.session.key(b"b");
-        let (lock, cv) = &*r.hold;
-        *lock.lock() = false;
-        cv.notify_all();
+        r.hold.set(false);
         wait_for(|| r.log.has("write b"));
         let log: Vec<String> = r
             .log
             .all()
             .into_iter()
-            .filter(|e| !e.starts_with("feed"))
+            .filter(|e| {
+                (e.starts_with("write ") && e != "write blocked") || e.starts_with("resize 8")
+            })
             .collect();
         assert_eq!(log[..3], ["write a", "resize 80x25", "write b"]);
         finish(r);
@@ -710,13 +965,13 @@ mod tests {
     fn one_wake_is_sent_until_the_frame_is_taken() {
         let r = rig(b"");
         for c in ["a", "b", "c"] {
-            r.out.as_ref().unwrap().send(c.as_bytes().to_vec()).unwrap();
+            r.send(c.as_bytes());
         }
         wait_for(|| r.log.has("feed c"));
         let wakes = r.events.try_iter().filter(|e| *e == Event::Output).count();
         assert_eq!(wakes, 1);
         r.session.frame_taken();
-        r.out.as_ref().unwrap().send(b"d".to_vec()).unwrap();
+        r.send(b"d");
         wait_event(&r, Event::Output);
         finish(r);
     }
@@ -724,10 +979,114 @@ mod tests {
     #[test]
     fn the_childs_end_and_the_outputs_end_are_told() {
         let mut r = rig(b"");
-        r.exit.send(Ended::Exit(3)).unwrap();
+        r.p.exit.send(Ended::Exit(3)).unwrap();
         wait_event(&r, Event::Exited(Ended::Exit(3)));
-        r.out.take();
+        r.p.out.take();
         wait_event(&r, Event::OutputEnded);
+        finish(r);
+    }
+
+    /// M6: a close the console ignores (C1: Microsoft's ConPTY closed while its child started) is told once the
+    /// watch has passed, on the test's clock.
+    #[test]
+    fn a_child_that_outlives_its_close_is_told_once_the_watch_has_passed() {
+        let r = rig(b"");
+        r.send(b"prompt");
+        wait_for(|| r.log.has("feed prompt"));
+        r.session.close().unwrap();
+        wait_event(&r, Event::Closed);
+        r.clock.advance(CLOSE_WATCH - Duration::from_millis(1));
+        let seen = r.clock.reads();
+        wait_for(|| r.clock.reads() >= seen + 2);
+        assert!(
+            !r.events.try_iter().any(|e| e == Event::CloseIgnored),
+            "told before the watch had passed"
+        );
+        r.clock.advance(Duration::from_millis(1));
+        wait_event(&r, Event::CloseIgnored);
+        finish(r);
+    }
+
+    #[test]
+    fn a_child_that_ends_after_its_close_is_not_told_as_ignored() {
+        let r = rig(b"");
+        r.send(b"prompt");
+        wait_for(|| r.log.has("feed prompt"));
+        r.session.close().unwrap();
+        wait_event(&r, Event::Closed);
+        r.exit.send(Ended::Exit(0)).unwrap();
+        wait_event(&r, Event::Exited(Ended::Exit(0)));
+        let left = finish(r); // the clock passes the watch
+        assert!(!left.contains(&Event::CloseIgnored), "{left:?}");
+    }
+
+    /// M4: a tab whose owner drops its session without closing it still has its pty closed.
+    #[test]
+    fn a_dropped_session_still_closes_its_pty() {
+        let Rig { session, mut p } = rig(b"");
+        p.send(b"prompt");
+        wait_for(|| p.log.has("feed prompt"));
+        drop(session);
+        wait_event(&p, Event::Closed);
+        assert_eq!(p.pty.closed_on.lock().as_deref(), Some("xiu-pty-closer"));
+        p.out.take();
+        let _ = p.exit.send(Ended::Exit(0));
+    }
+
+    /// M4: a thread that cannot start leaves no console behind: the threads started and the pseudoconsole are
+    /// closed by a closer, the input after the pseudoconsole.
+    #[test]
+    fn a_thread_that_cannot_start_still_closes_the_pty_and_then_the_input() {
+        for refused in ["xiu-pty-waiter", "xiu-pty-writer"] {
+            let mut p = parts(b"");
+            let fail = Arc::new(Mutex::new(vec![refused]));
+            assert!(p.start(failing(fail)).is_err(), "{refused}");
+            p.send(b"prompt"); // the reader runs: the gate opens
+            wait_event(&p, Event::Closed);
+            assert_eq!(p.pty.closed_on.lock().as_deref(), Some("xiu-pty-closer"));
+            assert!(
+                p.log.at("close on xiu-pty-closer") < p.log.at("input closed"),
+                "{refused}: {:?}",
+                p.log.all()
+            );
+            p.out.take();
+            let _ = p.exit.send(Ended::Exit(0));
+            p.clock.advance(CLOSE_WATCH); // the closer's watch ends
+        }
+    }
+
+    /// M4: a closer that cannot start leaves the session closable.
+    #[test]
+    fn a_close_whose_closer_cannot_start_can_be_asked_again() {
+        let mut p = parts(b"");
+        let fail = Arc::new(Mutex::new(Vec::new()));
+        let session = p.start(failing(fail.clone())).unwrap();
+        p.send(b"prompt");
+        wait_for(|| p.log.has("feed prompt"));
+        fail.lock().push("xiu-pty-closer");
+        assert!(session.close().is_err());
+        fail.lock().clear();
+        session.close().unwrap();
+        wait_event(&p, Event::Closed);
+        p.out.take();
+        let _ = p.exit.send(Ended::Exit(0));
+        p.clock.advance(CLOSE_WATCH);
+        session.join();
+    }
+
+    /// m6: the tab's state panicking on a chunk never stops the drain: the console must never block on a full
+    /// pipe, and the end of the output is still told.
+    #[test]
+    fn a_state_that_panics_is_told_and_the_output_is_still_drained_to_its_end() {
+        let mut r = rig(b"");
+        r.state.with(|e| e.panic_on = Some(2));
+        r.send(b"one");
+        r.send(b"two");
+        wait_event(&r, Event::FeedFailed);
+        r.send(b"three");
+        r.p.out.take();
+        wait_event(&r, Event::OutputEnded); // "three" was read and discarded
+        assert!(r.log.has("feed one") && !r.log.has("feed three"));
         finish(r);
     }
 }

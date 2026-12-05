@@ -2,7 +2,9 @@
 //! Microsoft's `conpty.dll`, and what the console host writes is recorded exactly, with times, beside a readable
 //! form. Each session runs under the tab's real code (xiu-pty's ConPTY, its job and its threads); each ends
 //! cleanly (the shell's own exit, then the graceful close), and only a session whose child outlives its close by
-//! 10 s is ended forcibly, which the recording and the log say. The visible windows are listed before and after.
+//! the session's own watch (10 s, [`Event::CloseIgnored`]) is ended forcibly, which the recording and the log say.
+//! The visible windows are listed before, every 50 ms during, and after each session. Each recording's header names
+//! the recorder's own SHA-256.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use xiu_pty::Ended;
 use xiu_pty::resolve::{Profile, program};
-use xiu_pty::rules::{FairLock, SystemClock};
+use xiu_pty::rules::{CLOSE_AFTER, CLOSE_WATCH, FairLock, SystemClock};
 use xiu_pty::session::{Event, Feed, Notify, Session};
 use xiu_pty::windows::{self as conpty, Api, Flags, Start, SystemProbe};
 
@@ -117,7 +119,10 @@ struct Live {
     exited: Option<Ended>,
     output_ended: bool,
     closed: bool,
+    close_ignored: bool,
+    feed_failed: bool,
     before: Vec<winlist::Window>,
+    watch: Option<winlist::Watch>,
     started: Instant,
 }
 
@@ -136,6 +141,8 @@ impl Live {
             Event::Exited(end) => self.exited = Some(end),
             Event::OutputEnded => self.output_ended = true,
             Event::Closed => self.closed = true,
+            Event::CloseIgnored => self.close_ignored = true,
+            Event::FeedFailed => self.feed_failed = true,
             Event::Output => self.session.frame_taken(),
             Event::WriteFailed => {}
         }
@@ -217,8 +224,9 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
     rec.lock().note(
         "h",
         &format!(
-            "recording by liminal-xiu-pty {} at {}: conpty {} ({host}); Windows {os}; script {}",
+            "recording by liminal-xiu-pty {} (sha256 {}) at {}: conpty {} ({host}); Windows {os}; script {}",
             env!("CARGO_PKG_VERSION"),
+            crate::digest::own_executable(),
             xiu_core::stamp::now(),
             api.name,
             script
@@ -327,7 +335,7 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
                 let l = live.as_mut().ok_or("close before start")?;
                 rec.lock().note("n", "close (rule 6's gate)");
                 l.session.close().map_err(|e| e.to_string())?;
-                l.wait_until(Duration::from_secs(15), |l| l.closed);
+                l.wait_until(CLOSE_AFTER + Duration::from_secs(5), |l| l.closed);
             }
             Step::CloseAtOnce => {
                 let l = live.as_mut().ok_or("close-at-once before start")?;
@@ -340,7 +348,7 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
                 l.session
                     .close_without_its_gate_for_c1()
                     .map_err(|e| e.to_string())?;
-                l.wait_until(Duration::from_secs(15), |l| l.closed);
+                l.wait_until(CLOSE_AFTER + Duration::from_secs(5), |l| l.closed);
             }
             Step::End => {
                 if let Some(l) = live.take() {
@@ -365,6 +373,8 @@ fn start(
     host: &str,
 ) -> Result<Live, String> {
     let before = winlist::visible();
+    let watch =
+        winlist::Watch::start(before.clone()).map_err(|e| format!("the window watch: {e}"))?;
     let path =
         program(s.profile, &SystemProbe).map_err(|e| format!("{}: {e}", s.profile.name()))?;
     let flags = Flags::spike(s.flags)?;
@@ -380,7 +390,7 @@ fn start(
     let spawned =
         conpty::spawn(api, &start).map_err(|e| format!("start {}: {e}", s.profile.name()))?;
     let spawn_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let pid = spawned.pty.pid();
+    let pid = spawned.pid();
     rec.lock().note(
         "s",
         &format!(
@@ -425,13 +435,30 @@ fn start(
         exited: None,
         output_ended: false,
         closed: false,
+        close_ignored: false,
+        feed_failed: false,
         before,
+        watch: Some(watch),
         started: Instant::now(),
     })
 }
 
-/// Ends a session cleanly: the close (if not asked yet), the child's end (10 s), the output's end; only a child
-/// that outlives its close by 10 s is ended forcibly, and that is said. True when something was forced.
+/// The tab's processes for the recording: their pids and names, or that they cannot be told.
+fn listed(running: Option<Vec<xiu_pty::Proc>>) -> String {
+    match running {
+        Some(list) => format!(
+            "{:?}",
+            list.iter()
+                .map(|p| format!("{} {}", p.pid, p.name))
+                .collect::<Vec<_>>()
+        ),
+        None => "unknown (no job, or it could not be read)".into(),
+    }
+}
+
+/// Ends a session cleanly: the close (if not asked yet), the child's end, the output's end. Only a child that
+/// outlives its close by the session's watch ([`CLOSE_WATCH`], told by [`Event::CloseIgnored`]) is ended forcibly,
+/// and that is said. True when something was forced.
 fn finish(mut l: Live, rec: &Shared) -> bool {
     let mut forced = false;
     let pid = l.session.pid();
@@ -439,16 +466,17 @@ fn finish(mut l: Live, rec: &Shared) -> bool {
     l.wait_until(Duration::from_secs(5), |l| l.exited.is_some());
     if !l.closed {
         let _ = l.session.close();
-        l.wait_until(Duration::from_secs(15), |l| l.closed);
+        l.wait_until(CLOSE_AFTER + Duration::from_secs(5), |l| l.closed);
     }
-    if !l.wait_until(Duration::from_secs(10), |l| l.exited.is_some()) {
-        let left: Vec<String> = l
-            .session
-            .running()
-            .iter()
-            .map(|p| format!("{} {}", p.pid, p.name))
-            .collect();
-        let msg = format!("pid {pid} still runs 10 s after its close ({left:?}): ended FORCIBLY");
+    l.wait_until(CLOSE_WATCH + Duration::from_secs(5), |l| {
+        l.exited.is_some() || l.close_ignored
+    });
+    if l.exited.is_none() {
+        let msg = format!(
+            "pid {pid} still runs {} s after its close (processes {}): ended forcibly (TerminateJobObject, code 1)",
+            CLOSE_WATCH.as_secs(),
+            listed(l.session.running())
+        );
         log::warn!("term.close: {msg}");
         rec.lock().note("n", &msg);
         if let Err(e) = l.session.end_forcibly() {
@@ -461,8 +489,13 @@ fn finish(mut l: Live, rec: &Shared) -> bool {
     let left = l.session.running();
     let ran = l.started.elapsed().as_secs_f64();
     let ended = l.exited.unwrap_or(Ended::Unknown);
-    let after = winlist::visible();
-    let appeared = winlist::appeared(&l.before, &after);
+    let how = if forced {
+        "ended forcibly (TerminateJobObject, code 1)".to_string()
+    } else {
+        format!("{} ({})", ended.words(), ended.kind())
+    };
+    let mut appeared = l.watch.take().map(winlist::Watch::stop).unwrap_or_default();
+    winlist::note_new(&mut appeared, &l.before, &winlist::visible());
     let consoles = appeared
         .iter()
         .filter(|w| winlist::is_console_class(&w.class))
@@ -476,31 +509,35 @@ fn finish(mut l: Live, rec: &Shared) -> bool {
         .collect();
     {
         let mut r = rec.lock();
+        if l.feed_failed {
+            r.note(
+                "n",
+                "the recorder's state failed on a chunk: the rest of the output was discarded",
+            );
+        }
         r.note(
             "x",
             &format!(
-                "ended: pid {pid} {} ({}), ran {ran:.2} s, output ended: {output_done}, processes left in the job: \
+                "ended: pid {pid} {how}, ran {ran:.2} s, output ended: {output_done}, processes left in the job: \
                  {}, forced: {forced}",
-                ended.words(),
-                ended.kind(),
-                left.len()
+                listed(left.clone())
             ),
         );
         r.note(
             "w",
             &format!(
-                "windows that appeared during the session: {} ({consoles} of a console's class) {windows:?}",
+                "windows that appeared before, during (listed every {} ms) or after the session: {} ({consoles} of \
+                 a console's class) {windows:?}",
+                winlist::WATCH_EVERY.as_millis(),
                 appeared.len()
             ),
         );
         r.flush();
     }
     log::info!(
-        "term.exit: pid {pid}, {} ({}), ran {ran:.2} s; output ended {output_done}; {} left in the job; new windows \
+        "term.exit: pid {pid}, {how}, ran {ran:.2} s; output ended {output_done}; {} left in the job; new windows \
          {} ({consoles} console); forced {forced}",
-        ended.words(),
-        ended.kind(),
-        left.len(),
+        left.map_or_else(|| "unknown".to_string(), |v| v.len().to_string()),
         appeared.len()
     );
     if output_done {

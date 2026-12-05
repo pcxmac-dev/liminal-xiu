@@ -70,10 +70,10 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             }
             Ok(v)
         };
-        let cells = |v: Vec<u64>| -> Result<(u16, u16), String> {
+        let cells = |v: Vec<u64>, what: &str| -> Result<(u16, u16), String> {
             match (u16::try_from(v[0]), u16::try_from(v[1])) {
                 (Ok(a), Ok(b)) if a > 0 && b > 0 => Ok((a, b)),
-                _ => Err(fail("a size is 1 to 65535")),
+                _ => Err(fail(&format!("{what} 1 to 65535"))),
             }
         };
         let step = match word {
@@ -81,15 +81,15 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "arg" => Step::Arg(rest.to_string()),
             "cwd" => Step::Cwd(rest.trim().to_string()),
             "size" => {
-                let (c, r) = cells(nums(2)?)?;
+                let (c, r) = cells(nums(2)?, "a size is")?;
                 Step::Size(c, r)
             }
             "resize" => {
-                let (c, r) = cells(nums(2)?)?;
+                let (c, r) = cells(nums(2)?, "a size is")?;
                 Step::Resize(c, r)
             }
             "cursor" => {
-                let (r, c) = cells(nums(2)?)?;
+                let (r, c) = cells(nums(2)?, "a row and a column are")?;
                 Step::Cursor(r, c)
             }
             "flags" => {
@@ -165,7 +165,11 @@ pub fn unescape(text: &str) -> Result<Vec<u8>, String> {
             Some('\\') => out.push(b'\\'),
             Some('x') => {
                 let hex: String = chars.by_ref().take(2).collect();
-                let b = u8::from_str_radix(&hex, 16).map_err(|_| format!("bad \\x{hex}"))?;
+                // exactly two hex digits: `\x7` at a line's end is a mistake, not 0x07
+                let b = (hex.len() == 2 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+                    .then(|| u8::from_str_radix(&hex, 16).ok())
+                    .flatten()
+                    .ok_or(format!("bad \\x{hex}: two hex digits"))?;
                 out.push(b);
             }
             Some('u') => {
@@ -252,5 +256,16 @@ mod tests {
         assert!(
             unescape(r"\xZZ").is_err() && unescape("\\").is_err() && unescape(&no_braces).is_err()
         );
+    }
+
+    /// n11: one hex digit at a line's end is refused, not read as a byte; a cursor's error names a row and column.
+    #[test]
+    fn a_short_hex_escape_is_refused_and_a_cursors_error_says_what_it_is() {
+        assert!(unescape(r"ab\x7").is_err());
+        assert!(unescape(r"\x+1").is_err());
+        let e = parse("cursor 0 1").unwrap_err();
+        assert!(e.contains("a row and a column are 1 to 65535"), "{e}");
+        let e = parse("size 0 1").unwrap_err();
+        assert!(e.contains("a size is 1 to 65535"), "{e}");
     }
 }

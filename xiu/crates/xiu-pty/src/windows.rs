@@ -22,14 +22,16 @@ use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
+use parking_lot::Mutex;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE, HMODULE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
@@ -40,14 +42,16 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-    LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use crate::env::Wide;
 use crate::running::Proc;
 use crate::{Ended, Pty, Size, Spawned};
 
@@ -59,6 +63,42 @@ pub const CREATION_FLAGS: PROCESS_CREATION_FLAGS =
 /// The job's only limit flag (§4.1, step 8): programs that ask to leave the job still can. Never
 /// `KILL_ON_JOB_CLOSE`, so Xiu ending never kills a tab's programs.
 pub const JOB_LIMITS: u32 = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+/// The flags a tab's process is created with, given the limits of the job Xiu itself runs in, if any: when that
+/// job allows it, the child breaks away from it ([`CREATE_BREAKAWAY_FROM_JOB`]), so a launcher's job with
+/// `KILL_ON_JOB_CLOSE` does not end the tab's programs with Xiu; it is then put in the tab's own job as always.
+/// A job that does not allow breaking away would refuse the start, so the flag is never asked of one.
+pub fn creation_flags(parent_job_limits: Option<u32>) -> PROCESS_CREATION_FLAGS {
+    match parent_job_limits {
+        Some(limits) if limits & JOB_OBJECT_LIMIT_BREAKAWAY_OK != 0 => {
+            CREATION_FLAGS | CREATE_BREAKAWAY_FROM_JOB
+        }
+        _ => CREATION_FLAGS,
+    }
+}
+
+/// The limit flags of the job this process runs in, or `None` when it runs in none (or they cannot be read).
+fn own_job_limits() -> Option<u32> {
+    let mut in_job = 0;
+    // SAFETY: this process's own pseudo-handle; a null job asks about any job.
+    if unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) } == 0
+        || in_job == 0
+    {
+        return None;
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a null job is the caller's own; `info` is the structure the class names, its size given.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            &mut info as *mut _ as *mut c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(info.BasicLimitInformation.LimitFlags)
+}
 
 /// `CreatePseudoConsole`'s flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,19 +250,18 @@ impl Drop for Owned {
 }
 
 /// A child in a pseudoconsole: the pseudoconsole, the process and its job.
+///
+/// The pseudoconsole's handle lives under a lock: `ResizePseudoConsole` runs only while it is held and the handle is
+/// still there, and `ClosePseudoConsole` takes the handle out and runs while holding it. `ClosePseudoConsole` frees
+/// the handle's structure, so a resize can never use it during or after the close, whichever thread calls which
+/// (the session also never asks for a close while a resize is in flight). ConPTY's calls may come from any thread.
 pub struct Conpty {
     api: Arc<Api>,
-    hpc: HPCON,
+    hpc: Mutex<Option<HPCON>>,
     process: Owned,
     job: Option<Owned>,
     pid: u32,
-    closed: AtomicBool,
 }
-
-// SAFETY: the pseudoconsole's handle is used by one thread at a time by the session's rules (the writer resizes, the
-// closer closes, once); ConPTY's calls may come from any thread.
-unsafe impl Send for Conpty {}
-unsafe impl Sync for Conpty {}
 
 /// Starts `start` in a new pseudoconsole made by `api`.
 pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
@@ -245,7 +284,7 @@ pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
     // the console holds its own ends now (step 4)
     drop(in_read);
     drop(out_write);
-    match start_process(hpc, start) {
+    match start_process(hpc, start, creation_flags(own_job_limits())) {
         Ok((process, pid, job)) => {
             let mut out_read = out_read;
             let mut in_write = in_write;
@@ -257,16 +296,19 @@ pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
                 writer: Box::new(writer),
                 pty: Arc::new(Conpty {
                     api: api.clone(),
-                    hpc,
+                    hpc: Mutex::new(Some(hpc)),
                     process,
                     job,
                     pid,
-                    closed: AtomicBool::new(false),
                 }),
             })
         }
         Err(e) => {
-            // nothing started in it, so its close cannot meet a starting child (rule 6)
+            // no child runs in it (start_process ended one that never ran), so its close cannot meet a starting
+            // child (rule 6); nobody reads its output, so its pipes go first and the close never waits for a drain
+            // (before Windows 11 24H2 it would)
+            drop(out_read);
+            drop(in_write);
             // SAFETY: the pseudoconsole was made above and is closed once.
             unsafe { (api.close)(hpc) };
             Err(e)
@@ -274,7 +316,11 @@ pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
     }
 }
 
-fn start_process(hpc: HPCON, start: &Start) -> io::Result<(Owned, u32, Option<Owned>)> {
+fn start_process(
+    hpc: HPCON,
+    start: &Start,
+    flags: PROCESS_CREATION_FLAGS,
+) -> io::Result<(Owned, u32, Option<Owned>)> {
     // step 5: the attribute list
     let mut bytes: usize = 0;
     // SAFETY: the first call only asks for the size.
@@ -326,7 +372,7 @@ fn start_process(hpc: HPCON, start: &Start) -> io::Result<(Owned, u32, Option<Ow
                 std::ptr::null(),
                 std::ptr::null(),
                 FALSE,
-                CREATION_FLAGS,
+                flags,
                 env.as_mut_ptr() as *const c_void,
                 cwd.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
                 &si.StartupInfo,
@@ -359,7 +405,12 @@ fn start_process(hpc: HPCON, start: &Start) -> io::Result<(Owned, u32, Option<Ow
         };
         // SAFETY: the thread's handle is valid; it was created suspended.
         if unsafe { ResumeThread(thread.0) } == u32::MAX {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            // the child never ran an instruction of its own: ended here, so no suspended process is left behind in
+            // a job that never ends it
+            // SAFETY: the process's handle is valid.
+            unsafe { TerminateProcess(process.0, 1) };
+            return Err(e);
         }
         Ok((process, pi.dwProcessId, job))
     })();
@@ -407,16 +458,18 @@ impl Pty for Conpty {
     }
 
     fn resize(&self, size: Size) -> io::Result<()> {
-        if self.closed.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        let hpc = self.hpc.lock();
+        let Some(handle) = *hpc else {
+            return Ok(()); // closed: nothing to size
+        };
         let size = size.clamped();
         let coord = COORD {
             X: size.cols as i16,
             Y: size.rows as i16,
         };
-        // SAFETY: the pseudoconsole is open (not yet closed, checked above; the writer is stopped before a close).
-        let hr = unsafe { (self.api.resize)(self.hpc, coord) };
+        // SAFETY: the pseudoconsole is open: its handle is still under the lock held here, which the close takes.
+        let hr = unsafe { (self.api.resize)(handle, coord) };
+        drop(hpc);
         if hr < 0 {
             return Err(io::Error::other(format!(
                 "ResizePseudoConsole failed: 0x{:08X}",
@@ -438,17 +491,16 @@ impl Pty for Conpty {
     }
 
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            // SAFETY: closed once.
-            unsafe { (self.api.close)(self.hpc) };
+        let mut hpc = self.hpc.lock();
+        if let Some(handle) = hpc.take() {
+            // SAFETY: taken out under the lock, so closed once, and never while a resize holds the lock. Before
+            // 24H2 the close can wait for the console to drain; the reader drains without this lock.
+            unsafe { (self.api.close)(handle) };
         }
     }
 
-    fn running(&self) -> Vec<Proc> {
-        let Some(job) = &self.job else {
-            return Vec::new();
-        };
-        job_processes(job.0)
+    fn running(&self) -> Option<Vec<Proc>> {
+        running_in(self.job.as_ref())
     }
 
     fn end_forcibly(&self) -> io::Result<()> {
@@ -464,53 +516,81 @@ impl Pty for Conpty {
 }
 
 impl Drop for Conpty {
+    /// The session closes its pty on its closer thread; a pty dropped open (a session that never started) is
+    /// closed here as a logged fallback, on a thread of its own, so the dropping thread never waits for a drain.
     fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
-            log::warn!("a pseudoconsole was dropped open; closing it now");
-            self.close();
+        if let Some(handle) = self.hpc.get_mut().take() {
+            log::warn!(
+                "term.close: pid {}'s pseudoconsole was dropped open; closed now",
+                self.pid
+            );
+            let close = self.api.close;
+            let closer = std::thread::Builder::new()
+                .name("xiu-pty-closer".into())
+                // SAFETY: the handle was taken out, so it is closed once, here.
+                .spawn(move || unsafe { close(handle) });
+            if closer.is_err() {
+                // SAFETY: as above; the closer thread could not start.
+                unsafe { close(handle) };
+            }
         }
     }
 }
 
-/// The processes in `job`, by name (never their arguments).
-fn job_processes(job: HANDLE) -> Vec<Proc> {
-    const MAX: usize = 512;
-    let words = 2 + MAX; // two u32 counts (one usize together on 64-bit), then the ids
-    let mut buf = vec![0usize; words];
-    // SAFETY: the buffer holds the header and MAX ids, its size given.
-    let ok = unsafe {
-        QueryInformationJobObject(
-            job,
-            JobObjectBasicProcessIdList,
-            buf.as_mut_ptr() as *mut c_void,
-            (buf.len() * std::mem::size_of::<usize>()) as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Vec::new();
-    }
-    let base = buf.as_ptr() as *const u8;
-    // SAFETY: the buffer starts with the structure Windows filled; its ids run on past the one the type declares,
-    // so they are read through the buffer's own pointer.
-    let (n, ids) = unsafe {
-        let list = &*(base as *const JOBOBJECT_BASIC_PROCESS_ID_LIST);
-        let at = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
-        (
-            (list.NumberOfProcessIdsInList as usize).min(MAX),
-            base.add(at) as *const usize,
-        )
-    };
-    (0..n)
-        .map(|i| {
-            // SAFETY: `n` ids follow the header inside the buffer.
-            let pid = unsafe { *ids.add(i) } as u32;
-            Proc {
-                pid,
-                name: process_name(pid).unwrap_or_default(),
+/// What still runs in a tab with this job: `None` when there is no job (the child could not be put in one) or it
+/// cannot be read, so the tab is unknown rather than idle.
+fn running_in(job: Option<&Owned>) -> Option<Vec<Proc>> {
+    job_processes(job?.0, 64)
+}
+
+/// The processes in `job`, by name (never their arguments): the list read with room for `room` ids first, and
+/// again with more room while Windows says there is more (`ERROR_MORE_DATA`).
+fn job_processes(job: HANDLE, mut room: usize) -> Option<Vec<Proc>> {
+    const MOST: usize = 1 << 16;
+    loop {
+        let words = 2 + room; // two u32 counts (one usize together on 64-bit), then the ids
+        let mut buf = vec![0usize; words];
+        // SAFETY: the buffer holds the header and `room` ids, its size given.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * std::mem::size_of::<usize>()) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        let base = buf.as_ptr() as *const u8;
+        // SAFETY: the buffer starts with the structure Windows filled (its counts also when there is more data).
+        let list = unsafe { &*(base as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+        if ok == 0 {
+            // SAFETY: read right after the failed call.
+            let more = unsafe { GetLastError() } == ERROR_MORE_DATA;
+            if more && room < MOST {
+                room = (list.NumberOfAssignedProcesses as usize + 16)
+                    .max(room * 2)
+                    .min(MOST);
+                continue;
             }
-        })
-        .collect()
+            return None;
+        }
+        let n = (list.NumberOfProcessIdsInList as usize).min(room);
+        let at = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+        // SAFETY: the ids run on past the one the type declares, inside the buffer: read through its own pointer.
+        let ids = unsafe { base.add(at) as *const usize };
+        return Some(
+            (0..n)
+                .map(|i| {
+                    // SAFETY: `n` ids follow the header inside the buffer.
+                    let pid = unsafe { *ids.add(i) } as u32;
+                    Proc {
+                        pid,
+                        name: process_name(pid).unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        );
+    }
 }
 
 /// A process's executable's file name, read with the least access there is.
@@ -540,8 +620,9 @@ pub fn default_dll_directories() -> bool {
 }
 
 /// Your account's current environment, built fresh (`CreateEnvironmentBlock` with this process's token, nothing
-/// inherited), so a tab opened days after Xiu started gets today's PATH (§4.3).
-pub fn account_environment() -> io::Result<Vec<(String, String)>> {
+/// inherited), so a tab opened days after Xiu started gets today's PATH (§4.3). Names and values are kept as their
+/// UTF-16 units.
+pub fn account_environment() -> io::Result<Vec<(Wide, Wide)>> {
     use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY};
     use windows_sys::Win32::System::Environment::{
         CreateEnvironmentBlock, DestroyEnvironmentBlock,
@@ -582,7 +663,8 @@ pub fn account_environment() -> io::Result<Vec<(String, String)>> {
     Ok(vars)
 }
 
-/// The system as [`crate::resolve`] asks it: the system folder from `GetSystemDirectoryW`.
+/// The system as [`crate::resolve`] asks it: the system folder from `GetSystemDirectoryW`, Program Files from
+/// `SHGetKnownFolderPath`, and the variables of the environment the child will get (your account's current one).
 pub struct SystemProbe;
 
 impl crate::resolve::Probe for SystemProbe {
@@ -594,7 +676,26 @@ impl crate::resolve::Probe for SystemProbe {
         (n > 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
     }
     fn var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
+        crate::env::lookup(&account_environment().ok()?, name)
+    }
+    fn program_files(&self) -> Option<String> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+        let mut path: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: a known folder's id; Windows allocates the path, freed below whatever the result.
+        let hr = unsafe {
+            SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut path)
+        };
+        let text = (hr >= 0 && !path.is_null()).then(|| {
+            // SAFETY: a NUL-ended string from Windows.
+            unsafe {
+                let n = (0..).take_while(|&i| *path.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(path, n))
+            }
+        });
+        // SAFETY: allocated by SHGetKnownFolderPath (null is allowed).
+        unsafe { CoTaskMemFree(path as *const c_void) };
+        text
     }
     fn is_file(&self, path: &str) -> bool {
         Path::new(path).is_file()
@@ -675,7 +776,63 @@ mod tests {
         );
         for never in [CREATE_NO_WINDOW, DETACHED_PROCESS, CREATE_NEW_CONSOLE] {
             assert_eq!(CREATION_FLAGS & never, 0);
+            for parent in [None, Some(0), Some(JOB_OBJECT_LIMIT_BREAKAWAY_OK)] {
+                assert_eq!(creation_flags(parent) & never, 0);
+            }
         }
+    }
+
+    /// n12: inside a launcher's job that allows it, the child leaves that job (so it does not die with Xiu); a job
+    /// that does not allow it is never asked (the start would be refused).
+    #[test]
+    fn a_tab_breaks_away_from_xius_own_job_only_where_that_job_allows_it() {
+        let kill_and_leave = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        assert_eq!(
+            creation_flags(Some(kill_and_leave)),
+            CREATION_FLAGS | CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(
+            creation_flags(Some(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)),
+            CREATION_FLAGS
+        );
+        assert_eq!(creation_flags(None), CREATION_FLAGS);
+        // reading this process's own job starts nothing
+        let _ = own_job_limits();
+    }
+
+    /// B1: the handle lives under a lock that both the resize and the close hold; no `unsafe impl` claims more.
+    #[test]
+    fn the_pseudoconsoles_handle_is_used_only_under_its_lock() {
+        const SOURCE: &str = include_str!("windows.rs");
+        let code = SOURCE.split("#[cfg(test)]").next().unwrap();
+        assert!(code.contains("    hpc: Mutex<Option<HPCON>>,"));
+        assert!(!code.contains("unsafe impl Sync for Conpty"));
+        assert!(!code.contains("unsafe impl Send for Conpty"));
+        let resize = code.split("fn resize(&self, size: Size)").nth(1).unwrap();
+        let resize = resize.split("fn wait(&self)").next().unwrap();
+        assert!(resize.contains("let hpc = self.hpc.lock();"));
+        let call = resize.find("(self.api.resize)(handle, coord)").unwrap();
+        assert!(call < resize.find("drop(hpc);").unwrap());
+        let close = code.split("    fn close(&self) {").nth(1).unwrap();
+        let close = close.split("fn running(&self)").next().unwrap();
+        assert!(close.contains("let mut hpc = self.hpc.lock();"));
+        assert!(close.contains("if let Some(handle) = hpc.take() {"));
+    }
+
+    /// m2: a tab with no job cannot be told idle: its processes are unknown, not none; an empty job reads as none.
+    #[test]
+    fn a_tab_without_a_job_is_unknown_and_an_empty_job_runs_nothing() {
+        assert_eq!(running_in(None), None);
+        let job = tab_job().unwrap();
+        assert_eq!(running_in(Some(&job)), Some(Vec::new()));
+        assert_eq!(job_processes(job.0, 1), Some(Vec::new()));
+    }
+
+    #[test]
+    fn program_files_is_the_folder_windows_names() {
+        use crate::resolve::Probe;
+        let dir = SystemProbe.program_files().unwrap();
+        assert!(crate::resolve::is_absolute(&dir), "{dir}");
     }
 
     #[test]
@@ -708,10 +865,7 @@ mod tests {
     fn the_accounts_environment_is_read_and_its_block_written_back() {
         // reading the account's environment starts nothing: a token and a block
         let vars = account_environment().unwrap();
-        assert!(
-            vars.iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("SystemRoot"))
-        );
+        assert!(crate::env::lookup(&vars, "SystemRoot").is_some());
         let block = crate::env::windows_block(&crate::env::child_vars(&vars, &Default::default()));
         assert_eq!(block[block.len() - 2..], [0, 0]);
     }
