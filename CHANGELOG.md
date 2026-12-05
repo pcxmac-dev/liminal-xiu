@@ -20,30 +20,66 @@ Nothing changes in the window or the page yet: the new crates are built and test
     `TERM_PROGRAM=liminal-xiu` and its version added, sorted and de-duplicated as Windows compares names, UTF-16 with
     its two NULs.
   - **Program resolution** (§4.1, step 1): cmd (`%ComSpec%` only when it names cmd.exe in the system folder), Windows
-    PowerShell, wsl.exe and OpenSSH from the system folder (`GetSystemDirectoryW`); pwsh from `%ProgramFiles%` or an
-    absolute PATH entry; never from Xiu's own folder or the current one. Command lines quoted by the C runtime's rules.
+    PowerShell, wsl.exe and OpenSSH from the system folder (`GetSystemDirectoryW`); pwsh from the Program Files folder
+    Windows names (`SHGetKnownFolderPath`) or an absolute entry of the PATH the child will get (your account's
+    current environment); never from Xiu's own folder or the current one. Command lines quoted by the C runtime's
+    rules, held to `CommandLineToArgvW` itself in the tests.
   - **§3.2's threads and rules**: a reader (one 64 KiB chunk at a time under the tab's lock, let go fairly), a writer
     (replies only between input items, never inside a paste; a resize ahead of the next write; Ctrl+C behind a paste
-    drops its rest, closes its bracket, then 0x03), a waiter, and a closer that alone calls `ClosePseudoConsole`, only
-    once the session has written or 2 s have passed; the input pipe closed only after it. Queues never block: replies
-    drop and are counted past 64 KiB, input passes an admission rule against 1 MiB (a paste over 1 MiB refused). One
-    wake of the UI pending at a time. Exit codes and NTSTATUS values said in words.
+    drops its rest, finishes its bracket, then 0x03), a waiter, and a closer that calls `ClosePseudoConsole` for a
+    session, only once the session has written or 10 s have passed and never while a resize is in flight; the input
+    pipe closed only after it, and a child that outlives its close by 10 s told (`CloseIgnored`), never ended by Xiu.
+    Queues never block: replies drop and are counted past 64 KiB, input passes an admission rule against 1 MiB (a
+    paste over 1 MiB refused). One wake of the UI pending at a time. Exit codes and NTSTATUS values said in words.
 - **xiu-pty-host** (new, the console program `liminal-xiu-pty`): refuses a terminal (its standard input and output must
   be pipes); the stream itself comes with 0.23.2. Two hidden modes for C1: `--record SCRIPT --out FILE [--conpty
   inbox|DLL]` runs a script's sessions under the tab's real code and records ConPTY's output exactly (JSON lines,
-  every byte) and readably, answering the queries as Xiu will, listing the visible windows by class before and after
-  each session, ending each cleanly; `--pipe-check` checks `wsl.exe --exec /bin/cat` over pipes (every byte value, the
-  round trip, the end of input), built and tested against an in-process echo, not run in this step.
+  every byte) and readably, answering the queries as Xiu will, listing the visible windows by class before, every
+  50 ms during and after each session, naming its own SHA-256 in each header, ending each cleanly; `--pipe-check`
+  checks `wsl.exe --exec /bin/cat` over pipes (every byte value, every ping, the round trip, the end of input), built
+  and tested against an in-process echo, not run in this step. Exit 64 for a bad command line, 65 when standard input
+  or output is not a pipe.
 - **C1** (§16.2, with your yes for Windows PowerShell and cmd, both ConPTYs): 18 recordings of 38 sessions in
   Desktop/planning/logs/2026-12-05/xiu-0.23.0/c1, §4.5's eight questions answered there and in design-4.5.md (the
   proposed rewrite of §4.5). In short: inbox conhost answers the queries itself, repaints its viewport after a resize
   and counts widths per code point; Microsoft's ConPTY 1.25 passes sequences through, leaves resizes to Xiu and needs
-  Xiu's true cursor; `RESIZE_QUIRK` changes nothing; Shift+Enter and Ctrl+Space need win32-input-mode (0.23.7). No
-  console window appeared in any session; every shell ended, two of them (Microsoft's ConPTY closed 0 ms after the
-  start, question 8) only by the job's forced end after 10 s.
-- Tests: 47 in xiu-pty, 18 in xiu-pty-host, none starting a process or opening a window (stand-ins, in-process pipes,
-  fake clocks; each race by its order). The workspace's version is 0.23.0 (Cargo.toml, Cargo.lock's members; the lock's
-  third-party entries unchanged). LICENSE.md names parking_lot and windows-sys's new features.
+  Xiu's true cursor; `RESIZE_QUIRK` changes nothing; Shift+Enter and Ctrl+Space need win32-input-mode (0.23.7). Every
+  shell ended, two of them (Microsoft's ConPTY closed 0 ms after the start, question 8) only by the job's forced end.
+- **C1 again after step 0's review** (the same yes; `c1-rerun/`): the 18 recordings with the fixed recorder (the
+  windows listed during each session, its SHA-256 in each header). No window appeared in any of the 38 sessions
+  (from a recorder with a console; the console-less case waits for the addendum or C5). Closes before any output went
+  wrong 8 of 8 across both runs (inbox 0xC0000142, or a close conhost ignored once; Microsoft's ignored 4 of 4, those
+  shells ended by the job after the watch's 10 s: 3 forced ends in this run); closes after only the host's own bytes
+  ended cleanly 11 of 11. design-4.5.md corrected: inbox resizes reflow screen and scrollback together, the gate's
+  time half is not what C1 supports, the Microsoft recordings are marker sessions.
+- **Step 0's review fixes** (review.md of 2026-12-05):
+  - B1: `ClosePseudoConsole` frees the pseudoconsole, so its handle lives under a lock both the resize and the close
+    hold, and the closer waits for a resize in flight; `Conpty` claims no `Send`/`Sync` of its own.
+  - M1: `Closed` means the pseudoconsole and then the input are closed; the tests that raced wait for the writer's own
+    signal. M2, M3: Ctrl+C in a bracketed paste finishes the unsent rest of its bracket before anything else (no reply
+    inside it, never a broken bracket). M4: a dropped session still closes its pty, and a thread or a closer that
+    cannot start leaves nothing open. M6: the fallback is 10 s and the watch above. M7: the window listing during the
+    session.
+  - m1: a child that never ran is ended if `ResumeThread` fails, and the error paths close nothing on a thread that
+    waits for a drain; m2: "what still runs" is unknown, not empty, when the job cannot be read (ERROR_MORE_DATA
+    retried); m3: the pipe check counts the bytes written and fails a lost ping; m4: the environment stays UTF-16 units
+    end to end (an unpaired surrogate reaches the child unchanged); m5: only the session's threads hold the pty, and
+    the C1 close without the gate is behind the feature `c1`; m6: a panicking state is told (`FeedFailed`) and the
+    output is still drained; m9: the recorder's SHA-256 in each header; m11: pwsh as above.
+  - Nits: `split` reads `""` as Windows does; replies refused after the close are not counted as dropped;
+    `SetDefaultDllDirectories` first in every mode; script escapes need two hex digits; a tab leaves Xiu's own job
+    where that job allows it (`CREATE_BREAKAWAY_FROM_JOB`), so a launcher's `KILL_ON_JOB_CLOSE` never takes it;
+    §15's source pin over both crates' log macros; LICENSE.md's licence families recounted.
+- Tests: 72 in xiu-pty, 27 in xiu-pty-host, none starting a process or opening a window (stand-ins, in-process pipes,
+  fake clocks; races tested by their order). Each fix of the review undone made its test fail (28 tried). In xiu-pty
+  real time is still waited in four places: two checks that nothing happens yet (100 ms and 50 ms, on a still clock),
+  a bounded wait for a close that must not come while a resize is held (500 ms), and the fair lock's hand-off check
+  (10 ms for the other thread to park; 18 of 20 asked). Rule 2's lock is pinned by its source: parking_lot's eventual
+  fairness also hands a lock over without `unlock_fair` once a waiter has waited about 0.5 ms, so the hand-off check
+  alone does not fail when the rule is undone. The pipe check's tests wait in real time too (a 300 ms ping, 5 s for
+  an end of input that never comes).
+  The workspace's version is 0.23.0 (Cargo.toml, Cargo.lock's members; the lock's third-party entries unchanged).
+  LICENSE.md names parking_lot and windows-sys's new features.
 
 ## 0.22.10 (2026-12-04)
 
