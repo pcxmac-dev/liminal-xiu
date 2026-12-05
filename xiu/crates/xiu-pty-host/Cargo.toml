@@ -15,14 +15,15 @@ path = "src/main.rs"
 # inside WSL as well.
 [dependencies]
 xiu-core.workspace = true
-xiu-pty.workspace = true
 log.workspace = true
+
+# 0.23.0's recorder records ConPTY, so it and what it uses are Windows' (the Unix pty comes with 0.23.2); also the
+# checks of whether standard input and output are pipes, the windows listed by class before and after a session, the
+# error mode a close-while-starting probe passes on, and wsl.exe started with no window
+[target.'cfg(windows)'.dependencies]
+xiu-pty.workspace = true
 # the recording shared by the session's reader and the script's runner; in the lock already
 parking_lot = "0.12.5"
-
-# the recorder's checks: whether standard input and output are pipes, the windows listed by class before and after
-# a session, the error mode a close-while-starting probe passes on, and wsl.exe started with no window
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
