@@ -34,10 +34,13 @@ Nothing changes in the window or the page yet: the new crates are built and test
   every byte) and readably, answering the queries as Xiu will, listing the visible windows by class before and after
   each session, ending each cleanly; `--pipe-check` checks `wsl.exe --exec /bin/cat` over pipes (every byte value, the
   round trip, the end of input), built and tested against an in-process echo, not run in this step.
-- **C1** (§16.2, with your yes for Windows PowerShell and cmd, both ConPTYs): 24 recordings in
+- **C1** (§16.2, with your yes for Windows PowerShell and cmd, both ConPTYs): 18 recordings of 38 sessions in
   Desktop/planning/logs/2026-12-05/xiu-0.23.0/c1, §4.5's eight questions answered there and in design-4.5.md (the
-  proposed rewrite of §4.5). No console window appeared in any session; every shell ended, two of them (Microsoft's
-  ConPTY closed 0 ms after the start, question 8) only by the forced end after 10 s.
+  proposed rewrite of §4.5). In short: inbox conhost answers the queries itself, repaints its viewport after a resize
+  and counts widths per code point; Microsoft's ConPTY 1.25 passes sequences through, leaves resizes to Xiu and needs
+  Xiu's true cursor; `RESIZE_QUIRK` changes nothing; Shift+Enter and Ctrl+Space need win32-input-mode (0.23.7). No
+  console window appeared in any session; every shell ended, two of them (Microsoft's ConPTY closed 0 ms after the
+  start, question 8) only by the job's forced end after 10 s.
 - Tests: 47 in xiu-pty, 18 in xiu-pty-host, none starting a process or opening a window (stand-ins, in-process pipes,
   fake clocks; each race by its order). The workspace's version is 0.23.0 (Cargo.toml, Cargo.lock's members; the lock's
   third-party entries unchanged). LICENSE.md names parking_lot and windows-sys's new features.
