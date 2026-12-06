@@ -245,10 +245,15 @@ impl Core {
         self.touch(row);
     }
 
-    /// The cluster table is full: collect what nothing on the screens holds, then try once more; 0 when still full
-    /// (the mark is dropped and counted).
+    /// The cluster table is full: collect what nothing on the screens holds when the gate allows it (review M2), then
+    /// try once more; 0 when still full (the mark is dropped and counted).
     fn full_clusters(&mut self, chars: Vec<char>) -> u32 {
         self.counts.clusters_full += 1;
+        if !self.cluster_gate.open() {
+            self.counts.marks_dropped += 1;
+            return 0;
+        }
+        self.counts.cluster_scans += 1;
         let mut used = vec![false; self.clusters.capacity_index()];
         for g in [&self.primary, &self.alt] {
             for r in g.iter() {
@@ -261,7 +266,9 @@ impl Core {
                 }
             }
         }
-        self.clusters.collect(&used);
+        let freed = self.clusters.collect(&used);
+        self.cluster_gate
+            .scanned(freed >= crate::tables::CLUSTER_BYTES_MAX / 8);
         match self.clusters.add(chars.into_boxed_slice()) {
             Some(i) => CLUSTER_BIT | i,
             None => {
@@ -272,16 +279,18 @@ impl Core {
     }
 
     /// REP: the last printed character again, clamped to the cells left before the region's end plus at most one
-    /// screen of scrolled rows (design §5.2).
+    /// screen of scrolled rows (design §5.2), and to the read's work budget (review M3): 16 cells a byte read plus
+    /// one screen, so a stream of `CSI 65535 b` costs what plain text does. Either clamp is counted.
     pub(crate) fn repeat(&mut self, n: usize) {
         let Some(c) = self.last_char else { return };
         let left =
             (self.bottom.saturating_sub(self.cur.row)) * self.cols + (self.cols - self.cur.col);
-        let max = left + self.rows * self.cols;
+        let max = (left + self.rows * self.cols).min(self.rep_budget);
         if n > max {
             self.counts.rep_clamped += 1;
         }
         let n = n.min(max);
+        self.rep_budget -= n;
         if self.widths.width(c) != 1
             || self.modes.insert
             || self.cur.g[self.cur.gl] == Charset::Graphics
@@ -407,7 +416,18 @@ impl Core {
                 self.grid_mut().row_mut(bottom).reset(cols, blank, damage);
             }
         }
-        self.touch_rows(top, bottom);
+        if into_sb && bottom == self.rows - 1 {
+            // the whole primary screen went up into the scrollback: its rows keep their absolute lines and their
+            // cells, so a selection is kept (§8.2); only the new rows at the bottom are news to it (review M5)
+            self.screen_damage = self.damage;
+            if self.selection.is_some() {
+                for r in self.rows - n..self.rows {
+                    self.selection_touched(r);
+                }
+            }
+        } else {
+            self.touch_rows(top, bottom);
+        }
     }
 
     pub(crate) fn scroll_down(&mut self, n: usize) {
@@ -496,9 +516,12 @@ impl Core {
 
     // ---- erasing, inserting, deleting ----
 
-    /// Erases cells `from..to` of a row (bce), with the wide pairs at the edges.
+    /// Erases cells `from..to` of a row (bce), with the wide pairs at the edges. An erase that reaches the last
+    /// column cuts a never-rewrap row's hidden tail too (review m6).
     pub(crate) fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
-        let to = to.min(self.cols);
+        let cols = self.cols;
+        let to_end = to >= cols;
+        let to = to.min(cols);
         if from >= to {
             return;
         }
@@ -509,13 +532,22 @@ impl Core {
         for c in &mut r.cells[from..to] {
             *c = blank;
         }
+        if to_end {
+            r.cells.truncate(cols);
+        }
         self.touch(row);
     }
 
+    /// A whole row erased is a new row (review m6): its flags (wrap, never-rewrap, Xiu's mark), its first arrival
+    /// (§8.4) and its extras (released once) go with its cells.
     fn erase_row(&mut self, row: usize) {
-        let cols = self.cols;
-        self.erase_cells(row, 0, cols);
-        self.grid_mut().row_mut(row).flags &= !WRAPPED;
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        let r = self.grid_mut().row_mut(row);
+        let idx = std::mem::take(&mut r.extras);
+        r.reset(cols, blank, damage);
+        self.row_extras.release(idx);
+        self.touch(row);
     }
 
     /// EL 0, 1 and 2.
@@ -575,6 +607,14 @@ impl Core {
         self.cur.pending = false;
     }
 
+    /// Clears the pair at `col` only when `col` is its right half: the edit there splits it. A wide character whose
+    /// left half is at `col` moves whole (review M1).
+    fn clear_split_pair_at(&mut self, row: usize, col: usize) {
+        if col < self.cols && self.grid().row(row).cells[col].is_spacer() {
+            self.clear_pair_at(row, col);
+        }
+    }
+
     /// Inserts `n` blanks at `col`, shifting the rest right; what passes the edge is lost.
     pub(crate) fn insert_blanks(&mut self, row: usize, col: usize, n: usize) {
         let cols = self.cols;
@@ -582,7 +622,7 @@ impl Core {
             return;
         }
         let n = n.min(cols - col);
-        self.clear_pair_at(row, col);
+        self.clear_split_pair_at(row, col);
         let blank = self.blank();
         let r = self.grid_mut().row_mut(row);
         r.cells[col..cols].rotate_right(n);
@@ -600,8 +640,11 @@ impl Core {
     pub(crate) fn delete_chars(&mut self, n: usize) {
         let (row, col, cols) = (self.cur.row, self.cur.col, self.cols);
         let n = n.min(cols - col);
+        // the character at the cursor is deleted; the first one kept moves whole unless the deletion splits it
         self.clear_pair_at(row, col);
-        self.clear_pair_at(row, (col + n).min(cols - 1));
+        if col + n < cols {
+            self.clear_split_pair_at(row, col + n);
+        }
         let blank = self.blank();
         let r = self.grid_mut().row_mut(row);
         r.cells[col..cols].rotate_left(n);
@@ -693,6 +736,7 @@ impl Core {
             return;
         }
         if on {
+            self.primary_cur = self.cur;
             self.alt_on = true;
             if clear {
                 self.clear_alt();
@@ -771,6 +815,7 @@ impl Core {
         self.cursor_color = self.cfg.theme.cursor;
         self.cursor_shape = None;
         self.cursor_blink_set = None;
+        self.blink_last = None;
         self.decscusr = 0;
         self.last_char = None;
         self.selection = None;
@@ -823,6 +868,10 @@ impl Core {
             return id;
         }
         self.counts.links_full += 1;
+        if !self.link_gate.open() {
+            return 0;
+        }
+        self.counts.link_scans += 1;
         let mut used = vec![false; self.links.id_bound()];
         for g in [&self.primary, &self.alt] {
             for r in g.iter() {
@@ -843,7 +892,11 @@ impl Core {
                 *u = true;
             }
         }
-        self.links.collect(&used);
+        let before = self.links.bytes();
+        let freed = self.links.collect(&used);
+        let paid = freed >= crate::tables::LINKS_MAX / 8
+            || before - self.links.bytes() >= crate::tables::LINK_BYTES_MAX / 8;
+        self.link_gate.scanned(paid);
         self.links.intern(link).unwrap_or(0)
     }
 }

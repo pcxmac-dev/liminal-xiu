@@ -64,7 +64,7 @@ Since 0.23.1 (the emulator, O7·T10 design §19 step 1) **xiu-term** brings one 
 dependencies, **arrayvec** 0.7.9 (MIT OR Apache-2.0) and **memchr** 2.8.3 (Unlicense OR MIT), were in the lock
 already; xiu-term also names memchr and **unicode-width** 0.2.3 (MIT OR Apache-2.0) directly. vte's optional
 dependencies (`log`, `bitflags`, `cursor-icon`, `serde`) come only with features Xiu does not take, and are not in the
-lock through it. vte is compiled into Xiu once the window or the page uses the emulator (0.23.4 and 0.23.5); its notice
+lock through it. vte is compiled into Xiu once the window and the page lay out its screen (0.23.4); its notice
 then goes into the notices file below with the rest.
 
 **Microsoft's ConPTY package** (`Microsoft.Windows.Console.ConPTY` 1.25.261109001 from nuget.org, `conpty.dll` and

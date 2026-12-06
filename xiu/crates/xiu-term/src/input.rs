@@ -165,6 +165,10 @@ fn named(out: &mut Vec<u8>, k: Named, mods: Mods, m: &InputModes) {
         }
         Named::Backspace => {
             if mods.ctrl {
+                // Ctrl+Alt+Backspace keeps its Alt: ESC first, as xterm sends it (review n6)
+                if mods.alt {
+                    out.push(0x1b);
+                }
                 out.push(0x08);
             } else {
                 if mods.alt {

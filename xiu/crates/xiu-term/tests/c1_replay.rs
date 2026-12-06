@@ -3,8 +3,10 @@
 //! that already shows what it paints.
 //!
 //! The recordings are not in this repository (design §16.1: a recording is added once reviewed and searched for
-//! names, hosts and paths). This test reads them from the folders `XIU_C1_RECORDINGS` names (separated by `;`), and
-//! says it was skipped when the variable is not set. It starts nothing.
+//! names, hosts and paths). This test reads them from the folders `XIU_C1_RECORDINGS` names (separated by `;`). It is
+//! ignored by default, so a run without the recordings never passes it silently (review m8; question 8 (a)): reviews
+//! and landings run it with `--ignored` and the variable set, and it fails when the variable names no recording. It
+//! starts nothing.
 
 use xiu_term::{Config, TabKind, Term};
 
@@ -65,11 +67,10 @@ fn all_lines(t: &Term) -> String {
 }
 
 #[test]
+#[ignore = "needs C1's recordings, which are not in the repository: set XIU_C1_RECORDINGS and pass --ignored"]
 fn inbox_recordings_keep_every_line_through_resizes() {
-    let Ok(dirs) = std::env::var("XIU_C1_RECORDINGS") else {
-        eprintln!("skipped: XIU_C1_RECORDINGS names no folders of C1 recordings");
-        return;
-    };
+    let dirs = std::env::var("XIU_C1_RECORDINGS")
+        .expect("XIU_C1_RECORDINGS names no folders of C1 recordings");
     let mut seen = 0;
     for dir in dirs.split(';').filter(|d| !d.is_empty()) {
         for name in [

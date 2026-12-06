@@ -10,7 +10,7 @@ use crate::cell::{Color, flags};
 use crate::osc::OscSink;
 use crate::tables::Link;
 use crate::term::{
-    Charset, Core, CursorShape, DCS_MAX, Dcs, Event, Shape, TITLE_MAX, TITLE_STACK_MAX,
+    Charset, Core, CursorShape, DCS_MAX, Dcs, Event, MouseMode, Shape, TITLE_MAX, TITLE_STACK_MAX,
 };
 
 /// DA1: a VT220-class terminal with ANSI colour; no sixel claimed.
@@ -252,6 +252,7 @@ impl Perform for Core {
                         _ => Some(CursorShape::Bar),
                     };
                     self.cursor_blink_set = if n == 0 { None } else { Some(n % 2 == 1) };
+                    self.blink_last = self.cursor_blink_set;
                     self.decscusr = n;
                 }
             }
@@ -369,7 +370,8 @@ impl Core {
             5 => {
                 md.reverse = on;
                 self.palette_dirty = true;
-                self.touch_rows(0, self.rows - 1);
+                // every row drawn again, no cell changed: a selection stays (review M5)
+                self.screen_damage = self.damage;
             }
             6 => {
                 md.origin = on;
@@ -381,15 +383,18 @@ impl Core {
                     self.cur.pending = false;
                 }
             }
-            9 => md.x10 = on,
-            12 => md.blink = on,
+            9 => md.set_mouse(MouseMode::X10, on),
+            12 => {
+                md.blink = on;
+                self.blink_last = Some(on);
+            }
             25 => md.cursor_visible = on,
             47 => self.set_alt(on, false),
             66 => md.app_keypad = on,
             67 => md.backspace_bs = on,
-            1000 => md.m1000 = on,
-            1002 => md.m1002 = on,
-            1003 => md.m1003 = on,
+            1000 => md.set_mouse(MouseMode::Press, on),
+            1002 => md.set_mouse(MouseMode::Button, on),
+            1003 => md.set_mouse(MouseMode::Any, on),
             1004 => md.focus = on,
             1006 => md.sgr_mouse = on,
             1007 => md.alt_scroll = on,
@@ -450,7 +455,7 @@ impl Core {
             5 => md.reverse,
             6 => md.origin,
             7 => md.autowrap,
-            9 => md.x10,
+            9 => md.mouse_mode == MouseMode::X10,
             12 => md.blink,
             25 => md.cursor_visible,
             47 | 1047 => self.alt_on,
@@ -458,9 +463,9 @@ impl Core {
             1048 => false,
             66 => md.app_keypad,
             67 => md.backspace_bs,
-            1000 => md.m1000,
-            1002 => md.m1002,
-            1003 => md.m1003,
+            1000 => md.mouse_mode == MouseMode::Press,
+            1002 => md.mouse_mode == MouseMode::Button,
+            1003 => md.mouse_mode == MouseMode::Any,
             1004 => md.focus,
             1006 => md.sgr_mouse,
             1007 => md.alt_scroll,
@@ -730,16 +735,38 @@ impl OscSink for Core {
     }
 }
 
-/// A title without what could reorder or hide the window's own prefix (design §5.10): control characters, bidi
-/// controls, zero-width characters and the line and paragraph separators; at most [`TITLE_MAX`] bytes.
+/// Unicode's `Default_Ignorable_Code_Point` set (DerivedCoreProperties.txt, Unicode 15.1 and 16.0): invisible by
+/// definition. It holds the bidi controls, the zero-width characters, the Hangul fillers, the variation selectors and
+/// the tags (which spell ASCII nobody sees).
+pub fn default_ignorable(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF0..=0xFFF8
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
+}
+
+/// A title without what could reorder or hide the window's own prefix (design §5.10): control characters, every
+/// default-ignorable code point (review m16) and the line and paragraph separators; at most [`TITLE_MAX`] bytes.
 pub fn clean_title(raw: &str) -> String {
     let mut out = String::new();
     for c in raw.chars() {
-        let cp = c as u32;
-        let drop = c.is_control()
-            || matches!(cp, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200E | 0x200F | 0x061C)
-            || matches!(cp, 0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF | 0x180E)
-            || matches!(cp, 0x2028 | 0x2029);
+        let drop = c.is_control() || default_ignorable(c) || matches!(c, '\u{2028}' | '\u{2029}');
         if drop {
             continue;
         }
@@ -749,6 +776,27 @@ pub fn clean_title(raw: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// A program's clipboard text without C0 and C1 controls but TAB and LF (a CR before LF goes, a lone CR becomes LF), so
+/// a paste elsewhere cannot run what it hid (review m14). Answers the text and how many controls went.
+pub fn clipboard_clean(raw: &str) -> (String, usize) {
+    let mut out = String::with_capacity(raw.len());
+    let mut removed = 0;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' | '\n' => out.push(c),
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    out.push('\n');
+                }
+            }
+            c if c.is_control() => removed += 1,
+            c => out.push(c),
+        }
+    }
+    (out, removed)
 }
 
 /// A colour spec as xterm reads it: `rgb:r/g/b` (1 to 4 hex digits each) or `#rgb`, `#rrggbb`, `#rrrgggbbb`,
@@ -826,9 +874,10 @@ impl Core {
             Some(i) => (&data[..i], &data[i + 1..]),
             None => (data, &data[data.len()..]),
         };
+        // ASCII digits only, as the OSC reader reads it (`+52` is no number; review n4)
         let num: Option<u32> = std::str::from_utf8(num)
             .ok()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|s| s.parse().ok());
         let end: &[u8] = if bel { b"\x07" } else { b"\x1b\\" };
         let nparams = data.split(|&b| b == b';').count().min(255) as u8;
@@ -853,9 +902,14 @@ impl Core {
             4 => self.osc_palette(rest, end),
             104 => self.osc_palette_reset(rest),
             10..=12 => self.osc_dynamic(num, rest, end),
-            110 => self.fg = self.cfg.theme.fg,
-            111 => self.bg = self.cfg.theme.bg,
-            112 => self.cursor_color = self.cfg.theme.cursor,
+            110..=112 => {
+                match num {
+                    110 => self.fg = self.cfg.theme.fg,
+                    111 => self.bg = self.cfg.theme.bg,
+                    _ => self.cursor_color = self.cfg.theme.cursor,
+                }
+                self.palette_dirty = true;
+            }
             7 => {
                 let f = String::from_utf8_lossy(rest).into_owned();
                 self.folder = Some(f.clone());
@@ -984,9 +1038,10 @@ impl Core {
             return;
         }
         if let Some(bytes) = base64_decode(data) {
-            self.event(Event::Clipboard(
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ));
+            let text = String::from_utf8_lossy(&bytes);
+            let (text, removed) = clipboard_clean(&text);
+            self.counts.clipboard_controls_removed += removed as u64;
+            self.event(Event::Clipboard(text));
         }
     }
 }

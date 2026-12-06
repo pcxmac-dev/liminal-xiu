@@ -15,14 +15,21 @@ pub enum LinkAction {
     Refuse(&'static str),
 }
 
+/// Characters RFC 3986 never allows in an address (review m13).
+const NEVER_IN_URI: &[char] = &['<', '>', '"', '`', '{', '}', '|', '\\', '^'];
+
 /// The rule for `uri`. `wsl` when the tab is a WSL tab: a path under `/mnt/<drive>/` is translated to Windows', any
-/// other is refused.
-pub fn judge(uri: &str, wsl: bool) -> LinkAction {
+/// other is refused. `this_host` is this machine's name, as the caller knows it (`judge` does no I/O): a `file:` link
+/// naming any other host is refused (review M7).
+pub fn judge(uri: &str, wsl: bool, this_host: &str) -> LinkAction {
     if uri.len() > URI_MAX {
         return LinkAction::Refuse("the address is longer than 2 KiB");
     }
     if uri.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return LinkAction::Refuse("the address holds control characters or spaces");
+    }
+    if uri.contains(NEVER_IN_URI) {
+        return LinkAction::Refuse("the address holds characters no address may hold");
     }
     let Some((scheme, rest)) = uri.split_once(':') else {
         return LinkAction::Refuse("the address names no scheme");
@@ -33,7 +40,10 @@ pub fn judge(uri: &str, wsl: bool) -> LinkAction {
                 return LinkAction::Refuse("the address is not absolute");
             };
             let host = after.split(['/', '?', '#']).next().unwrap_or("");
-            let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+            if host.contains('@') {
+                // `https://bank.example@evil.example/` opens evil.example (review m13)
+                return LinkAction::Refuse("the address names a user before its host");
+            }
             let name = host.split(':').next().unwrap_or("");
             if name.is_empty() {
                 return LinkAction::Refuse("the address has no host");
@@ -41,14 +51,36 @@ pub fn judge(uri: &str, wsl: bool) -> LinkAction {
             LinkAction::Open(uri.to_string())
         }
         "file" => {
-            // file:///path or file://host/path; the host is not this machine's business here
-            let path = rest.strip_prefix("//").map_or(rest, |r| match r.find('/') {
-                Some(i) => &r[i..],
-                None => "",
-            });
+            // file:///path, or file://host/path when the host is this machine (`ls --hyperlink` writes its name)
+            let (host, path) = match rest.strip_prefix("//") {
+                Some(r) => match r.find('/') {
+                    Some(i) => (&r[..i], &r[i..]),
+                    None => (r, ""),
+                },
+                None => ("", rest),
+            };
+            if !(host.is_empty()
+                || host.eq_ignore_ascii_case("localhost")
+                || (!this_host.is_empty() && host.eq_ignore_ascii_case(this_host)))
+            {
+                return LinkAction::Refuse("the file link names another machine");
+            }
             let path = percent_decode(path);
             if path.is_empty() {
                 return LinkAction::Refuse("the file link names no path");
+            }
+            if path.chars().any(|c| c.is_control()) {
+                return LinkAction::Refuse("the file link's path holds control characters");
+            }
+            // two separators begin a UNC path (`\\host\share`, `\\?\`, `\\.\`): showing it connects to that
+            // host and, on Windows, offers it the account's credentials (review M7)
+            let sep = |b: &u8| *b == b'/' || *b == b'\\';
+            if path
+                .as_bytes()
+                .get(..2)
+                .is_some_and(|two| two.iter().all(sep))
+            {
+                return LinkAction::Refuse("the file link names another machine");
             }
             if wsl {
                 let p = path.strip_prefix("/mnt/");
@@ -106,10 +138,10 @@ mod tests {
     #[test]
     fn only_http_and_https_open() {
         assert_eq!(
-            judge("https://example.com/a?b#c", false),
+            judge("https://example.com/a?b#c", false, ""),
             LinkAction::Open("https://example.com/a?b#c".into())
         );
-        assert!(matches!(judge("HTTP://h", false), LinkAction::Open(_)));
+        assert!(matches!(judge("HTTP://h", false, ""), LinkAction::Open(_)));
         for bad in [
             "javascript:alert(1)",
             "data:text/html,x",
@@ -122,29 +154,94 @@ mod tests {
             "https://h/\u{7}",
             "noscheme",
         ] {
-            assert!(matches!(judge(bad, false), LinkAction::Refuse(_)), "{bad}");
+            assert!(
+                matches!(judge(bad, false, ""), LinkAction::Refuse(_)),
+                "{bad}"
+            );
         }
         let long = format!("https://h/{}", "a".repeat(URI_MAX));
-        assert!(matches!(judge(&long, false), LinkAction::Refuse(_)));
+        assert!(matches!(judge(&long, false, ""), LinkAction::Refuse(_)));
     }
 
     #[test]
     fn file_links_reveal_never_open() {
         assert_eq!(
-            judge("file:///tmp/a%20b.exe", false),
+            judge("file:///tmp/a%20b.exe", false, ""),
             LinkAction::Reveal("/tmp/a b.exe".into())
         );
         assert_eq!(
-            judge("file://host/home/u/x", false),
+            judge("file://host/home/u/x", false, "HOST"),
             LinkAction::Reveal("/home/u/x".into())
         );
         assert_eq!(
-            judge("file:///mnt/c/Users/x.lnk", true),
+            judge("file://localhost/home/u/x", false, ""),
+            LinkAction::Reveal("/home/u/x".into())
+        );
+        assert_eq!(judge("file:///", false, ""), LinkAction::Reveal("/".into()));
+        assert_eq!(
+            judge("file:///mnt/c/Users/x.lnk", true, ""),
             LinkAction::Reveal("C:\\Users\\x.lnk".into())
         );
         assert!(matches!(
-            judge("file:///home/u/x", true),
+            judge("file:///home/u/x", true, ""),
             LinkAction::Refuse(_)
+        ));
+    }
+
+    /// Review M7: a `file:` link never reaches another machine, by its host or by a UNC path, however written.
+    #[test]
+    fn file_links_never_reach_another_machine() {
+        for uri in [
+            "file:////evil.example/share/x",
+            "file:///%5C%5Cevil.example%5Cshare%5Cx",
+            "file:///%2F%2Fevil.example/share/x",
+            "file:///%5C/evil.example/share/x",
+            "file://evil.example/share/x",
+            "file://evil.example",
+        ] {
+            assert!(
+                matches!(judge(uri, false, "this-pc"), LinkAction::Refuse(_)),
+                "{uri}: {:?}",
+                judge(uri, false, "this-pc")
+            );
+        }
+        assert_eq!(
+            judge("file://this-pc/home/x", false, "this-pc"),
+            LinkAction::Reveal("/home/x".into())
+        );
+        // the path is checked again after decoding
+        assert!(matches!(
+            judge("file:///tmp/a%0Ab", false, ""),
+            LinkAction::Refuse(_)
+        ));
+        assert!(matches!(
+            judge("file:///tmp/a%00b", false, ""),
+            LinkAction::Refuse(_)
+        ));
+    }
+
+    /// Review m13: no user before the host, and none of the characters RFC 3986 never allows.
+    #[test]
+    fn addresses_with_a_user_or_forbidden_characters_are_refused() {
+        for bad in [
+            "https://bank.example@evil.example/",
+            "https://u:p@h/",
+            "https://h/<script>",
+            "https://h/a\"b",
+            "https://h/a`b",
+            "https://h/{x}",
+            "https://h/a|b",
+            "https://h/a\\b",
+            "https://h/a^b",
+        ] {
+            assert!(
+                matches!(judge(bad, false, ""), LinkAction::Refuse(_)),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            judge("https://h/a?b=c&d=%7Ce#f", false, ""),
+            LinkAction::Open(_)
         ));
     }
 }

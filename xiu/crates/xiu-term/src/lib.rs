@@ -27,11 +27,17 @@ pub mod width;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_review;
 
-pub use dispatch::{DA1, DA2, base64_decode, clean_title, format_color, parse_color};
+pub use dispatch::{
+    DA1, DA2, base64_decode, clean_title, clipboard_clean, default_ignorable, format_color,
+    parse_color,
+};
 pub use term::{
-    Charset, Config, Counts, Cursor, CursorShape, EVENTS_MAX, Event, MAX_COLS, MAX_ROWS, MIN_COLS,
-    MIN_ROWS, Modes, MouseMode, REPLIES_MAX, Saved, Shape, TabKind, Term, Theme, palette,
+    Charset, Config, Counts, Cursor, CursorShape, EVENTS_BYTES_MAX, EVENTS_MAX, Event, MAX_COLS,
+    MAX_ROWS, MIN_COLS, MIN_ROWS, Modes, MouseMode, REP_CELLS_PER_BYTE, REPLIES_MAX, Saved, Shape,
+    TabKind, Term, Theme, palette,
 };
 
 impl Term {

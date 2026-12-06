@@ -175,9 +175,50 @@ fn main() {
     let mut t = term();
     t.advance(&rep);
     println!(
-        "1 MiB of CSI 65535 b:       {:8.1} ms     (REP clamped {} times)",
+        "1 MiB of CSI 65535 b:       {:8.1} ms     (REP clamped {} times; one read)",
         ms(start),
         t.counts().rep_clamped
+    );
+    // review M3's worst case: every REP from the top-left corner, in 64 KiB reads
+    let rep = repeat_to("\x1b[Hx\x1b[65535b", 1 << 20);
+    let start = Instant::now();
+    let mut t = term();
+    for chunk in rep.chunks(64 << 10) {
+        t.advance(chunk);
+    }
+    println!(
+        "1 MiB of CSI H x CSI 65535 b: {:6.1} ms     (64 KiB reads; review M3: <= 100)",
+        ms(start)
+    );
+    // review M2: a cluster table full of live clusters, then marks that each need a new one
+    let mut t = term();
+    t.advance(
+        format!("e{}", "\u{301}".repeat(15))
+            .repeat(COLS * 56)
+            .as_bytes(),
+    );
+    let marks = format!("\x1b[62;1Ha{}", "\u{301}".repeat(20_000));
+    let (scans, start) = (t.counts().cluster_scans, Instant::now());
+    t.advance(marks.as_bytes());
+    println!(
+        "marks, cluster table full:  {:8.1} ms/MiB ({} scans for 20,000 marks)",
+        ms(start) * (1 << 20) as f64 / marks.len() as f64,
+        t.counts().cluster_scans - scans
+    );
+    let mut t = term();
+    let fill: String = (0..xiu_term::tables::LINKS_MAX)
+        .map(|i| format!("\x1b]8;;https://h/{i}\x07x"))
+        .collect();
+    t.advance(fill.as_bytes());
+    let links: String = (0..20_000)
+        .map(|i| format!("\x1b]8;;https://n/{i}\x07"))
+        .collect();
+    let (scans, start) = (t.counts().link_scans, Instant::now());
+    t.advance(links.as_bytes());
+    println!(
+        "OSC 8, link table full:     {:8.1} ms/MiB ({} scans for 20,000 links)",
+        ms(start) * (1 << 20) as f64 / links.len() as f64,
+        t.counts().link_scans - scans
     );
     // memory per tab: the two screens' cells, then a full scrollback's bytes
     let t = term();

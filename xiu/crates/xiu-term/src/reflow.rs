@@ -41,21 +41,29 @@ impl Core {
             return;
         }
         self.selection = None;
-        // the primary screen's cursor: the saved one while the alternate screen is shown (1049 saved it)
+        // the primary screen's cursor: while the alternate screen is shown, the one it had when the screens switched
+        // (47 and 1047 save nothing, so not DECSC's; review m3)
         let anchor = if self.alt_on {
-            self.saved[0].cursor
+            self.primary_cur
         } else {
             self.cur
         };
+        // 1049 saved that same cursor: it follows the rewrap too
+        let saved_is_anchor = self.alt_on && self.saved[0].cursor == self.primary_cur;
         let (r, c, p) = if cols == self.cols {
             self.resize_height(rows, anchor.row, anchor.col, anchor.pending)
         } else {
             self.rewrap(cols, rows, anchor.row, anchor.col, anchor.pending)
         };
+        // a guard: the primary cursor on the screen whatever the rewrap answered (review B1)
+        let (r, c) = (r.min(rows - 1), c.min(cols - 1));
         if self.alt_on {
-            self.saved[0].cursor.row = r;
-            self.saved[0].cursor.col = c;
-            self.saved[0].cursor.pending = p;
+            self.primary_cur.row = r;
+            self.primary_cur.col = c;
+            self.primary_cur.pending = p;
+            if saved_is_anchor {
+                self.saved[0].cursor = self.primary_cur;
+            }
         } else {
             self.cur.row = r;
             self.cur.col = c;
@@ -124,8 +132,9 @@ impl Core {
                 all.pop();
                 excess -= 1;
             }
-            // then the top rows into the scrollback
-            for r in all.drain(..excess) {
+            // then the top rows into the scrollback, down to the cursor's row and never that row itself (review B1)
+            let up = excess.min(row);
+            for r in all.drain(..up) {
                 let sb = {
                     let t = Tables {
                         clusters: &mut self.clusters,
@@ -137,7 +146,12 @@ impl Core {
                 let gone = self.sb.push(sb, &mut self.row_extras);
                 self.counts.scrollback_evicted += gone as u64;
             }
-            row -= excess;
+            row -= up;
+            // what is still over lies below the cursor: let it go (the shell redraws it), its extras once (1.3)
+            while all.len() > rows {
+                let r = all.pop().unwrap();
+                self.row_extras.release(r.extras);
+            }
         } else {
             let mut more = rows - all.len();
             if self.cfg.kind == TabKind::Program {

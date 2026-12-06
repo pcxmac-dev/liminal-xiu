@@ -11,8 +11,9 @@ pub const CLUSTER_MAX: usize = 16;
 /// At most this many clusters per tab, and this many bytes.
 pub const CLUSTERS_MAX: usize = 65_536;
 pub const CLUSTER_BYTES_MAX: usize = 1 << 20;
-/// At most this many links per tab.
+/// At most this many links per tab, and this many bytes of their addresses and ids (review M4).
 pub const LINKS_MAX: usize = 4096;
+pub const LINK_BYTES_MAX: usize = 1 << 20;
 /// The cells' extras: a u16 index, 0 for none.
 pub const EXTRAS_MAX: usize = u16::MAX as usize;
 
@@ -93,8 +94,9 @@ impl Clusters {
         self.len() == 0
     }
 
-    /// Frees every cluster `used` does not hold.
-    pub fn collect(&mut self, used: &[bool]) {
+    /// Frees every cluster `used` does not hold; answers the bytes freed.
+    pub fn collect(&mut self, used: &[bool]) -> usize {
+        let before = self.bytes;
         for i in 0..self.slots.items.len() {
             if self.slots.items[i].is_some()
                 && !used.get(i).copied().unwrap_or(false)
@@ -103,6 +105,7 @@ impl Clusters {
                 self.bytes -= 16 + b.len() * 4;
             }
         }
+        before - self.bytes
     }
 
     pub fn capacity_index(&self) -> usize {
@@ -121,11 +124,19 @@ pub struct Link {
     pub uri: Arc<str>,
 }
 
+impl Link {
+    /// The bytes its strings hold, for the caps.
+    pub fn bytes(&self) -> usize {
+        self.uri.len() + self.id.as_ref().map_or(0, |i| i.len())
+    }
+}
+
 /// The tab's links, at most [`LINKS_MAX`]. Index 0 is "no link"; the id a cell holds is the slot plus one.
 #[derive(Debug, Default)]
 pub struct Links {
     slots: Slots<Link>,
     by: HashMap<Link, u16>,
+    bytes: usize,
 }
 
 impl Links {
@@ -138,9 +149,10 @@ impl Links {
         if let Some(&id) = self.by.get(&link) {
             return Some(id);
         }
-        if self.slots.live() >= LINKS_MAX {
+        if self.slots.live() >= LINKS_MAX || self.bytes + link.bytes() > LINK_BYTES_MAX {
             return None;
         }
+        self.bytes += link.bytes();
         let id = self.slots.insert(link.clone()) as u16 + 1;
         self.by.insert(link, id);
         Some(id)
@@ -154,16 +166,26 @@ impl Links {
         self.len() == 0
     }
 
-    pub fn collect(&mut self, used: &[bool]) {
+    /// The bytes its links' strings hold.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Frees every link `used` does not hold; answers how many went.
+    pub fn collect(&mut self, used: &[bool]) -> usize {
+        let mut freed = 0;
         for i in 0..self.slots.items.len() {
             let id = i + 1;
             if self.slots.items[i].is_some()
                 && !used.get(id).copied().unwrap_or(false)
                 && let Some(l) = self.slots.remove(i as u32)
             {
+                self.bytes -= l.bytes();
                 self.by.remove(&l);
+                freed += 1;
             }
         }
+        freed
     }
 
     pub fn id_bound(&self) -> usize {

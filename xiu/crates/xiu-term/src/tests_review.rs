@@ -1,0 +1,623 @@
+//! The review of step 1's findings (planning logs, 2026-12-05, xiu-0.23.1 review.md), each as a test that fails with
+//! its fix undone: B1, M1 to M6 and M8 here (M7 and m13 in `links.rs`), and the minors fixed with them (m1, m2, m3,
+//! m6, m11, m14, m16, n4, n6). Most began as the review's probes P1 to P15. None starts anything.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::grid::{NEVER_REWRAP, XIU_WROTE};
+use crate::input::{Key, KeyInput, Mods, Named, encode_key};
+use crate::select::{NoSubst, Point, RunSubst, SelKind};
+use crate::tables::{LINK_BYTES_MAX, Link, Links, RowExtra};
+use crate::testing::Rng;
+use crate::{Config, Event, MouseMode, TabKind, Term};
+
+fn term(cols: usize, rows: usize) -> Term {
+    of(TabKind::Program, cols, rows)
+}
+
+fn of(kind: TabKind, cols: usize, rows: usize) -> Term {
+    Term::new(Config {
+        cols,
+        rows,
+        kind,
+        ..Default::default()
+    })
+}
+
+fn feed(t: &mut Term, s: &str) {
+    t.advance(s.as_bytes());
+}
+
+fn line(t: &Term, r: usize) -> String {
+    t.screen_lines()[r].clone()
+}
+
+fn everything(t: &Term) -> String {
+    let mut s = t.scrollback_lines().join("\n");
+    s.push('\n');
+    s.push_str(&t.screen_lines().join("\n"));
+    s
+}
+
+// ---- B1: a shorter screen with the cursor above rows that must go ----
+
+/// P1: the rows above the cursor go into the scrollback, never the cursor's own; what is still over goes from below
+/// it. The cursor stays on the screen, and its row is kept.
+#[test]
+fn b1_shorter_with_the_cursor_near_the_top() {
+    for kind in [TabKind::Program, TabKind::ConptyInbox] {
+        for cursor_row in [1usize, 3] {
+            let mut t = of(kind, 20, 10);
+            let text: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+            feed(&mut t, &text.join("\r\n"));
+            feed(&mut t, &format!("\x1b[{cursor_row};1H"));
+            t.resize(20, 5);
+            feed(&mut t, "X");
+            assert!(t.cursor().row < t.rows(), "{kind:?}");
+            assert_eq!(
+                t.cursor().row,
+                0,
+                "{kind:?}: the cursor's row is the screen's top"
+            );
+            let all = everything(&t);
+            assert!(
+                all.contains(&format!("X{}", cursor_row - 1)),
+                "{kind:?}: the cursor's row lost: {all:?}"
+            );
+            // the rows above it are in the scrollback, in order
+            for i in 0..cursor_row - 1 {
+                assert_eq!(t.scrollback_lines()[i], format!("l{i}"), "{kind:?}");
+            }
+        }
+    }
+}
+
+/// B1: the rows let go below the cursor release their extras exactly once (objects' design §15, 1.3).
+#[test]
+fn b1_rows_let_go_below_the_cursor_release_their_extras_once() {
+    let mut t = term(10, 6);
+    feed(&mut t, "a\r\nb\r\nc\r\nd\r\ne\r\nf\x1b[1;1H");
+    let idx: Vec<u32> = (0..6)
+        .map(|r| {
+            t.set_row_extra(
+                r,
+                RowExtra {
+                    data: vec![r as u32],
+                },
+            )
+        })
+        .collect();
+    t.resize(10, 2);
+    // the cursor's row stays on top, the next one with it; rows 2 to 5 went, their extras with them
+    assert_eq!(t.screen_lines(), vec!["a", "b"]);
+    assert_eq!(t.row(0).extras, idx[0]);
+    assert_eq!(t.row_extras().released, 4);
+    assert_eq!(t.row_extras().live(), 2);
+}
+
+/// P12, the height-only property: random cursor rows with content below them, any number of shorter and taller
+/// screens. Nothing panics, the cursor stays on the screen, and every line above and on the cursor's row is kept.
+#[test]
+fn b1_random_heights_keep_the_cursor_and_the_lines_above_it() {
+    let mut rng = Rng(0x0231_0231_BEEF);
+    for round in 0..300 {
+        let kind = if round % 2 == 0 {
+            TabKind::Program
+        } else {
+            TabKind::ConptyInbox
+        };
+        let (cols, r0) = (12 + rng.below(30) as usize, 3 + rng.below(20) as usize);
+        let mut t = of(kind, cols, r0);
+        let n = r0 + rng.below(10) as usize;
+        let words: Vec<String> = (0..n).map(|i| format!("w{round}x{i}")).collect();
+        feed(&mut t, &words.join("\r\n"));
+        let cr = rng.below(r0 as u64) as usize;
+        feed(&mut t, &format!("\x1b[{};1H", cr + 1));
+        // the words at and above the cursor's row: those a resize must keep
+        let mut above = t.scrollback_lines();
+        above.extend(t.screen_lines().into_iter().take(cr + 1));
+        for _ in 0..4 {
+            let rows = 1 + rng.below(30) as usize;
+            t.resize(cols, rows);
+            assert!(
+                t.cursor().row < t.rows(),
+                "round {round} ({kind:?}): cursor off the screen"
+            );
+        }
+        let all = everything(&t);
+        for w in above.iter().filter(|w| !w.is_empty()) {
+            assert!(
+                all.contains(w.as_str()),
+                "round {round} ({kind:?}): {w} lost"
+            );
+        }
+    }
+}
+
+// ---- M1: ICH, DCH and insert mode move a wide character whole ----
+
+#[test]
+fn m1_dch_ich_and_insert_mode_move_a_wide_character_whole() {
+    let cases = [
+        // P2 to P4
+        ("ab修cd\r\x1b[2P", "修cd"),
+        ("ab修cd\x1b[1;3H\x1b[@", "ab 修cd"),
+        ("ab修cd\x1b[1;3H\x1b[4hX\x1b[4l", "abX修cd"),
+        // the same with the wide character at the right edge
+        ("abcdefgh修\x1b[1;7H\x1b[2P", "abcdef修"),
+        ("abcdefg修\x1b[1;8H\x1b[@", "abcdefg 修"),
+        ("abcdefg修\x1b[1;8H\x1b[4hX\x1b[4l", "abcdefgX修"),
+    ];
+    for (s, want) in cases {
+        let mut t = term(10, 2);
+        feed(&mut t, s);
+        assert_eq!(line(&t, 0), want, "{s:?}");
+    }
+    // an edit that splits the pair still clears it: DCH from its right half, ICH at its right half
+    let mut t = term(10, 2);
+    feed(&mut t, "ab修cd\x1b[1;4H\x1b[P");
+    assert_eq!(line(&t, 0), "ab cd");
+    let mut t = term(10, 2);
+    feed(&mut t, "ab修cd\x1b[1;4H\x1b[@");
+    assert_eq!(line(&t, 0), "ab   cd");
+}
+
+// ---- M2: a full table of live entries costs at most a scan per 8 KiB ----
+
+#[test]
+fn m2_a_full_cluster_table_is_scanned_at_most_once_per_8_kib() {
+    let mut t = term(240, 67);
+    // 13,440 cells of 16 code points each: more live clusters than the table holds
+    let cell = format!("e{}", "\u{301}".repeat(15));
+    feed(&mut t, &cell.repeat(240 * 56));
+    assert!(t.counts().clusters_full > 0);
+    let scans = t.counts().cluster_scans;
+    // 2,000 new clusters on fresh cells, 6,000 bytes: the table is still full of live ones
+    feed(&mut t, &format!("\x1b[58;1H{}", "a\u{301}".repeat(2000)));
+    assert!(
+        t.counts().cluster_scans - scans <= 1,
+        "{} scans for 6,000 bytes",
+        t.counts().cluster_scans - scans
+    );
+    // and 8 KiB later a scan may run again
+    let scans = t.counts().cluster_scans;
+    feed(&mut t, &" ".repeat(8 << 10));
+    feed(&mut t, "\x1b[64;1Ha\u{301}");
+    assert_eq!(t.counts().cluster_scans - scans, 1);
+}
+
+/// M2: a full table of entries nothing holds is still collected at once, and the marks are kept.
+#[test]
+fn m2_a_full_table_of_dead_clusters_is_collected_at_once() {
+    let mut t = term(40, 4);
+    let mut dropped = 0;
+    for round in 0..100 {
+        // 160 cells of distinct clusters, then erased: dead entries pile up until the table is full
+        let mut s = String::from("\x1b[H\x1b[2J");
+        for k in 0..160u32 {
+            s.push(char::from_u32(0x4E00 + round * 160 + k).unwrap_or('x'));
+            s.push_str(&"\u{301}".repeat(14));
+        }
+        feed(&mut t, &s);
+        dropped = t.counts().marks_dropped;
+    }
+    assert!(t.counts().clusters_full > 0, "the table filled");
+    assert_eq!(dropped, 0, "no mark dropped while dead entries could go");
+}
+
+#[test]
+fn m2_a_full_link_table_is_scanned_at_most_once_per_8_kib() {
+    let mut t = term(240, 67);
+    let mut fill = String::new();
+    for i in 0..crate::tables::LINKS_MAX {
+        fill.push_str(&format!("\x1b]8;;https://h/{i}\x07x"));
+    }
+    fill.push_str("\x1b]8;;\x07");
+    feed(&mut t, &fill);
+    let scans = t.counts().link_scans;
+    let mut more = String::new();
+    for i in 0..300 {
+        more.push_str(&format!("\x1b]8;;https://n/{i}\x07"));
+    }
+    assert!(more.len() < 8 << 10);
+    feed(&mut t, &more);
+    assert!(t.counts().link_scans - scans <= 1);
+    assert!(t.counts().links_full > 0);
+}
+
+// ---- M3: REP's work budget ----
+
+/// 16 cells a byte read plus one screen, per read: past it a REP writes nothing more, and the clamp is counted.
+#[test]
+fn m3_rep_has_a_work_budget_per_read() {
+    // within one read: 200 × 13 bytes ask for about 200 screens; the budget is one screen and 41,600 cells
+    let mut t = term(80, 24);
+    let flood = "\x1b[Hx\x1b[65535b".repeat(200);
+    feed(&mut t, &format!("{flood}\x1b[2J\x1b[Hy\x1b[5b"));
+    assert_eq!(
+        line(&t, 0),
+        "y",
+        "the budget is spent: the last REP wrote nothing"
+    );
+    assert!(t.counts().rep_clamped >= 200);
+    // a new read brings a new budget: the same REP writes in full
+    feed(&mut t, "\x1b[2J\x1b[Hy\x1b[5b");
+    assert_eq!(line(&t, 0), "yyyyyy");
+    // a program's REP to fill lines is never clamped: 24 lines of 79 repeats in one read
+    let mut t = term(80, 24);
+    let fill: String = (1..=24).map(|r| format!("\x1b[{r};1H-\x1b[79b")).collect();
+    feed(&mut t, &fill);
+    assert_eq!(t.counts().rep_clamped, 0);
+    assert!((0..24).all(|r| line(&t, r) == "-".repeat(80)));
+}
+
+// ---- M4: the scrollback's cap counts link addresses ----
+
+/// P6: each row's links' addresses count in its bytes, so the cap holds what the scrollback really keeps.
+#[test]
+fn m4_scrollback_bytes_count_link_addresses() {
+    let cap = 256 << 10;
+    let mut t = Term::new(Config {
+        cols: 80,
+        rows: 4,
+        scrollback_bytes: cap,
+        ..Default::default()
+    });
+    let long = "a".repeat(3800);
+    for row in 0..120 {
+        let mut s = String::new();
+        for k in 0..40 {
+            s.push_str(&format!("\x1b]8;;https://h/{row}/{k}/{long}\x1b\\x"));
+        }
+        s.push_str("\x1b]8;;\x1b\\\r\n");
+        feed(&mut t, &s);
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut held = 0usize;
+    for r in t.scrollback().iter() {
+        for run in r.runs.iter() {
+            if let Some(l) = &run.link
+                && seen.insert(Arc::as_ptr(&l.uri) as *const u8 as usize)
+            {
+                held += l.uri.len();
+            }
+        }
+    }
+    assert!(held > 0, "links reached the scrollback");
+    assert!(
+        t.scrollback().bytes() >= held && t.scrollback().bytes() <= cap,
+        "bytes() {} against {held} held and the cap {cap}",
+        t.scrollback().bytes()
+    );
+}
+
+/// M4: the link table is capped in bytes beside its count; collecting frees them.
+#[test]
+fn m4_the_link_table_is_capped_in_bytes() {
+    let mut l = Links::default();
+    let big = "a".repeat(4000);
+    let mut n = 0;
+    while l
+        .intern(Link {
+            id: None,
+            uri: format!("https://h/{n}/{big}").into(),
+        })
+        .is_some()
+    {
+        n += 1;
+    }
+    assert!(n < crate::tables::LINKS_MAX, "the bytes stopped it first");
+    assert!(l.bytes() <= LINK_BYTES_MAX && l.bytes() + 4020 > LINK_BYTES_MAX);
+    l.collect(&[]);
+    assert_eq!(l.bytes(), 0);
+}
+
+// ---- M5: a scroll keeps a selection (design §8.2) ----
+
+/// P5: one line feed scrolls the screen; the selected row moves up with its absolute line, its cells unchanged.
+#[test]
+fn m5_a_visible_selection_survives_a_scroll_and_decscnm() {
+    let mut t = term(10, 4);
+    feed(&mut t, "a\r\nkeep\r\nb\r\nc");
+    let l = t.line_of(1, 0);
+    t.select_start(Point { line: l, col: 0 }, SelKind::Lines);
+    assert_eq!(t.selection_text().as_deref(), Some("keep"));
+    feed(&mut t, "\r\nd");
+    assert_eq!(line(&t, 0), "keep");
+    assert_eq!(t.selection_text().as_deref(), Some("keep"));
+    // the screen's colours inverted and back: no cell changed
+    feed(&mut t, "\x1b[?5h\x1b[?5l");
+    assert_eq!(t.selection_text().as_deref(), Some("keep"));
+    // a selection on a row the scroll brings in new is cleared
+    let last = t.line_of(3, 0) + 1;
+    t.select_start(Point { line: last, col: 0 }, SelKind::Chars);
+    feed(&mut t, "\r\ne");
+    assert!(t.selection().is_none());
+}
+
+/// M5: where cells move under the selection, it goes: a scroll inside a region, and on the alternate screen.
+#[test]
+fn m5_a_scroll_that_moves_cells_under_a_selection_clears_it() {
+    let mut t = term(10, 4);
+    feed(&mut t, "\x1b[?1049h\x1b[Ha\r\nkeep\r\nb\r\nc");
+    t.select_start(Point { line: 1, col: 0 }, SelKind::Lines);
+    assert_eq!(t.selection_text().as_deref(), Some("keep"));
+    feed(&mut t, "\r\nd");
+    assert!(t.selection().is_none(), "the alternate screen");
+    let mut t = term(10, 4);
+    feed(&mut t, "a\r\nkeep\r\nb\r\nc\x1b[1;3r\x1b[3;1H");
+    let l = t.line_of(1, 0);
+    t.select_start(Point { line: l, col: 0 }, SelKind::Lines);
+    feed(&mut t, "\n");
+    assert!(t.selection().is_none(), "a region");
+}
+
+// ---- M6: copy, find and word edges through one door (objects' design §15, 1.2) ----
+
+/// A stand-in substitution: cells 1 and 2 of every row are "[pic]".
+struct Pic;
+
+impl RunSubst for Pic {
+    fn run(&self, _extras: u32, col: usize) -> Option<(usize, String)> {
+        (col == 1).then(|| (2, "[pic]".to_string()))
+    }
+}
+
+#[test]
+fn m6_find_sees_what_copy_gives() {
+    let mut t = term(10, 2);
+    feed(&mut t, "a\u{100000}\u{10B000}b");
+    // without a substitution, find matches the code points themselves
+    let m = t.find_all("\u{100000}\u{10B000}");
+    assert_eq!(m.len(), 1);
+    assert_eq!((m[0].start.col, m[0].end.col), (1, 2));
+    // with one, copy and find both see the substitute, never the code points it replaced
+    let l = t.line_of(0, 0);
+    t.select_start(Point { line: l, col: 0 }, SelKind::Chars);
+    t.select_extend(Point { line: l, col: 3 });
+    assert_eq!(t.selection_text_with(&Pic).as_deref(), Some("a[pic]b"));
+    assert!(t.find_all_with("\u{100000}", &Pic).is_empty());
+    let m = t.find_all_with("[pic]b", &Pic);
+    assert_eq!(m.len(), 1);
+    assert_eq!((m[0].start.col, m[0].end.col), (1, 3));
+    let mut s = String::new();
+    t.row_text(l, 0..10, &NoSubst, &mut s);
+    assert_eq!(s, "a\u{100000}\u{10B000}b");
+}
+
+// ---- M8: the event queue ----
+
+/// P7: one clipboard write waits, the newest; titles too. The queue is capped in bytes.
+#[test]
+fn m8_one_clipboard_write_and_one_title_wait() {
+    let mut t = term(20, 2);
+    let body = "QUJD".repeat((1 << 20) / 4 - 8);
+    for k in 0..12 {
+        feed(&mut t, &format!("\x1b]2;t{k}\x07\x1b]52;c;{body}\x07\x07"));
+    }
+    let ev = t.take_events();
+    let clip = ev
+        .iter()
+        .filter(|e| matches!(e, Event::Clipboard(_)))
+        .count();
+    let titles: Vec<&Event> = ev.iter().filter(|e| matches!(e, Event::Title(_))).collect();
+    assert_eq!(clip, 1);
+    assert_eq!(titles, vec![&Event::Title("t11".into())]);
+    assert_eq!(ev.iter().filter(|e| **e == Event::Bell).count(), 12);
+    assert_eq!(t.counts().events_replaced, 22);
+    // folders are not coalesced: past a waiting clipboard write the queue's bytes stop them
+    let mut t = term(20, 2);
+    feed(&mut t, &format!("\x1b]52;c;{body}\x07"));
+    let folder = "f".repeat(4000);
+    for _ in 0..100 {
+        feed(&mut t, &format!("\x1b]7;{folder}\x07"));
+    }
+    let ev = t.take_events();
+    let bytes: usize = ev.iter().map(Event::bytes).sum();
+    assert!(bytes <= crate::EVENTS_BYTES_MAX, "{bytes} bytes waiting");
+    assert!(matches!(ev[0], Event::Clipboard(_)));
+    assert_eq!(ev.len() as u64 - 1 + t.counts().events_dropped, 100);
+    assert!(t.counts().events_dropped > 0);
+}
+
+// ---- the minors ----
+
+/// m1 (P8): one mouse mode at a time; resetting any turns reporting off.
+#[test]
+fn m1_setting_a_mouse_mode_replaces_the_others() {
+    let mut t = term(10, 2);
+    feed(&mut t, "\x1b[?1003h\x1b[?1000h");
+    assert_eq!(t.modes().mouse(), MouseMode::Press, "1003 then 1000");
+    let mut t = term(10, 2);
+    feed(&mut t, "\x1b[?1002h\x1b[?9h");
+    assert_eq!(t.modes().mouse(), MouseMode::X10, "1002 then 9");
+    feed(&mut t, "\x1b[?1000l");
+    assert_eq!(t.modes().mouse(), MouseMode::Off, "any reset");
+    let mut t = term(10, 2);
+    let r = |t: &mut Term, s: &str| {
+        feed(t, s);
+        String::from_utf8(t.take_replies()).unwrap()
+    };
+    assert_eq!(
+        r(&mut t, "\x1b[?1003h\x1b[?1002h\x1b[?1003$p"),
+        "\x1b[?1003;2$y"
+    );
+    assert_eq!(r(&mut t, "\x1b[?1002$p"), "\x1b[?1002;1$y");
+}
+
+/// m2 (P9): every colour change reaches the renderer, once.
+#[test]
+fn m2_every_colour_change_marks_the_palette() {
+    for s in [
+        "\x1b]4;1;#102030\x07",
+        "\x1b]104\x07",
+        "\x1b]10;#102030\x07",
+        "\x1b]11;#102030\x07",
+        "\x1b]12;#102030\x07",
+        "\x1b]110\x07",
+        "\x1b]111\x07",
+        "\x1b]112\x07",
+        "\x1b[?5h",
+        "\x1bc",
+    ] {
+        let mut t = term(10, 2);
+        assert!(!t.take_palette_dirty());
+        feed(&mut t, s);
+        assert!(t.take_palette_dirty(), "{s:?}");
+        assert!(!t.take_palette_dirty(), "{s:?}: taken once");
+    }
+}
+
+/// m3 (P11): a narrower screen while 47 or 1047 shows the alternate screen keeps the primary's lines.
+#[test]
+fn m3_a_resize_under_47_or_1047_keeps_the_primary_lines() {
+    for mode in ["47", "1047", "1049"] {
+        let mut t = term(10, 4);
+        feed(&mut t, "0123456789\r\nabcdefghij\r\nABCDEFGHIJ\r\n$ ");
+        feed(&mut t, &format!("\x1b[?{mode}h"));
+        t.resize(5, 4);
+        feed(&mut t, &format!("\x1b[?{mode}l"));
+        let all = everything(&t);
+        for w in ["01234", "56789", "abcde", "fghij", "ABCDE", "FGHIJ", "$"] {
+            assert!(all.contains(w), "{mode}: {w} lost: {all:?}");
+        }
+    }
+}
+
+/// m6 (P14, P15): an erased row is a new row: no hidden tail, its first arrival anew, its flags and extras gone.
+#[test]
+fn m6_erasing_a_row_resets_it() {
+    let mut t = term(6, 2);
+    feed(&mut t, "abcdef");
+    t.set_never_rewrap(0, true);
+    t.resize(3, 2);
+    feed(&mut t, "\x1b[1;1H\x1b[2K");
+    t.resize(6, 2);
+    assert_eq!(line(&t, 0), "", "EL 2, then wider");
+    let mut t = term(6, 2);
+    feed(&mut t, "abcdef");
+    t.set_never_rewrap(0, true);
+    t.resize(3, 2);
+    feed(&mut t, "\x1b[1;2H\x1b[K");
+    t.resize(6, 2);
+    assert_eq!(line(&t, 0), "a", "EL 0 to the last column, then wider");
+
+    let mut t = term(10, 3);
+    t.advance_at(1000, b"old\r\n");
+    t.advance_at(2000, b"\x1b[H\x1b[2J");
+    t.advance_at(3000, b"new");
+    assert_eq!(t.row(0).time, 3000, "ED 2, then new text");
+
+    let mut t = term(10, 3);
+    feed(&mut t, "x");
+    t.set_never_rewrap(0, true);
+    t.core.primary.row_mut(0).set_flag(XIU_WROTE, true);
+    let idx = t.set_row_extra(0, RowExtra { data: vec![7] });
+    feed(&mut t, "\x1b[2K");
+    assert_eq!(t.row(0).flags & (NEVER_REWRAP | XIU_WROTE), 0);
+    assert_eq!(t.row(0).extras, 0);
+    assert!(t.row_extra(idx).is_none());
+    assert_eq!(t.row_extras().released, 1);
+}
+
+/// m11: the later of DECSCUSR and mode 12 decides the blink, when programs may choose it.
+#[test]
+fn m11_the_later_of_decscusr_and_mode_12_decides_the_blink() {
+    let blink = |s: &str| {
+        let mut t = Term::new(Config {
+            cols: 10,
+            rows: 2,
+            cursor_blink: false,
+            programs_may_blink: true,
+            ..Default::default()
+        });
+        feed(&mut t, s);
+        t.cursor_style().1
+    };
+    assert!(blink("\x1b[1 q"));
+    assert!(
+        !blink("\x1b[1 q\x1b[?12l"),
+        "?12l after a blinking DECSCUSR"
+    );
+    assert!(!blink("\x1b[?12h\x1b[2 q"), "a steady DECSCUSR after ?12h");
+    assert!(blink("\x1b[2 q\x1b[?12h"));
+    assert!(!blink("\x1b[?12h\x1b[0 q"), "DECSCUSR 0: the profile's");
+}
+
+/// m14: OSC 52 text without controls, a line end kept.
+#[test]
+fn m14_clipboard_text_loses_its_controls() {
+    let mut t = term(10, 2);
+    let text = "ls\r\nrm -rf x\x1b[201~\x00\u{9b}\tend\rnext";
+    let b64 = b64(text.as_bytes());
+    feed(&mut t, &format!("\x1b]52;c;{b64}\x07"));
+    assert_eq!(
+        t.take_events(),
+        vec![Event::Clipboard("ls\nrm -rf x[201~\tend\nnext".into())]
+    );
+    assert_eq!(t.counts().clipboard_controls_removed, 3);
+}
+
+fn b64(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// m16: a title keeps nothing of Unicode's default-ignorable set.
+#[test]
+fn m16_titles_lose_every_default_ignorable() {
+    let points = [
+        0xAD, 0x34F, 0x61C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180E, 0x180F, 0x200B, 0x200F,
+        0x202A, 0x202E, 0x2060, 0x206A, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF, 0xFFA0, 0xFFF0,
+        0x1BCA0, 0x1D173, 0x1D17A, 0xE0000, 0xE0041, 0xE007F, 0xE0FFF,
+    ];
+    let mut raw = String::from("a");
+    for p in points {
+        raw.push(char::from_u32(p).unwrap());
+    }
+    raw.push('b');
+    assert_eq!(crate::clean_title(&raw), "ab");
+    // visible neighbours stay
+    assert_eq!(
+        crate::clean_title("\u{3163}\u{FFA1}\u{17B6}x"),
+        "\u{3163}\u{FFA1}\u{17B6}x"
+    );
+}
+
+/// n4: `+52` is no number: the reader capped it at 4 KiB, and the handler does not take it as OSC 52.
+#[test]
+fn n4_an_osc_number_is_ascii_digits_only() {
+    let mut t = term(10, 2);
+    feed(&mut t, "\x1b]+52;c;aGVsbG8=\x07");
+    assert!(t.take_events().is_empty());
+    assert!(t.unsupported().any(|(s, _)| s.num == u32::MAX));
+}
+
+/// n6: Ctrl+Alt+Backspace keeps its Alt.
+#[test]
+fn n6_ctrl_alt_backspace_sends_esc_first() {
+    let m = term(10, 2).input_modes();
+    let k = KeyInput::with(
+        Key::Named(Named::Backspace),
+        Mods {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        },
+    );
+    assert_eq!(encode_key(&k, &m).unwrap(), b"\x1b\x08");
+}

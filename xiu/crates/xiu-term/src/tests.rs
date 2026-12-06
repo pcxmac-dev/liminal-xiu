@@ -707,8 +707,9 @@ fn titles_are_cleaned_and_stacked() {
         feed(&mut t, &format!("\x1b]2;t{i}\x07\x1b[22t"));
     }
     assert_eq!(t.core.title_stack.len(), crate::term::TITLE_STACK_MAX);
+    // one title waits, the newest (review M8)
     let ev = t.take_events();
-    assert!(ev.contains(&Event::Title("a;b;c".into())));
+    assert_eq!(ev, vec![Event::Title("t14".into())]);
 }
 
 #[test]

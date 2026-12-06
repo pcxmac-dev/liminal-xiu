@@ -76,13 +76,20 @@ impl SbRow {
         self.flags & NEVER_REWRAP != 0
     }
 
-    /// What it costs, for the caps.
+    /// What it costs, for the caps: its links' addresses and ids too, counted per run, so a string runs share is
+    /// counted more than once and never less (review M4).
     pub fn bytes(&self) -> usize {
         let runs = match &self.runs {
             Runs::One(_) => 0,
             Runs::Many(b) => b.len() * std::mem::size_of::<StyleRun>(),
         };
-        std::mem::size_of::<SbRow>() + self.text.len() + runs
+        let links: usize = self
+            .runs
+            .iter()
+            .filter_map(|r| r.link.as_ref())
+            .map(Link::bytes)
+            .sum();
+        std::mem::size_of::<SbRow>() + self.text.len() + runs + links
     }
 
     pub fn cells(&self) -> usize {

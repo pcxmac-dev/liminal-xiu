@@ -15,8 +15,11 @@ use crate::width::Widths;
 
 /// The reply queue's cap (design §3.2): replies past it are dropped and counted.
 pub const REPLIES_MAX: usize = 64 << 10;
-/// The window's event queue's cap.
+/// The window's event queue's cap, in events and in bytes (review M8).
 pub const EVENTS_MAX: usize = 256;
+pub const EVENTS_BYTES_MAX: usize = 1 << 20;
+/// REP's work budget (review M3): the cells it may write for each byte read, beside one screen per read.
+pub const REP_CELLS_PER_BYTE: usize = 16;
 /// The title stack's depth (CSI 22 and 23 t).
 pub const TITLE_STACK_MAX: usize = 10;
 /// A title's cap in bytes.
@@ -199,10 +202,9 @@ pub struct Modes {
     pub cursor_visible: bool,
     pub app_keypad: bool,
     pub backspace_bs: bool,
-    pub x10: bool,
-    pub m1000: bool,
-    pub m1002: bool,
-    pub m1003: bool,
+    /// One mouse mode, as xterm keeps it: setting 9, 1000, 1002 or 1003 replaces the others, and resetting any of
+    /// them turns reporting off (review m1).
+    pub mouse_mode: MouseMode,
     pub sgr_mouse: bool,
     pub focus: bool,
     pub alt_scroll: bool,
@@ -223,10 +225,7 @@ impl Default for Modes {
             cursor_visible: true,
             app_keypad: false,
             backspace_bs: false,
-            x10: false,
-            m1000: false,
-            m1002: false,
-            m1003: false,
+            mouse_mode: MouseMode::Off,
             sgr_mouse: false,
             focus: false,
             // on at start and after RIS (design §5.7)
@@ -241,17 +240,12 @@ impl Default for Modes {
 
 impl Modes {
     pub fn mouse(&self) -> MouseMode {
-        if self.m1003 {
-            MouseMode::Any
-        } else if self.m1002 {
-            MouseMode::Button
-        } else if self.m1000 {
-            MouseMode::Press
-        } else if self.x10 {
-            MouseMode::X10
-        } else {
-            MouseMode::Off
-        }
+        self.mouse_mode
+    }
+
+    /// DECSET or DECRST of a mouse mode.
+    pub(crate) fn set_mouse(&mut self, mode: MouseMode, on: bool) {
+        self.mouse_mode = if on { mode } else { MouseMode::Off };
     }
 }
 
@@ -265,6 +259,17 @@ pub enum Event {
     Clipboard(String),
     /// The working folder a program reported (OSC 7), as written.
     Folder(String),
+}
+
+impl Event {
+    /// What it holds, for the queue's cap.
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Event>()
+            + match self {
+                Event::Title(s) | Event::Clipboard(s) | Event::Folder(s) => s.len(),
+                Event::Bell => 0,
+            }
+    }
 }
 
 /// What `term.cap` counts: everything a cap or a refusal stopped (design §15).
@@ -283,6 +288,48 @@ pub struct Counts {
     pub scrollback_evicted: u64,
     pub rep_clamped: u64,
     pub shapes_overflow: u64,
+    /// Scans of both screens to collect a full cluster or link table (review M2).
+    pub cluster_scans: u64,
+    pub link_scans: u64,
+    /// Clipboard writes and titles a newer one replaced while waiting (review M8).
+    pub events_replaced: u64,
+    /// Controls taken out of OSC 52 text (review m14).
+    pub clipboard_controls_removed: u64,
+}
+
+/// When a full table may be scanned again (review M2). A scan of both screens frees what nothing holds; when it
+/// freed an eighth of the table it has paid for itself and the next full table scans again at once. When it freed
+/// less, the table is full of live entries and the next scan waits for [`ScanGate::BYTES`] of input: until then a
+/// further entry is dropped and counted, so a stream of marks or links costs at most one scan per 8 KiB.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScanGate {
+    credit: usize,
+    paid: bool,
+}
+
+impl ScanGate {
+    pub(crate) const BYTES: usize = 8 << 10;
+
+    fn new() -> ScanGate {
+        ScanGate {
+            credit: 0,
+            paid: true,
+        }
+    }
+
+    /// Input read: credit towards the next scan.
+    pub(crate) fn feed(&mut self, n: usize) {
+        self.credit = (self.credit + n).min(Self::BYTES);
+    }
+
+    pub(crate) fn open(&self) -> bool {
+        self.paid || self.credit >= Self::BYTES
+    }
+
+    pub(crate) fn scanned(&mut self, paid: bool) {
+        self.credit = 0;
+        self.paid = paid;
+    }
 }
 
 /// An unsupported sequence by its shape only, never its bytes (design §5.2): the introducer (`[`, `]`, `P` or ESC's
@@ -319,6 +366,9 @@ pub struct Core {
     pub(crate) alt_on: bool,
     pub(crate) sb: Scrollback,
     pub(crate) cur: Cursor,
+    /// The primary screen's cursor while the alternate screen is shown: kept at every switch, so a resize rewraps
+    /// the primary screen around it under 47 and 1047 as under 1049 (review m3).
+    pub(crate) primary_cur: Cursor,
     /// [primary, alternate]
     pub(crate) saved: [Saved; 2],
     pub(crate) top: usize,
@@ -333,16 +383,24 @@ pub struct Core {
     pub(crate) cursor_color: [u8; 3],
     pub(crate) cursor_shape: Option<CursorShape>,
     pub(crate) cursor_blink_set: Option<bool>,
+    /// The blink the program chose last, by DECSCUSR (None: the profile's) or by mode 12 (review m11).
+    pub(crate) blink_last: Option<bool>,
     /// DECSCUSR's last value, for DECRQSS
     pub(crate) decscusr: u16,
     pub(crate) replies: Vec<u8>,
     pub(crate) events: VecDeque<Event>,
+    /// The bytes the waiting events hold.
+    pub(crate) events_bytes: usize,
     pub(crate) counts: Counts,
     pub(crate) shapes: BTreeMap<Shape, u64>,
     pub(crate) clusters: Clusters,
     pub(crate) extras: Extras,
     pub(crate) links: Links,
     pub(crate) row_extras: RowExtras,
+    pub(crate) cluster_gate: ScanGate,
+    pub(crate) link_gate: ScanGate,
+    /// The cells REP may still write in this `advance` (review M3).
+    pub(crate) rep_budget: usize,
     pub(crate) damage: u32,
     /// The generation at which every row of the screen last changed at once (a scroll, a switch of screens).
     pub(crate) screen_damage: u32,
@@ -390,6 +448,7 @@ impl Core {
             alt_on: false,
             sb,
             cur: Cursor::default(),
+            primary_cur: Cursor::default(),
             saved: [Saved::default(); 2],
             top: 0,
             bottom: rows - 1,
@@ -403,15 +462,20 @@ impl Core {
             cursor_color: theme.cursor,
             cursor_shape: None,
             cursor_blink_set: None,
+            blink_last: None,
             decscusr: 0,
             replies: Vec::new(),
             events: VecDeque::new(),
+            events_bytes: 0,
             counts: Counts::default(),
             shapes: BTreeMap::new(),
             clusters: Clusters::default(),
             extras: Extras::default(),
             links: Links::default(),
             row_extras: RowExtras::default(),
+            cluster_gate: ScanGate::new(),
+            link_gate: ScanGate::new(),
+            rep_budget: 0,
             damage: 1,
             screen_damage: 1,
             now: 0,
@@ -455,10 +519,25 @@ impl Core {
         }
     }
 
+    /// An event for the window (review M8): a clipboard write or a title replaces the one of its kind still
+    /// waiting (the window takes at most one write a second, §8.3, and shows the last title), and the queue is capped
+    /// in events and in bytes, past which events are dropped and counted.
     pub(crate) fn event(&mut self, e: Event) {
-        if self.events.len() >= EVENTS_MAX {
+        let same = |w: &Event| {
+            matches!(
+                (w, &e),
+                (Event::Clipboard(_), Event::Clipboard(_)) | (Event::Title(_), Event::Title(_))
+            )
+        };
+        if let Some(i) = self.events.iter().position(same) {
+            let old = self.events.remove(i).map_or(0, |w| w.bytes());
+            self.events_bytes -= old;
+            self.counts.events_replaced += 1;
+        }
+        if self.events.len() >= EVENTS_MAX || self.events_bytes + e.bytes() > EVENTS_BYTES_MAX {
             self.counts.events_dropped += 1;
         } else {
+            self.events_bytes += e.bytes();
             self.events.push_back(e);
         }
     }
@@ -471,6 +550,17 @@ impl Core {
         } else {
             self.shapes.insert(shape, 1);
         }
+    }
+
+    /// What `n` bytes of input pay for: credit towards a scan of a full table (review M2), and REP's cells for this
+    /// read, [`REP_CELLS_PER_BYTE`] a byte plus one screen (review M3).
+    fn budget_input(&mut self, n: usize) {
+        self.cluster_gate.feed(n);
+        self.link_gate.feed(n);
+        self.rep_budget = self
+            .rows
+            .saturating_mul(self.cols)
+            .saturating_add(n.saturating_mul(REP_CELLS_PER_BYTE));
     }
 
     /// The absolute line of a primary screen row (the scrollback's numbering, design §8.2).
@@ -496,6 +586,7 @@ impl Term {
     pub fn advance(&mut self, bytes: &[u8]) {
         let c = &mut self.core;
         c.damage = c.damage.wrapping_add(1).max(1);
+        c.budget_input(bytes.len());
         let gone = c.sb.apply_budget(&mut c.row_extras);
         c.counts.scrollback_evicted += gone as u64;
         self.reader.advance(&mut self.parser, &mut self.core, bytes);
@@ -506,6 +597,7 @@ impl Term {
     #[doc(hidden)]
     pub fn advance_vte_only(&mut self, bytes: &[u8]) {
         self.core.damage = self.core.damage.wrapping_add(1).max(1);
+        self.core.budget_input(bytes.len());
         self.parser.advance(&mut self.core, bytes);
     }
 
@@ -584,6 +676,7 @@ impl Term {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
+        self.core.events_bytes = 0;
         self.core.events.drain(..).collect()
     }
 
@@ -594,6 +687,12 @@ impl Term {
     /// The unsupported sequences seen, by shape, with their counts (`term.unsupported`).
     pub fn unsupported(&self) -> impl Iterator<Item = (&Shape, &u64)> {
         self.core.shapes.iter()
+    }
+
+    /// Whether a colour changed since the last call (OSC 4, 104, 10 to 12, 110 to 112, DECSCNM, RIS): the renderer
+    /// takes it and redraws with the new colours (review m2).
+    pub fn take_palette_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.core.palette_dirty)
     }
 
     /// The resolved colour of an index (OSC 4 may have changed it).
@@ -610,7 +709,8 @@ impl Term {
         let c = &self.core;
         let shape = c.cursor_shape.unwrap_or(c.cfg.cursor_shape);
         let blink = if c.cfg.programs_may_blink {
-            c.cursor_blink_set.unwrap_or(c.cfg.cursor_blink) || c.modes.blink
+            // the later of DECSCUSR and mode 12 decides (review m11)
+            c.blink_last.unwrap_or(c.cfg.cursor_blink)
         } else {
             c.cfg.cursor_blink
         };

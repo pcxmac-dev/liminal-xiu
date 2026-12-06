@@ -3,11 +3,12 @@
 ## 0.23.1 (2026-12-05)
 
 Xiu as a real terminal, step 1: the emulator (O7·T10, design §19 step 1; C1 and its addendum's findings). Nothing
-changes in the window or the page yet: the window takes the emulator at 0.23.4, the page at 0.23.5.
+changes in the window or the page yet: the emulator's screen is laid out natively and in the page at 0.23.4, and a
+tab runs a shell in it at 0.23.5.
 
 - **xiu-term** (new; no I/O and no threads; native and wasm32-unknown-unknown): a tab's emulator, bytes in, a screen
   out (design §5).
-  - **The parser**: `vte` 0.15 (default features only), with Xiu's own **OSC reader** in front of it (§5.10): it finds
+  - **The parser**: `vte` 0.15 (default features only), with Xiu's own **OSC reader** in front of it (§5.1): it finds
     `ESC ]` across reads, gives vte a CAN in its place, and collects the string itself to BEL, ST or `ESC \`, cut by
     CAN or SUB as vte would; 1 MiB for OSC 52 and 4 KiB for every other string, the rest dropped until its end and
     counted. Its cost on text with no OSC is within the bench's noise.
@@ -21,7 +22,7 @@ changes in the window or the page yet: the window takes the emulator at 0.23.4, 
     ED 2 keeping the screen in the scrollback and ED 3 emptying it, DEC special graphics, DECSC/DECRC, DECSTR item by
     item and RIS. Widths as the program counts them (`unicode-width`, the profile's ambiguous-wide setting) or, in an
     inbox ConPTY tab, as conhost does (C1).
-  - **The scrollback** (§5.6): compact rows (their text and style runs), 10,000 rows and 32 MiB a tab, 256 MiB for
+  - **The scrollback** (§8.1): compact rows (their text and style runs), 10,000 rows and 32 MiB a tab, 256 MiB for
     all tabs together taken from the largest; a scrolled row's blank tail found eight cells at a time.
   - **Reflow** (§5.8): logical lines rewrapped narrower and wider with the cursor kept in its line and its pending
     wrap kept. In an inbox ConPTY tab rows are never pulled back from the scrollback, the screen's top row always
@@ -43,35 +44,70 @@ changes in the window or the page yet: the window takes the emulator at 0.23.4, 
     rows scroll; copy joins wrapped rows; find returns every match and the next one.
   - **Links** (§8.6): what opening an OSC 8 address does, without I/O: `http` and `https` open, a `file:` link
     reveals its folder and never runs the file, every other scheme is refused with the reason.
+- **The review's fixes** (the review of the first commit, 5337e8e: 1 blocker, 8 major, 16 minor, 12 nits; each fix
+  with a test that fails when it is undone):
+  - **B1**: a shorter window with the cursor above rows that must go panicked (debug) or indexed out of bounds on the
+    next byte (release). Rows now go into the scrollback only down to the cursor's row, never that row itself; what is
+    still over lies below the cursor and is let go (its extras released once), as Alacritty does; the primary cursor
+    is clamped after every resize as a guard.
+  - **M1**: ICH, DCH and insert mode blanked a wide character they only moved; now only a pair the edit splits goes.
+  - **M2**: with the cluster or link table full of live entries, every mark or OSC 8 scanned both screens (10 s a
+    MiB of marks). A scan now runs at once only when the last one freed an eighth of its table; otherwise it waits
+    for 8 KiB of input, and the entry is dropped and counted (`cluster_scans`, `link_scans`): 15 ms a MiB.
+  - **M3** (question 2, the review's option (c)): REP keeps §5.2's clamp and has a work budget, 16 cells for each byte
+    read plus one screen per read, counted when it clamps: 1 MiB of `CSI 65535 b` 3.1 s before, 31 ms now.
+  - **M4**: a scrollback row counts its links' addresses and ids (17.9 MB were held under a 256 KiB cap), and the
+    link table has a 1 MiB cap beside its 4,096 entries.
+  - **M5**: a scroll of the whole primary screen keeps a selection (§8.2): its rows keep their absolute lines and
+    cells; only the new bottom rows are checked. DECSCNM no longer clears it. A scroll inside a region or on the
+    alternate screen still does.
+  - **M6** (objects' 1.2): copy, find and word edges read a row through one door that applies the substitution
+    (`selection_text_with`, `find_all_with`), so find never matches what copy replaces.
+  - **M7**: a `file:` link naming another host, or a path beginning with two separators however encoded (a UNC path:
+    showing it would offer the account's credentials to that host), is refused; `judge` takes this machine's name.
+  - **M8**: one clipboard write and one title wait for the window (a newer one replaces it, counted), and the event
+    queue is capped at 1 MiB beside its 256 events.
+  - **Minors**: one mouse mode, the last set wins and any reset turns reporting off (m1); `take_palette_dirty`, set
+    by every colour change, OSC 110 to 112 included (m2); a resize under 47 or 1047 keeps the primary screen's lines
+    (m3); an erased row is a new row: its flags, first arrival and extras go, and an erase to the last column cuts a
+    never-rewrap row's hidden tail (m6); the C1 replay is `#[ignore]`d with its reason and fails without its
+    recordings (m8, question 8 (a)); the later of DECSCUSR and mode 12 decides the blink (m11); links refuse userinfo
+    and the characters RFC 3986 never allows, and a `file:` path is checked for controls after decoding (m13); OSC
+    52 text loses its controls but TAB and line ends, counted (m14); titles lose Unicode's whole
+    `Default_Ignorable_Code_Point` set (m16).
+  - **Nits**: the CHANGELOG's section numbers and the 0.23.4 wording (n1, n2); an OSC number in ASCII digits only
+    (n4); Ctrl+Alt+Backspace sends ESC 0x08 (n6).
 - **Objects' reservations** (objects' design §15, 1.1 to 1.5), each with its test: OSC 20462 claimed, taken within its
   cap, never answered and never drawn, counted by its shape until objects step 1 (1.1); `Term::row_text`, the one way
   copy and find read a row, taking a substitution for runs of cells, none yet (1.2); a per-row extras index that
   follows its row through scrolling, ED 2, reflow and RIS and is released exactly once (1.3); a never-rewrap flag,
   clipped narrower and whole again wider, never joined into a wrap (1.4); plane 16's private use area pinned at one
   column, two with the wide setting, one in an inbox tab (1.5).
-- **Tests**: 77 unit tests (every reply byte for byte, the reservations, reflow a → b → a, inbox resizes, generated
-  streams that never panic and keep the screen's invariants, chunking that never changes the screen, two goldens);
-  `tests/c1_replay.rs` replays C1's inbox recordings when `XIU_C1_RECORDINGS` names their folders (18 resizes: every
-  line kept, conhost's repaint changes no row), and skips otherwise; the recordings are not in the repository.
-  34 mutations of this step's rules (each reservation, the reader's carry, CAN and caps, the inbox rules, REP's
-  clamp, ED 2 and 3, the cleaning of titles and pastes, NumLock, the reply cap, the scroll's scan) each make a test
-  fail.
+- **Tests**: 102 unit tests (every reply byte for byte, the reservations, reflow a → b → a, inbox resizes, generated
+  streams that never panic and keep the screen's invariants, chunking that never changes the screen, two goldens,
+  and 25 for the review's findings); `tests/c1_replay.rs`, ignored by default, replays C1's inbox recordings with
+  `--ignored` when `XIU_C1_RECORDINGS` names their folders (18 resizes: every line kept, conhost's repaint changes no
+  row); the recordings are not in the repository. 34 mutations of this step's rules (each reservation, the reader's
+  carry, CAN and caps, the inbox rules, REP's clamp, ED 2 and 3, the cleaning of titles and pastes, NumLock, the
+  reply cap, the scroll's scan) and 31 of the review's fixes each make a test fail.
 - **The bench** (`cargo bench -p xiu-term`, design §17; release, 240 × 67, 64 KiB reads, best of five over 32 MiB):
 
   | Measure | Target | 0.23.1 |
   |---|---|---|
   | plain ASCII lines | ≥ 200 MB/s | 185 to 191 MB/s: **short** |
-  | SGR every few characters | ≥ 80 MB/s | 110 MB/s |
-  | dense cells (vtebench's) | ≥ 40 MB/s | 245 MB/s |
-  | CJK and emoji | ≥ 50 MB/s | 91 MB/s |
-  | the OSC reader's cost | ≤ 5 % | 0.1 % (−1.3 % in another run: noise) |
+  | SGR every few characters | ≥ 80 MB/s | 110 to 113 MB/s |
+  | dense cells (vtebench's) | ≥ 40 MB/s | 245 to 252 MB/s |
+  | CJK and emoji | ≥ 50 MB/s | 88 to 95 MB/s |
+  | the OSC reader's cost | ≤ 5 % | 0.1 % (−0.6 % and −1.3 % in other runs: noise) |
   | memory per tab | ≤ 4 MiB plus its scrollback | 0.49 MiB for both screens; 10,000 rows of scrollback 1.69 MiB |
-  | the same in WASM (Edge) | ≥ a third of native | not measured yet (the page takes the emulator at 0.23.5) |
+  | the same in WASM (Edge) | ≥ a third of native | not measured yet (the page takes the emulator at 0.23.4) |
 
-  Without a target: printing alone (CR, no line feed) 367 MB/s; a structured stream of every family 24 MB/s; 1 MiB of
-  `CSI 65535 b`, the REP clamp's worst case, 3.1 s; reflow with a full scrollback 28 ms narrower and 26 ms wider. Plain
-  lines lose most of their time where a row goes into the scrollback: its text allocated (and the evicted one freed)
-  and the push (about 100 ns a line).
+  Without a target: printing alone (CR, no line feed) 372 MB/s; a structured stream of every family 24 MB/s; 1 MiB of
+  `CSI 65535 b` 31 ms in one read, and of `CSI H x CSI 65535 b` 24 ms in 64 KiB reads (3.1 s before the review's
+  M3); a MiB of marks with the cluster table full of live clusters 15 ms, and of OSC 8 with the link table full 5 ms,
+  one scan each (10 s and 0.6 s before M2); reflow with a full scrollback 26 ms narrower and 25 ms wider. Plain lines
+  lose most of their time where a row goes into the scrollback: its text allocated (and the evicted one freed) and
+  the push (about 100 ns a line).
 - **CI**: xiu-term is checked and built for wasm32-unknown-unknown in the xiu-web job.
 - **Licences** (D21): vte 0.15.0 (Apache-2.0 OR MIT; MIT taken), new to the lock; LICENSE.md counts 315 entries.
 

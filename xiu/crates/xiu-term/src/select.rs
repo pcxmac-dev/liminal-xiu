@@ -237,6 +237,49 @@ impl Term {
         ))
     }
 
+    /// The one door rows are read through (objects' design §15, 1.2; review M6): a row's text and its column map,
+    /// through `subst`. A substituted run is one piece of text at its first column standing for all its cells.
+    /// Copy ([`Term::row_text`]), find and word edges all read here, so they see the same text.
+    fn row_door(&self, line: u64, subst: &dyn RunSubst) -> Option<RowText> {
+        let rt = self.row_text_at(line)?;
+        let mut runs: Vec<(usize, usize, String)> = Vec::new();
+        let mut skip_to = 0;
+        for (k, cell) in rt.cells.iter().enumerate() {
+            if cell.col < skip_to {
+                continue;
+            }
+            if let Some((n, s)) = subst.run(rt.extras, cell.col) {
+                skip_to = cell.col + n.max(1);
+                runs.push((k, skip_to, s));
+            }
+        }
+        if runs.is_empty() {
+            return Some(rt);
+        }
+        let mut buf = String::with_capacity(rt.buf.len());
+        let mut cells = Vec::with_capacity(rt.cells.len());
+        let mut runs = runs.into_iter().peekable();
+        let mut skip_to = 0;
+        for (k, cell) in rt.cells.iter().enumerate() {
+            if cell.col < skip_to {
+                continue;
+            }
+            let s = buf.len();
+            match runs.next_if(|r| r.0 == k) {
+                Some((_, end, text)) => {
+                    buf.push_str(&text);
+                    skip_to = end;
+                }
+                None => buf.push_str(&rt.buf[cell.text.clone()]),
+            }
+            cells.push(TextCell {
+                col: cell.col,
+                text: s..buf.len(),
+            });
+        }
+        Some(RowText { buf, cells, ..rt })
+    }
+
     /// The text of one row's cells in `cols`, through `subst` (objects' design §15, 1.2). Trailing blanks are
     /// trimmed when the range reaches the end of a row that does not wrap. Answers whether the row wraps.
     pub fn row_text(
@@ -246,22 +289,16 @@ impl Term {
         subst: &dyn RunSubst,
         out: &mut String,
     ) -> bool {
-        let Some(rt) = self.row_text_at(line) else {
+        let Some(rt) = self.row_door(line, subst) else {
             return false;
         };
         let start = out.len();
-        let mut skip_to = 0;
         for cell in &rt.cells {
-            if cell.col < cols.start || cell.col < skip_to {
+            if cell.col < cols.start {
                 continue;
             }
             if cell.col >= cols.end {
                 break;
-            }
-            if let Some((n, s)) = subst.run(rt.extras, cell.col) {
-                out.push_str(&s);
-                skip_to = cell.col + n.max(1);
-                continue;
             }
             out.push_str(&rt.buf[cell.text.clone()]);
         }
@@ -334,13 +371,13 @@ impl Term {
     }
 
     fn wraps(&self, line: u64) -> bool {
-        self.row_text_at(line).is_some_and(|r| r.wrapped)
+        self.row_door(line, &NoSubst).is_some_and(|r| r.wrapped)
     }
 
     /// The edge of the word at `p`, across wrapped rows.
     fn word_edge(&self, p: Point, right: bool) -> Point {
         let is_sep = |s: &str| s.chars().all(|c| SEPARATORS.contains(c));
-        let Some(rt) = self.row_text_at(p.line) else {
+        let Some(rt) = self.row_door(p.line, &NoSubst) else {
             return p;
         };
         let Some(k) = rt
@@ -363,7 +400,7 @@ impl Term {
                     }
                     k += 1;
                 } else if rt.wrapped && line < self.last_line() {
-                    let Some(next) = self.row_text_at(line + 1) else {
+                    let Some(next) = self.row_door(line + 1, &NoSubst) else {
                         break;
                     };
                     if next
@@ -385,7 +422,7 @@ impl Term {
                 }
                 k -= 1;
             } else if line > self.first_line() && self.wraps(line - 1) {
-                let Some(prev) = self.row_text_at(line - 1) else {
+                let Some(prev) = self.row_door(line - 1, &NoSubst) else {
                     break;
                 };
                 if prev
@@ -412,6 +449,11 @@ impl Term {
     /// The selection as text (design §8.3): wrapped rows join without a newline, trailing blanks trimmed, spacers
     /// skipped, clusters whole, a block line by line.
     pub fn selection_text(&self) -> Option<String> {
+        self.selection_text_with(&NoSubst)
+    }
+
+    /// [`Term::selection_text`] through a substitution (objects' design §15, 1.2).
+    pub fn selection_text_with(&self, subst: &dyn RunSubst) -> Option<String> {
         let s = self.core.selection?;
         let (a, b) = s.ordered();
         let mut out = String::new();
@@ -427,7 +469,7 @@ impl Term {
                     },
                 ),
             };
-            let wraps = self.row_text(line, from..to, &NoSubst, &mut out);
+            let wraps = self.row_text(line, from..to, subst, &mut out);
             if line != b.line && (!wraps || s.kind == SelKind::Block) {
                 out.push('\n');
             }
@@ -439,6 +481,11 @@ impl Term {
 
     /// Every match of `query` (plain text, case ignored) over the scrollback and the screen, by logical lines.
     pub fn find_all(&self, query: &str) -> Vec<Match> {
+        self.find_all_with(query, &NoSubst)
+    }
+
+    /// [`Term::find_all`] through a substitution: find sees what copy gives (objects' design §15, 1.2; review M6).
+    pub fn find_all_with(&self, query: &str, subst: &dyn RunSubst) -> Vec<Match> {
         let q: Vec<char> = query.chars().map(fold).collect();
         if q.is_empty() {
             return Vec::new();
@@ -450,7 +497,7 @@ impl Term {
             // a logical line: its characters with their places
             let mut chars: Vec<(char, Point)> = Vec::new();
             let start = line;
-            while let Some(rt) = self.row_text_at(line) {
+            while let Some(rt) = self.row_door(line, subst) {
                 for c in &rt.cells {
                     for ch in rt.buf[c.text.clone()].chars() {
                         chars.push((fold(ch), Point { line, col: c.col }));
