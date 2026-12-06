@@ -178,9 +178,11 @@ def test_the_preference_lists_are_fonts_rs_own():
 
 def test_the_folders_are_fontdbs_on_each_os(tmp_path):
     env = {"SYSTEMROOT": r"C:\Windows", "USERPROFILE": r"C:\Users\u"}
+    # (joined as the function joins them, on this host's paths: on Linux "C:\Windows" / "Fonts" is "C:\Windows/Fonts")
+    home = Path(r"C:\Users\u") / "AppData"
     assert xiu_font.font_dirs("win32", env) == [
-        Path(r"C:\Windows\Fonts"), Path(r"C:\Users\u\AppData\Local\Microsoft\Windows\Fonts"),
-        Path(r"C:\Users\u\AppData\Roaming\Microsoft\Windows\Fonts")]
+        Path(r"C:\Windows") / "Fonts", home / "Local" / "Microsoft" / "Windows" / "Fonts",
+        home / "Roaming" / "Microsoft" / "Windows" / "Fonts"]
     assert xiu_font.font_dirs("win32", {}) == [Path("C:\\Windows\\Fonts\\")]
     conf = tmp_path / "fonts.conf"
     conf.write_text('<fontconfig><dir>/usr/share/fonts</dir><dir prefix="xdg">fonts</dir><dir>~/.fonts</dir>'
