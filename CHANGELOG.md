@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased: 0.23.0+symbols (the corner's symbols; the landing version is decided at merge)
+
+The user, 2026-12-06: "change the dots on the corner of the terminal to symbols about the same size, same effect, same
+deal, first one (left to right) is circle, triangle, square then X"; colours "RGBY" in that order; the square and the
+X are new with no job yet. Built and tested in its own worktree (branch `xiu-corner-symbols`); logs in
+Desktop/planning/logs/2026-12-06/xiu-corner-symbols/.
+
+- **Four symbols on the dots' row** (`xiu_core::controls::Symbol`): the circle (red, the shell's text, as before), an
+  upward equilateral triangle as wide as the 12 px box (green, the window's controls: the green dot until now), a 10 px
+  square (blue #3D8BFF, rim #2A6FDB) and an X of two 4 px strokes from corner to corner of the box (yellow #FEBC2E, rim
+  #DEA123). Centres 14, 34, 54 and 74 across, 14 down at scale 1 (20 px apart); each coloured while on and the same
+  grey (#D0D0D0, rim #B8B8B8) while off, the hand cursor over each, natively and in a browser.
+- **Targets**: each a 30 px square cut at the midpoints between neighbours (`controls::SPLITS_X_PX`: 24, 44, 64), so
+  none overlaps; the triangle's now ends at 44 (it reached 49), the X's at 89 (`SYMBOLS_END_X_PX`); the top strip moves
+  the window right of 89 (and under the targets, 29 to 32 px down, as before).
+- **The square and the X**: per window or page, grey at start (`SYMBOL_LIT_AT_START`), a click or a tap lights or greys
+  each (`Action::ToggleSquare`, `Action::ToggleCross`: the window and the page log the state and draw again) and does
+  nothing else; no shortcut. `Chrome` carries `square` and `cross` (`Chrome::lit` for any symbol).
+- **The smallest window**: 240 x 100 px (was 200 x 100): the symbols' targets end at 89 and the three 46 px buttons
+  need 138 more.
+- **Drawing** (`xiu_render::toggle`): every symbol is made of convex pieces drawn as rings offset from their edges with
+  the circle's own profile (fill, a pixel's blend into the 1 px rim, a one-pixel alpha edge), the outer bands of every
+  piece first so the X's strokes cover each other's rims where they cross; the circle's vertices are the ones it had.
+- **Snapshot**: `--square` and `--cross` draw them lit (they need no `--controls`); `--help` and the docs say symbols
+  where they said dots.
+- **Tests**: places and sizes at several scales, the four targets meeting at the midpoints without overlap, a click or
+  a tap on each toggling only its own state (the square and the X changing nothing else), the strip right of the last
+  target, the smallest window keeping the buttons clear, each shape sampled against the shape asked for (opaque inside,
+  clear outside, the alpha across its edge, fill and rim), the colours, the X's crossing, the snapshot flags and the
+  window's and the page's arms; twelve of them were seen failing with their fix undone.
+
 ## Unreleased: step 0's C1 addendum (before 0.23.1)
 
 Step 0's review and verify asked for a short C1 addendum, and you allowed it on C1's rules (objects' design §19,
