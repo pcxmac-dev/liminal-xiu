@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.23.1 (2026-12-05)
+
+Xiu as a real terminal, step 1: the emulator (O7·T10, design §19 step 1; C1 and its addendum's findings). Nothing
+changes in the window or the page yet: the window takes the emulator at 0.23.4, the page at 0.23.5.
+
+- **xiu-term** (new; no I/O and no threads; native and wasm32-unknown-unknown): a tab's emulator, bytes in, a screen
+  out (design §5).
+  - **The parser**: `vte` 0.15 (default features only), with Xiu's own **OSC reader** in front of it (§5.10): it finds
+    `ESC ]` across reads, gives vte a CAN in its place, and collects the string itself to BEL, ST or `ESC \`, cut by
+    CAN or SUB as vte would; 1 MiB for OSC 52 and 4 KiB for every other string, the rest dropped until its end and
+    counted. Its cost on text with no OSC is within the bench's noise.
+  - **Found in vte 0.15.0**: a character split across two `advance` calls takes the character after it with it when
+    another incomplete one follows within three bytes (`advance_partial_utf8` returns the bytes it parsed, not the
+    first character's). The reader holds an incomplete UTF-8 tail back to the next read, so vte never sees a split
+    character; a differential test (vte alone on the whole stream, against the reader on every split) holds it.
+  - **The screen** (§5.2 to §5.9): a ring of rows of 16-byte cells (clusters of at most 16 code points, wide cells
+    and their spacers, links and underline colours interned), the alternate screens, top and bottom margins
+    (DECSTBM), origin mode, the pending wrap, tabs, REP clamped to the cells left plus one screen, insert and delete,
+    ED 2 keeping the screen in the scrollback and ED 3 emptying it, DEC special graphics, DECSC/DECRC, DECSTR item by
+    item and RIS. Widths as the program counts them (`unicode-width`, the profile's ambiguous-wide setting) or, in an
+    inbox ConPTY tab, as conhost does (C1).
+  - **The scrollback** (§5.6): compact rows (their text and style runs), 10,000 rows and 32 MiB a tab, 256 MiB for
+    all tabs together taken from the largest; a scrolled row's blank tail found eight cells at a time.
+  - **Reflow** (§5.8): logical lines rewrapped narrower and wider with the cursor kept in its line and its pending
+    wrap kept. In an inbox ConPTY tab rows are never pulled back from the scrollback, the screen's top row always
+    begins a line (C1's ps-resize-inbox lost line 26's head when a line was joined across the scrollback, then
+    repainted by conhost), and a shorter screen loses blank rows below the cursor before pushing rows up (the
+    addendum's M5).
+  - **The replies** (§5.12), byte for byte: DA1 `CSI ? 62 ; 22 c`, DA2, XTVERSION, DSR, CPR, DECXCPR, DECRQM for every
+    mode, DECRQSS (`m`, `r`, ` q`), XTGETTCAP (`TN`, `Co`, `colors`, `RGB`), XTWINOPS 14, 16, 18, 22 and 23; colour
+    queries for OSC 4, 10, 11 and 12. Nothing a program sent is ever in a reply; the queue is capped at 64 KiB and
+    counted past it. OSC 52 reads are refused and counted; titles (OSC 0 and 2, a stack of 10) are cleaned of
+    controls, bidirectional and invisible marks; OSC 7, 8 and 133 kept; 9, 777 and 1337 ignored; anything else kept
+    by its shape only.
+  - **The encoders** (§6): keys (xterm's tables, the modifiers, DECCKM, DECKPAM; the keypad follows NumLock whatever
+    DECKPAM says), the mouse (9, 1000, 1002 and 1003, in the default or the SGR encoding) and the wheel as
+    arrow keys in the alternate screen, paste (C0 and C1 controls but tab, LF and CR taken out; bracketed under
+    2004, LF to CR otherwise; over 1 MiB refused; a line break asks first without 2004, or in text a program put on
+    the clipboard lately), focus.
+  - **Selection, copy and find** (§8): by character, word and line, across the scrollback and the screen, kept while
+    rows scroll; copy joins wrapped rows; find returns every match and the next one.
+  - **Links** (§8.6): what opening an OSC 8 address does, without I/O: `http` and `https` open, a `file:` link
+    reveals its folder and never runs the file, every other scheme is refused with the reason.
+- **Objects' reservations** (objects' design §15, 1.1 to 1.5), each with its test: OSC 20462 claimed, taken within its
+  cap, never answered and never drawn, counted by its shape until objects step 1 (1.1); `Term::row_text`, the one way
+  copy and find read a row, taking a substitution for runs of cells, none yet (1.2); a per-row extras index that
+  follows its row through scrolling, ED 2, reflow and RIS and is released exactly once (1.3); a never-rewrap flag,
+  clipped narrower and whole again wider, never joined into a wrap (1.4); plane 16's private use area pinned at one
+  column, two with the wide setting, one in an inbox tab (1.5).
+- **Tests**: 77 unit tests (every reply byte for byte, the reservations, reflow a → b → a, inbox resizes, generated
+  streams that never panic and keep the screen's invariants, chunking that never changes the screen, two goldens);
+  `tests/c1_replay.rs` replays C1's inbox recordings when `XIU_C1_RECORDINGS` names their folders (18 resizes: every
+  line kept, conhost's repaint changes no row), and skips otherwise; the recordings are not in the repository.
+  34 mutations of this step's rules (each reservation, the reader's carry, CAN and caps, the inbox rules, REP's
+  clamp, ED 2 and 3, the cleaning of titles and pastes, NumLock, the reply cap, the scroll's scan) each make a test
+  fail.
+- **The bench** (`cargo bench -p xiu-term`, design §17; release, 240 × 67, 64 KiB reads, best of five over 32 MiB):
+
+  | Measure | Target | 0.23.1 |
+  |---|---|---|
+  | plain ASCII lines | ≥ 200 MB/s | 185 to 191 MB/s: **short** |
+  | SGR every few characters | ≥ 80 MB/s | 110 MB/s |
+  | dense cells (vtebench's) | ≥ 40 MB/s | 245 MB/s |
+  | CJK and emoji | ≥ 50 MB/s | 91 MB/s |
+  | the OSC reader's cost | ≤ 5 % | 0.1 % (−1.3 % in another run: noise) |
+  | memory per tab | ≤ 4 MiB plus its scrollback | 0.49 MiB for both screens; 10,000 rows of scrollback 1.69 MiB |
+  | the same in WASM (Edge) | ≥ a third of native | not measured yet (the page takes the emulator at 0.23.5) |
+
+  Without a target: printing alone (CR, no line feed) 367 MB/s; a structured stream of every family 24 MB/s; 1 MiB of
+  `CSI 65535 b`, the REP clamp's worst case, 3.1 s; reflow with a full scrollback 28 ms narrower and 26 ms wider. Plain
+  lines lose most of their time where a row goes into the scrollback: its text allocated (and the evicted one freed)
+  and the push (about 100 ns a line).
+- **CI**: xiu-term is checked and built for wasm32-unknown-unknown in the xiu-web job.
+- **Licences** (D21): vte 0.15.0 (Apache-2.0 OR MIT; MIT taken), new to the lock; LICENSE.md counts 315 entries.
+
 ## Unreleased: 0.23.0+symbols (the corner's symbols; the landing version is decided at merge)
 
 The user, 2026-12-06: "change the dots on the corner of the terminal to symbols about the same size, same effect, same

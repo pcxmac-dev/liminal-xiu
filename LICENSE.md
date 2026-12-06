@@ -4,7 +4,7 @@
 
 Everything in this repository is Liminal's own code, released under the **BSD Zero Clause License (0BSD)**: the Python
 login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-scheme, xiu-render, xiu-app, and
-since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`). The
+since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`; since 0.23.1 xiu-term, the emulator). The
 full text is in [LICENSE](LICENSE). You may use, copy, modify and distribute it for any purpose, with or without a fee,
 and nothing is asked of you in return: no notice to keep, no credit to give, no conditions. It comes with no warranty.
 (Until 2026-12-03 the Rust workspace said `license = "MIT"`; it now says `0BSD`.)
@@ -59,15 +59,23 @@ were already in the lock: **parking_lot** 0.12.5 (MIT OR Apache-2.0; the tab's l
 own SHA-256) and the ones xiu-app and xiu-core named already. No crate is new to the lock: its third-party entries are
 unchanged.
 
+Since 0.23.1 (the emulator, O7·T10 design §19 step 1) **xiu-term** brings one crate new to the lock: **vte** 0.15.0
+(Apache-2.0 OR MIT; Liminal takes MIT, D21), the escape-sequence parser, default features only (`std`). Its own
+dependencies, **arrayvec** 0.7.9 (MIT OR Apache-2.0) and **memchr** 2.8.3 (Unlicense OR MIT), were in the lock
+already; xiu-term also names memchr and **unicode-width** 0.2.3 (MIT OR Apache-2.0) directly. vte's optional
+dependencies (`log`, `bitflags`, `cursor-icon`, `serde`) come only with features Xiu does not take, and are not in the
+lock through it. vte is compiled into Xiu once the window or the page uses the emulator (0.23.4 and 0.23.5); its notice
+then goes into the notices file below with the rest.
+
 **Microsoft's ConPTY package** (`Microsoft.Windows.Console.ConPTY` 1.25.261109001 from nuget.org, `conpty.dll` and
 `OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
 outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
 asked first and would carry its MIT notice.
 
-The lock file holds 313 `[[package]]` entries (counted 2026-12-05, two more than at 0.22.10: xiu-pty and xiu-pty-host):
-7 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty and xiu-pty-host in this repository, xiu-demos from
-plugin-xiu-demos) and 306 third-party crates. Their licence families, as each crate declares them (recounted
-2026-12-05 from `cargo metadata --locked`, the 306 exactly): MIT OR Apache-2.0 in its spellings (186), MIT (64),
+The lock file holds 315 `[[package]]` entries (counted 2026-12-05 at 0.23.1, two more than at 0.23.0: xiu-term and vte):
+8 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty, xiu-pty-host and xiu-term in this repository, xiu-demos
+from plugin-xiu-demos) and 307 third-party crates. Their licence families, as each crate declares them (recounted
+2026-12-05 from `cargo metadata --locked`; vte the one new): MIT OR Apache-2.0 in its spellings (187), MIT (64),
 Apache-2.0 (11), Unlicense OR MIT (6), choices including Zlib (17), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 (4), Zlib (3), BSD-3-Clause (2), BSD-2-Clause (1), ISC (1), BSL-1.0 (2: clipboard-win and error-code, Windows),
 Apache-2.0 AND MIT (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1: unicode-ident, Unicode data), choices offering BSD or
@@ -75,8 +83,8 @@ Apache-2.0 AND MIT (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1: unicode-ident, U
 Liminal takes Apache-2.0) and **r-efi** (MIT OR Apache-2.0 OR LGPL-2.1-or-later: built for UEFI targets only, never
 here). The 2026-12-03 count (309, with Unlicense OR MIT 9, Zlib choices 14 and three UNKNOWN) differs: the three it
 called UNKNOWN, **objc2-app-kit**, **objc2-core-graphics** and **objc2-io-surface** 0.3.2 (macOS-only, through arboard,
-never built here), declare Zlib OR Apache-2.0 OR MIT in the registry's metadata, and the lock holds six Unlicense OR
-MIT crates (aho-corasick, memchr, same-file, termcolor, walkdir, winapi-util), not nine.
+never built here), declare Zlib OR Apache-2.0 OR MIT in the registry's metadata, and the lock holds six Unlicense OR MIT
+crates (aho-corasick, memchr, same-file, termcolor, walkdir, winapi-util), not nine.
 
 All of these are notice-only for us: a distributed Xiu executable or `.wasm` must carry each crate's copyright notice
 and licence text (Apache-2.0 also asks for any NOTICE file; none of these crates has one). Some crates ship no licence

@@ -1,0 +1,44 @@
+//! Liminal Xiu's terminal emulator (O7·T10, design §5; Xiu 0.23.1): bytes in, a screen out.
+//!
+//! No I/O and no threads: it builds natively and for wasm32-unknown-unknown (design §3.1). The window or the page
+//! feeds it a tab's output ([`Term::advance`]), draws its screen, writes its replies to the pty
+//! ([`Term::take_replies`]) and shows its events in the chrome ([`Term::take_events`]). The keys, the mouse, paste
+//! and focus are encoded by [`input`]; selection, copy and find read rows through [`Term::row_text`].
+//!
+//! The parser is `vte` 0.15 (default features), with Xiu's own OSC reader in front of it ([`osc`]); CSI, OSC and SGR
+//! are decoded here.
+
+pub mod cell;
+mod dispatch;
+mod dump;
+pub mod grid;
+pub mod input;
+pub mod links;
+pub mod osc;
+mod reflow;
+mod screen;
+pub mod scrollback;
+pub mod select;
+pub mod tables;
+mod term;
+#[doc(hidden)]
+pub mod testing;
+pub mod width;
+
+#[cfg(test)]
+mod tests;
+
+pub use dispatch::{DA1, DA2, base64_decode, clean_title, format_color, parse_color};
+pub use term::{
+    Charset, Config, Counts, Cursor, CursorShape, EVENTS_MAX, Event, MAX_COLS, MAX_ROWS, MIN_COLS,
+    MIN_ROWS, Modes, MouseMode, REPLIES_MAX, Saved, Shape, TabKind, Term, Theme, palette,
+};
+
+impl Term {
+    /// A new size (design §7): the primary screen and the scrollback reflow at once (§5.8, and C1's rules on inbox
+    /// ConPTY tabs), the alternate screen is cut or padded. Clamped to 2 × 1 and 1,000 × 500.
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.core.damage = self.core.damage.wrapping_add(1).max(1);
+        self.core.resize(cols, rows);
+    }
+}

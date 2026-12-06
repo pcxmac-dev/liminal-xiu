@@ -1,0 +1,21 @@
+[package]
+name = "xiu-term"
+description = "Liminal Xiu's terminal emulator: bytes in, a screen out; no I/O, no threads (native and wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Built natively and for wasm32-unknown-unknown (design §3.1): nothing here may need a thread, a file or a clock.
+[dependencies]
+# the parser (design §5.1): default features only (std); not its `ansi` feature, our own code decodes CSI, OSC and
+# SGR. MIT taken of its Apache-2.0 OR MIT (D21); it brings arrayvec and memchr, both in the lock already
+vte = { version = "0.15", default-features = false, features = ["std"] }
+memchr = "2.8"
+unicode-width.workspace = true
+
+# design §17's emulator measures, in-process on generated buffers (`cargo bench -p xiu-term`); starts nothing
+[[bench]]
+name = "term"
+harness = false

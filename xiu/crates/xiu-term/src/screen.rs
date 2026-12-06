@@ -1,0 +1,849 @@
+//! What the sequences do to the screen (design §5.3 to §5.9): printing with widths and the pending wrap, the cursor,
+//! erasing, inserting and deleting, scrolling into the scrollback, the alternate screens, saved cursors and resets.
+
+use crate::cell::{CLUSTER_BIT, Cell, flags};
+use crate::grid::WRAPPED;
+use crate::scrollback::{Tables, compact_within};
+use crate::tables::{CLUSTER_MAX, Extra, Link};
+use crate::term::{Charset, Core, Cursor, Modes, Saved, default_tabs};
+
+/// DEC Special Graphics for 0x5F to 0x7E (design §5.9), as xterm draws it.
+const GRAPHICS: [char; 32] = [
+    ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─',
+    '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
+];
+
+impl Core {
+    #[inline]
+    pub(crate) fn touch(&mut self, row: usize) {
+        let g = self.damage;
+        self.grid_mut().row_mut(row).damage = g;
+        if self.selection.is_some() {
+            self.selection_touched(row);
+        }
+    }
+
+    pub(crate) fn touch_rows(&mut self, from: usize, to: usize) {
+        if from == 0 && to + 1 >= self.rows {
+            // the whole screen: one mark, not a row each (a scroll moves every row)
+            self.screen_damage = self.damage;
+            if self.selection.is_some() {
+                for r in 0..self.rows {
+                    self.selection_touched(r);
+                }
+            }
+            return;
+        }
+        for r in from..=to.min(self.rows - 1) {
+            self.touch(r);
+        }
+    }
+
+    fn selection_touched(&mut self, row: usize) {
+        let abs = if self.alt_on {
+            row as u64
+        } else {
+            self.abs_row(row)
+        };
+        if let Some(sel) = &self.selection
+            && sel.covers_row(abs, self.alt_on)
+        {
+            self.selection = None;
+        }
+    }
+
+    // ---- printing ----
+
+    #[inline]
+    pub(crate) fn print_char(&mut self, c: char) {
+        // the common case first: printable ASCII in ASCII, no pending wrap, no insert mode, no selection, over a
+        // cell that is not half of a wide character
+        if (' '..='~').contains(&c)
+            && self.cur.g[self.cur.gl] == Charset::Ascii
+            && !self.cur.pending
+            && !self.modes.insert
+            && self.selection.is_none()
+        {
+            let (col, cols, pen) = (self.cur.col, self.cols, self.cur.pen);
+            let (damage, now, row) = (self.damage, self.now, self.cur.row);
+            let r = if self.alt_on {
+                self.alt.row_mut(row)
+            } else {
+                self.primary.row_mut(row)
+            };
+            let cell = &mut r.cells[col];
+            if cell.flags & (flags::WIDE | flags::SPACER) == 0 {
+                *cell = Cell {
+                    ch: c as u32,
+                    fg: pen.fg,
+                    bg: pen.bg,
+                    flags: pen.flags,
+                    extra: pen.extra,
+                };
+                r.damage = damage;
+                if r.time == 0 {
+                    r.time = now;
+                }
+                self.last_char = Some(c);
+                if col + 1 >= cols {
+                    self.cur.pending = self.modes.autowrap;
+                } else {
+                    self.cur.col = col + 1;
+                }
+                return;
+            }
+        }
+        let c = if self.cur.g[self.cur.gl] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
+            GRAPHICS[c as usize - 0x5f]
+        } else {
+            c
+        };
+        let w = self.widths.width(c);
+        if w == 0 {
+            self.print_zero_width(c);
+        } else {
+            self.print_cell(c, w);
+        }
+    }
+
+    fn print_cell(&mut self, c: char, w: usize) {
+        let cols = self.cols;
+        if self.cur.pending {
+            if self.modes.autowrap {
+                self.wrap_line();
+            } else {
+                self.cur.pending = false;
+            }
+        }
+        if w == 2 && self.cur.col + 1 >= cols {
+            if !self.modes.autowrap || cols < 2 {
+                // with autowrap off a wide character at the last column is dropped and the cursor stays (as
+                // Alacritty does; xterm's own rule is the same in effect: nothing straddles the edge)
+                return;
+            }
+            let row = self.cur.row;
+            let lead = Cell {
+                flags: flags::LEADING,
+                ..self.blank()
+            };
+            self.clear_pair_at(row, cols - 1);
+            self.grid_mut().row_mut(row).cells[cols - 1] = lead;
+            self.wrap_line();
+        }
+        if self.modes.insert {
+            self.insert_blanks(self.cur.row, self.cur.col, w);
+        }
+        let (row, col) = (self.cur.row, self.cur.col);
+        self.clear_pair_at(row, col);
+        if w == 2 {
+            self.clear_pair_at(row, col + 1);
+        }
+        let pen = self.cur.pen;
+        let (damage, now) = (self.damage, self.now);
+        let r = self.grid_mut().row_mut(row);
+        r.cells[col] = Cell {
+            ch: c as u32,
+            fg: pen.fg,
+            bg: pen.bg,
+            flags: pen.flags | ((w as u16 - 1) * flags::WIDE),
+            extra: pen.extra,
+        };
+        if w == 2 {
+            r.cells[col + 1] = Cell {
+                ch: ' ' as u32,
+                fg: pen.fg,
+                bg: pen.bg,
+                flags: pen.flags | flags::SPACER,
+                extra: pen.extra,
+            };
+        }
+        r.damage = damage;
+        if r.time == 0 {
+            r.time = now;
+        }
+        if self.selection.is_some() {
+            self.selection_touched(row);
+        }
+        self.last_char = Some(c);
+        let next = col + w;
+        if next >= cols {
+            self.cur.col = cols - 1;
+            self.cur.pending = self.modes.autowrap;
+        } else {
+            self.cur.col = next;
+        }
+    }
+
+    /// Overwriting either half of a wide character clears both.
+    fn clear_pair_at(&mut self, row: usize, col: usize) {
+        let cols = self.cols;
+        if col >= cols {
+            return;
+        }
+        let blank = self.blank();
+        let r = self.grid_mut().row_mut(row);
+        let cell = r.cells[col];
+        if cell.is_spacer() && col > 0 {
+            r.cells[col - 1] = blank;
+            r.cells[col] = blank;
+        } else if cell.is_wide() && col + 1 < cols {
+            r.cells[col + 1] = blank;
+            r.cells[col] = blank;
+        }
+    }
+
+    /// A zero-width character joins the cell before it (design §5.3): after a pending wrap, the last column's cell;
+    /// after a wide spacer, the wide character; at column 0 it stands alone over a blank. The cursor stays.
+    fn print_zero_width(&mut self, c: char) {
+        let (row, mut col) = (self.cur.row, self.cur.col);
+        if !self.cur.pending {
+            if col == 0 {
+                let pen = self.cur.pen;
+                let ch = match self.clusters.add(vec![' ', c].into_boxed_slice()) {
+                    Some(i) => CLUSTER_BIT | i,
+                    None => self.full_clusters(vec![' ', c]),
+                };
+                if ch == 0 {
+                    return;
+                }
+                self.clear_pair_at(row, 0);
+                let r = self.grid_mut().row_mut(row);
+                r.cells[0] = Cell {
+                    ch,
+                    fg: pen.fg,
+                    bg: pen.bg,
+                    flags: pen.flags,
+                    extra: pen.extra,
+                };
+                self.touch(row);
+                return;
+            }
+            col -= 1;
+        }
+        if col > 0 && self.grid().row(row).cells[col].is_spacer() {
+            col -= 1;
+        }
+        let cell = self.grid().row(row).cells[col];
+        let mut chars: Vec<char> = if cell.is_cluster() {
+            self.clusters.get(cell.ch & !CLUSTER_BIT).to_vec()
+        } else {
+            vec![char::from_u32(cell.ch).unwrap_or(' ')]
+        };
+        if chars.len() >= CLUSTER_MAX {
+            self.counts.marks_dropped += 1;
+            return;
+        }
+        chars.push(c);
+        let ch = match self.clusters.add(chars.clone().into_boxed_slice()) {
+            Some(i) => CLUSTER_BIT | i,
+            None => self.full_clusters(chars),
+        };
+        if ch == 0 {
+            return;
+        }
+        self.grid_mut().row_mut(row).cells[col].ch = ch;
+        self.touch(row);
+    }
+
+    /// The cluster table is full: collect what nothing on the screens holds, then try once more; 0 when still full
+    /// (the mark is dropped and counted).
+    fn full_clusters(&mut self, chars: Vec<char>) -> u32 {
+        self.counts.clusters_full += 1;
+        let mut used = vec![false; self.clusters.capacity_index()];
+        for g in [&self.primary, &self.alt] {
+            for r in g.iter() {
+                for c in &r.cells {
+                    if c.is_cluster()
+                        && let Some(u) = used.get_mut((c.ch & !CLUSTER_BIT) as usize)
+                    {
+                        *u = true;
+                    }
+                }
+            }
+        }
+        self.clusters.collect(&used);
+        match self.clusters.add(chars.into_boxed_slice()) {
+            Some(i) => CLUSTER_BIT | i,
+            None => {
+                self.counts.marks_dropped += 1;
+                0
+            }
+        }
+    }
+
+    /// REP: the last printed character again, clamped to the cells left before the region's end plus at most one
+    /// screen of scrolled rows (design §5.2).
+    pub(crate) fn repeat(&mut self, n: usize) {
+        let Some(c) = self.last_char else { return };
+        let left =
+            (self.bottom.saturating_sub(self.cur.row)) * self.cols + (self.cols - self.cur.col);
+        let max = left + self.rows * self.cols;
+        if n > max {
+            self.counts.rep_clamped += 1;
+        }
+        let n = n.min(max);
+        if self.widths.width(c) != 1
+            || self.modes.insert
+            || self.cur.g[self.cur.gl] == Charset::Graphics
+        {
+            for _ in 0..n {
+                self.print_char(c);
+            }
+            return;
+        }
+        // a narrow character: whole runs of cells at a time
+        let pen = self.cur.pen;
+        let cell = Cell {
+            ch: c as u32,
+            fg: pen.fg,
+            bg: pen.bg,
+            flags: pen.flags,
+            extra: pen.extra,
+        };
+        let mut left = n;
+        while left > 0 {
+            if self.cur.pending {
+                if !self.modes.autowrap {
+                    break;
+                }
+                self.wrap_line();
+            }
+            let (row, col, cols) = (self.cur.row, self.cur.col, self.cols);
+            let k = left.min(cols - col);
+            self.clear_pair_at(row, col);
+            self.clear_pair_at(row, col + k - 1);
+            let now = self.now;
+            let r = self.grid_mut().row_mut(row);
+            r.cells[col..col + k].fill(cell);
+            if r.time == 0 {
+                r.time = now;
+            }
+            self.touch(row);
+            left -= k;
+            if col + k >= cols {
+                self.cur.col = cols - 1;
+                self.cur.pending = self.modes.autowrap;
+                if !self.modes.autowrap {
+                    break;
+                }
+            } else {
+                self.cur.col = col + k;
+            }
+        }
+    }
+
+    // ---- line feeds and scrolling ----
+
+    pub(crate) fn wrap_line(&mut self) {
+        let row = self.cur.row;
+        self.grid_mut().row_mut(row).flags |= WRAPPED;
+        self.linefeed();
+        self.cur.col = 0;
+        self.cur.pending = false;
+    }
+
+    /// IND and LF: down a row, scrolling the region at its bottom.
+    pub(crate) fn linefeed(&mut self) {
+        self.cur.pending = false;
+        if self.cur.row == self.bottom {
+            self.scroll_up(1);
+        } else if self.cur.row + 1 < self.rows {
+            self.cur.row += 1;
+        }
+    }
+
+    /// RI: up a row, scrolling the region down at its top.
+    pub(crate) fn reverse_index(&mut self) {
+        self.cur.pending = false;
+        if self.cur.row == self.top {
+            self.scroll_down(1);
+        } else if self.cur.row > 0 {
+            self.cur.row -= 1;
+        }
+    }
+
+    /// The top row of the primary screen into the scrollback.
+    pub(crate) fn push_to_scrollback(&mut self, row: usize) -> usize {
+        let r = self.primary.row(row);
+        let n = r.exact_len();
+        let sb_row = {
+            let t = Tables {
+                clusters: &mut self.clusters,
+                extras: &mut self.extras,
+                links: &mut self.links,
+            };
+            compact_within(r, n, &t)
+        };
+        let gone = self.sb.push(sb_row, &mut self.row_extras);
+        self.counts.scrollback_evicted += gone as u64;
+        n
+    }
+
+    /// Scrolls the region up `n` rows. Rows leaving the top of the primary screen go into the scrollback when the
+    /// region begins at the first row (design §5.6); others are let go.
+    pub(crate) fn scroll_up(&mut self, n: usize) {
+        let (top, bottom) = (self.top, self.bottom);
+        let n = n.min(bottom - top + 1);
+        let into_sb = !self.alt_on && top == 0;
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        for _ in 0..n {
+            // the cells written, past which the row is blank already
+            let written = if into_sb {
+                self.push_to_scrollback(0)
+            } else {
+                let idx = self.grid().row(top).extras;
+                self.row_extras.release(idx);
+                cols
+            };
+            if top == 0 && bottom == self.rows - 1 {
+                self.grid_mut()
+                    .rotate_up()
+                    .reset_within(cols, written, blank, damage);
+            } else {
+                for i in top..bottom {
+                    self.grid_mut().swap(i, i + 1);
+                }
+                self.grid_mut().row_mut(bottom).reset(cols, blank, damage);
+            }
+        }
+        self.touch_rows(top, bottom);
+    }
+
+    pub(crate) fn scroll_down(&mut self, n: usize) {
+        let (top, bottom) = (self.top, self.bottom);
+        let n = n.min(bottom - top + 1);
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        for _ in 0..n {
+            let idx = self.grid().row(bottom).extras;
+            self.row_extras.release(idx);
+            for i in (top..bottom).rev() {
+                self.grid_mut().swap(i, i + 1);
+            }
+            self.grid_mut().row_mut(top).reset(cols, blank, damage);
+        }
+        self.touch_rows(top, bottom);
+    }
+
+    // ---- the cursor ----
+
+    pub(crate) fn goto(&mut self, row: usize, col: usize) {
+        self.cur.row = row.min(self.rows - 1);
+        self.cur.col = col.min(self.cols - 1);
+        self.cur.pending = false;
+    }
+
+    /// CUP and HVP: 1-based, relative to the region under origin mode.
+    pub(crate) fn goto_origin(&mut self, row: usize, col: usize) {
+        if self.modes.origin {
+            let r = (self.top + row.saturating_sub(1)).min(self.bottom);
+            self.goto(r, col.saturating_sub(1));
+        } else {
+            self.goto(row.saturating_sub(1), col.saturating_sub(1));
+        }
+    }
+
+    pub(crate) fn up(&mut self, n: usize) {
+        let floor = if self.cur.row >= self.top {
+            self.top
+        } else {
+            0
+        };
+        let r = self.cur.row.saturating_sub(n).max(floor);
+        self.goto(r, self.cur.col);
+    }
+
+    pub(crate) fn down(&mut self, n: usize) {
+        let ceil = if self.cur.row <= self.bottom {
+            self.bottom
+        } else {
+            self.rows - 1
+        };
+        let r = (self.cur.row + n).min(ceil);
+        self.goto(r, self.cur.col);
+    }
+
+    pub(crate) fn tab_forward(&mut self, n: usize) {
+        let mut col = self.cur.col;
+        for _ in 0..n {
+            match (col + 1..self.cols).find(|&c| self.tabs[c]) {
+                Some(c) => col = c,
+                None => {
+                    col = self.cols - 1;
+                    break;
+                }
+            }
+        }
+        self.cur.col = col;
+        self.cur.pending = false;
+    }
+
+    pub(crate) fn tab_back(&mut self, n: usize) {
+        let mut col = self.cur.col;
+        for _ in 0..n {
+            match (0..col).rev().find(|&c| self.tabs[c]) {
+                Some(c) => col = c,
+                None => {
+                    col = 0;
+                    break;
+                }
+            }
+        }
+        self.cur.col = col;
+        self.cur.pending = false;
+    }
+
+    // ---- erasing, inserting, deleting ----
+
+    /// Erases cells `from..to` of a row (bce), with the wide pairs at the edges.
+    pub(crate) fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
+        let to = to.min(self.cols);
+        if from >= to {
+            return;
+        }
+        self.clear_pair_at(row, from);
+        self.clear_pair_at(row, to - 1);
+        let blank = self.blank();
+        let r = self.grid_mut().row_mut(row);
+        for c in &mut r.cells[from..to] {
+            *c = blank;
+        }
+        self.touch(row);
+    }
+
+    fn erase_row(&mut self, row: usize) {
+        let cols = self.cols;
+        self.erase_cells(row, 0, cols);
+        self.grid_mut().row_mut(row).flags &= !WRAPPED;
+    }
+
+    /// EL 0, 1 and 2.
+    pub(crate) fn erase_line(&mut self, mode: u16) {
+        let (row, col) = (self.cur.row, self.cur.col);
+        match mode {
+            0 => {
+                self.erase_cells(row, col, self.cols);
+                self.grid_mut().row_mut(row).flags &= !WRAPPED;
+            }
+            1 => self.erase_cells(row, 0, col + 1),
+            2 => self.erase_row(row),
+            _ => return,
+        }
+        self.cur.pending = false;
+    }
+
+    /// ED 0, 1, 2 and 3. ED 2 on the primary screen first moves its rows up to the last that is not blank into the
+    /// scrollback (so Ctrl+L never loses output); ED 3 empties the scrollback.
+    pub(crate) fn erase_display(&mut self, mode: u16) {
+        let (row, col) = (self.cur.row, self.cur.col);
+        match mode {
+            0 => {
+                self.erase_line(0);
+                for r in row + 1..self.rows {
+                    self.erase_row(r);
+                }
+            }
+            1 => {
+                for r in 0..row {
+                    self.erase_row(r);
+                }
+                self.erase_cells(row, 0, col + 1);
+            }
+            2 => {
+                if !self.alt_on
+                    && let Some(last) = (0..self.rows)
+                        .rev()
+                        .find(|&r| !self.primary.row(r).is_blank())
+                {
+                    for r in 0..=last {
+                        self.push_to_scrollback(r);
+                        // its extras moved into the scrollback with it
+                        self.primary.row_mut(r).extras = 0;
+                    }
+                }
+                for r in 0..self.rows {
+                    self.erase_row(r);
+                }
+            }
+            3 => {
+                self.sb.clear(&mut self.row_extras);
+                self.selection = None;
+            }
+            _ => return,
+        }
+        self.cur.pending = false;
+    }
+
+    /// Inserts `n` blanks at `col`, shifting the rest right; what passes the edge is lost.
+    pub(crate) fn insert_blanks(&mut self, row: usize, col: usize, n: usize) {
+        let cols = self.cols;
+        if col >= cols {
+            return;
+        }
+        let n = n.min(cols - col);
+        self.clear_pair_at(row, col);
+        let blank = self.blank();
+        let r = self.grid_mut().row_mut(row);
+        r.cells[col..cols].rotate_right(n);
+        for c in &mut r.cells[col..col + n] {
+            *c = blank;
+        }
+        // a wide character cut at the edge
+        if r.cells[cols - 1].is_wide() {
+            r.cells[cols - 1] = blank;
+        }
+        self.touch(row);
+    }
+
+    /// DCH: deletes `n` cells at the cursor, blanks come in at the end.
+    pub(crate) fn delete_chars(&mut self, n: usize) {
+        let (row, col, cols) = (self.cur.row, self.cur.col, self.cols);
+        let n = n.min(cols - col);
+        self.clear_pair_at(row, col);
+        self.clear_pair_at(row, (col + n).min(cols - 1));
+        let blank = self.blank();
+        let r = self.grid_mut().row_mut(row);
+        r.cells[col..cols].rotate_left(n);
+        for c in &mut r.cells[cols - n..cols] {
+            *c = blank;
+        }
+        self.cur.pending = false;
+        self.touch(row);
+    }
+
+    /// IL and DL: only with the cursor inside the region.
+    pub(crate) fn insert_lines(&mut self, n: usize) {
+        if self.cur.row < self.top || self.cur.row > self.bottom {
+            return;
+        }
+        let top = self.top;
+        self.top = self.cur.row;
+        self.scroll_down(n);
+        self.top = top;
+        self.cur.col = 0;
+        self.cur.pending = false;
+    }
+
+    pub(crate) fn delete_lines(&mut self, n: usize) {
+        if self.cur.row < self.top || self.cur.row > self.bottom {
+            return;
+        }
+        // rows deleted inside the region never go into the scrollback
+        let (top, bottom) = (self.cur.row, self.bottom);
+        let n = n.min(bottom - top + 1);
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        for _ in 0..n {
+            let idx = self.grid().row(top).extras;
+            self.row_extras.release(idx);
+            for i in top..bottom {
+                self.grid_mut().swap(i, i + 1);
+            }
+            self.grid_mut().row_mut(bottom).reset(cols, blank, damage);
+        }
+        self.touch_rows(top, bottom);
+        self.cur.col = 0;
+        self.cur.pending = false;
+    }
+
+    /// DECALN: the screen filled with E, the region reset, the cursor home.
+    pub(crate) fn alignment(&mut self) {
+        for r in 0..self.rows {
+            let cells = &mut self.grid_mut().row_mut(r).cells;
+            for c in cells.iter_mut() {
+                *c = Cell {
+                    ch: 'E' as u32,
+                    ..Cell::BLANK
+                };
+            }
+            self.touch(r);
+        }
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.goto(0, 0);
+    }
+
+    // ---- saved cursors, the alternate screen, resets ----
+
+    pub(crate) fn save_cursor(&mut self) {
+        let i = self.alt_on as usize;
+        self.saved[i] = Saved {
+            cursor: self.cur,
+            origin: self.modes.origin,
+        };
+    }
+
+    pub(crate) fn restore_cursor(&mut self) {
+        let i = self.alt_on as usize;
+        let s = self.saved[i];
+        self.cur = s.cursor;
+        self.modes.origin = s.origin;
+        self.cur.row = self.cur.row.min(self.rows - 1);
+        self.cur.col = self.cur.col.min(self.cols - 1);
+        self.cur.pending = s.cursor.pending && self.cur.col == self.cols - 1;
+    }
+
+    /// Switches screens. Entering clears the alternate screen when `clear`; leaving lets its rows' extras go.
+    pub(crate) fn set_alt(&mut self, on: bool, clear: bool) {
+        if on == self.alt_on {
+            if on && clear {
+                self.clear_alt();
+            }
+            return;
+        }
+        if on {
+            self.alt_on = true;
+            if clear {
+                self.clear_alt();
+            }
+        } else {
+            for r in 0..self.rows {
+                let idx = std::mem::take(&mut self.alt.row_mut(r).extras);
+                self.row_extras.release(idx);
+            }
+            if clear {
+                self.clear_alt();
+            }
+            self.alt_on = false;
+        }
+        self.selection = None;
+        self.touch_rows(0, self.rows - 1);
+    }
+
+    fn clear_alt(&mut self) {
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        for r in 0..self.rows {
+            let row = self.alt.row_mut(r);
+            let idx = std::mem::take(&mut row.extras);
+            row.reset(cols, blank, damage);
+            self.row_extras.release(idx);
+        }
+    }
+
+    /// DECSTR (CSI ! p), the soft reset, item by item as xterm does it: the cursor shown, insert mode off, origin mode
+    /// off, autowrap on (xterm's default), cursor keys and keypad normal, the region the whole screen, both character
+    /// sets ASCII with G0 in GL, the pen reset, the saved cursors home with the default state, the pending wrap gone.
+    pub(crate) fn soft_reset(&mut self) {
+        self.modes.cursor_visible = true;
+        self.modes.insert = false;
+        self.modes.origin = false;
+        self.modes.autowrap = true;
+        self.modes.app_cursor = false;
+        self.modes.app_keypad = false;
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.cur.g = [Charset::Ascii; 2];
+        self.cur.gl = 0;
+        self.cur.pen = Default::default();
+        self.cur.pending = false;
+        self.saved = [Saved::default(); 2];
+    }
+
+    /// RIS: everything back to its start, both screens emptied (their rows' extras let go); the scrollback stays.
+    pub(crate) fn full_reset(&mut self) {
+        if self.alt_on {
+            self.set_alt(false, true);
+        }
+        let (cols, damage) = (self.cols, self.damage);
+        for r in 0..self.rows {
+            let row = self.primary.row_mut(r);
+            let idx = std::mem::take(&mut row.extras);
+            row.reset(cols, Cell::BLANK, damage);
+            self.row_extras.release(idx);
+            let row = self.alt.row_mut(r);
+            let idx = std::mem::take(&mut row.extras);
+            row.reset(cols, Cell::BLANK, damage);
+            self.row_extras.release(idx);
+        }
+        self.cur = Cursor::default();
+        self.saved = [Saved::default(); 2];
+        self.modes = Modes::default();
+        self.top = 0;
+        self.bottom = self.rows - 1;
+        self.tabs = default_tabs(self.cols);
+        self.title.clear();
+        self.title_stack.clear();
+        *self.palette = crate::term::palette(&self.cfg.theme);
+        self.fg = self.cfg.theme.fg;
+        self.bg = self.cfg.theme.bg;
+        self.cursor_color = self.cfg.theme.cursor;
+        self.cursor_shape = None;
+        self.cursor_blink_set = None;
+        self.decscusr = 0;
+        self.last_char = None;
+        self.selection = None;
+        self.palette_dirty = true;
+        self.touch_rows(0, self.rows - 1);
+    }
+
+    // ---- the pen's extras ----
+
+    /// Sets the pen's underline colour or link and its extras' index; a full table is collected once, then the
+    /// extra is dropped and counted.
+    pub(crate) fn set_pen_extra(&mut self, ul: crate::cell::Color, link: u16) {
+        self.cur.pen.ul = ul;
+        self.cur.pen.link = link;
+        let e = Extra { ul, link };
+        self.cur.pen.extra = match self.extras.intern(e) {
+            Some(i) => i,
+            None => {
+                self.counts.extras_full += 1;
+                self.collect_extras();
+                self.extras.intern(e).unwrap_or(0)
+            }
+        };
+    }
+
+    fn collect_extras(&mut self) {
+        let mut used = vec![false; self.extras.index_bound()];
+        let mut mark = |i: u16| {
+            if let Some(u) = used.get_mut(i as usize) {
+                *u = true;
+            }
+        };
+        for g in [&self.primary, &self.alt] {
+            for r in g.iter() {
+                for c in &r.cells {
+                    mark(c.extra);
+                }
+            }
+        }
+        mark(self.cur.pen.extra);
+        for s in &self.saved {
+            mark(s.cursor.pen.extra);
+        }
+        self.extras.collect(&used);
+    }
+
+    /// The id of a link, the table collected once when full; 0 (and counted) when still full.
+    pub(crate) fn link_id(&mut self, link: Link) -> u16 {
+        if let Some(id) = self.links.intern(link.clone()) {
+            return id;
+        }
+        self.counts.links_full += 1;
+        let mut used = vec![false; self.links.id_bound()];
+        for g in [&self.primary, &self.alt] {
+            for r in g.iter() {
+                for c in &r.cells {
+                    let l = self.extras.get(c.extra).link as usize;
+                    if let Some(u) = used.get_mut(l) {
+                        *u = true;
+                    }
+                }
+            }
+        }
+        for p in [
+            self.cur.pen,
+            self.saved[0].cursor.pen,
+            self.saved[1].cursor.pen,
+        ] {
+            if let Some(u) = used.get_mut(p.link as usize) {
+                *u = true;
+            }
+        }
+        self.links.collect(&used);
+        self.links.intern(link).unwrap_or(0)
+    }
+}

@@ -1,0 +1,217 @@
+//! The emulator alone against design §17 (0.23.1): an in-process bench on generated buffers, release build
+//! (`cargo bench -p xiu-term`). It starts nothing and writes nothing; it prints one line a measure.
+
+use std::time::Instant;
+
+use xiu_term::testing::{Rng, structured};
+use xiu_term::{Config, Term};
+
+const COLS: usize = 240;
+const ROWS: usize = 67;
+
+fn term() -> Term {
+    Term::new(Config {
+        cols: COLS,
+        rows: ROWS,
+        ..Default::default()
+    })
+}
+
+/// The best of `runs` passes over `buf`, in MB/s (10^6 bytes), each pass in 64 KiB reads as a pty gives them.
+fn speed(buf: &[u8], runs: usize, reader: bool) -> f64 {
+    let mut best = f64::MAX;
+    for _ in 0..runs {
+        let mut t = term();
+        let start = Instant::now();
+        for chunk in buf.chunks(64 << 10) {
+            if reader {
+                t.advance(chunk);
+            } else {
+                t.advance_vte_only(chunk);
+            }
+        }
+        best = best.min(start.elapsed().as_secs_f64());
+        std::hint::black_box(&t);
+    }
+    buf.len() as f64 / best / 1e6
+}
+
+fn repeat_to(unit: &str, size: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(size + unit.len());
+    while v.len() < size {
+        v.extend_from_slice(unit.as_bytes());
+    }
+    v
+}
+
+fn ascii_lines(size: usize) -> Vec<u8> {
+    let mut rng = Rng(1);
+    let mut v = Vec::with_capacity(size + 200);
+    while v.len() < size {
+        let n = 20 + rng.below(140) as usize;
+        for _ in 0..n {
+            v.push(b' ' + (rng.below(95) as u8));
+        }
+        v.extend_from_slice(b"\r\n");
+    }
+    v
+}
+
+fn sgr_text(size: usize) -> Vec<u8> {
+    let mut rng = Rng(2);
+    let mut v = Vec::with_capacity(size + 200);
+    while v.len() < size {
+        let sgr = match rng.below(5) {
+            0 => format!("\x1b[{}m", 30 + rng.below(8)),
+            1 => format!("\x1b[38;5;{}m", rng.below(256)),
+            2 => format!(
+                "\x1b[38;2;{};{};{}m",
+                rng.below(256),
+                rng.below(256),
+                rng.below(256)
+            ),
+            3 => "\x1b[1;4m".to_string(),
+            _ => "\x1b[0m".to_string(),
+        };
+        v.extend_from_slice(sgr.as_bytes());
+        for _ in 0..(2 + rng.below(5)) {
+            v.push(b'a' + rng.below(26) as u8);
+        }
+        if rng.below(30) == 0 {
+            v.extend_from_slice(b"\r\n");
+        }
+    }
+    v
+}
+
+/// vtebench's dense cells: every cell addressed, with a colour, frame after frame.
+fn dense_cells(size: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(size + 4096);
+    let mut frame = 0usize;
+    while v.len() < size {
+        for r in 1..=ROWS {
+            for c in 1..=COLS {
+                let ch = (b'A' + ((r + c + frame) % 26) as u8) as char;
+                v.extend_from_slice(
+                    format!("\x1b[{r};{c}H\x1b[38;5;{}m{ch}", (r * c + frame) % 256).as_bytes(),
+                );
+            }
+        }
+        frame += 1;
+    }
+    v
+}
+
+fn cjk_emoji(size: usize) -> Vec<u8> {
+    let words = [
+        "修改文件",
+        "日本語のテキスト",
+        "한국어",
+        "😀😃😄",
+        "👩\u{200D}💻",
+        "🇺🇸",
+        "e\u{301}",
+        "abc ",
+    ];
+    let mut rng = Rng(3);
+    let mut v = Vec::with_capacity(size + 64);
+    while v.len() < size {
+        v.extend_from_slice(rng.pick(&words).as_bytes());
+        if rng.below(12) == 0 {
+            v.extend_from_slice(b"\r\n");
+        }
+    }
+    v
+}
+
+fn main() {
+    // `cargo test --benches` runs this once with no arguments of its own: keep that quick
+    let quick = std::env::args().all(|a| a != "--bench");
+    let size = if quick { 1 << 20 } else { 32 << 20 };
+    let runs = if quick { 1 } else { 5 };
+    println!(
+        "xiu-term bench: {COLS} x {ROWS}, 64 KiB reads, best of {runs}, {} MiB a measure",
+        size >> 20
+    );
+    let ascii = ascii_lines(size);
+    let ascii_speed = speed(&ascii, runs, true);
+    println!("plain ASCII lines:          {ascii_speed:8.1} MB/s  (target >= 200)");
+    // `cargo bench -p xiu-term -- ascii`: that measure alone, for trying a change
+    if std::env::args().any(|a| a == "ascii") {
+        return;
+    }
+    println!(
+        "SGR every few characters:   {:8.1} MB/s  (target >= 80)",
+        speed(&sgr_text(size), runs, true)
+    );
+    println!(
+        "dense cells (vtebench's):   {:8.1} MB/s  (target >= 40)",
+        speed(&dense_cells(size), runs, true)
+    );
+    println!(
+        "CJK and emoji text:         {:8.1} MB/s  (target >= 50)",
+        speed(&cjk_emoji(size), runs, true)
+    );
+    let without = speed(&ascii, runs, false);
+    let cost = (without / ascii_speed - 1.0) * 100.0;
+    println!(
+        "the OSC reader's cost:      {cost:8.1} %     (ASCII lines, {without:.1} MB/s without it; target <= 5 %)"
+    );
+    let no_lf: Vec<u8> = ascii
+        .iter()
+        .map(|&b| if b == b'\n' { b'\r' } else { b })
+        .collect();
+    let printing = speed(&no_lf, runs, true);
+    println!(
+        "  the same, CR only:        {printing:8.1} MB/s  (printing alone: no line feeds, no scrolling)"
+    );
+    let mut rng = Rng(4);
+    println!(
+        "structured stream:          {:8.1} MB/s  (no target)",
+        speed(&structured(&mut rng, size), runs, true)
+    );
+    let rep = repeat_to("x\x1b[65535b", 1 << 20);
+    let start = Instant::now();
+    let mut t = term();
+    t.advance(&rep);
+    println!(
+        "1 MiB of CSI 65535 b:       {:8.1} ms     (REP clamped {} times)",
+        ms(start),
+        t.counts().rep_clamped
+    );
+    // memory per tab: the two screens' cells, then a full scrollback's bytes
+    let t = term();
+    let cells = 2 * COLS * ROWS * std::mem::size_of::<xiu_term::cell::Cell>();
+    println!(
+        "a tab's two screens:        {:8.2} MiB   (target <= 4 MiB plus its scrollback)",
+        mib(cells)
+    );
+    let mut full = term();
+    full.advance(&ascii_lines(16 << 20));
+    let sb = full.scrollback();
+    println!(
+        "scrollback of {} rows:    {:8.2} MiB   ({} bytes a row; a full row of cells is {} bytes)",
+        sb.len(),
+        mib(sb.bytes()),
+        sb.bytes() / sb.len().max(1),
+        COLS * 16
+    );
+    let start = Instant::now();
+    full.resize(COLS / 2, ROWS);
+    let narrow = ms(start);
+    let start = Instant::now();
+    full.resize(COLS, ROWS);
+    println!(
+        "reflow with a full scrollback: {narrow:.1} ms narrower, {:.1} ms wider (no target)",
+        ms(start)
+    );
+    std::hint::black_box(t);
+}
+
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1e3
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1 << 20) as f64
+}

@@ -2257,6 +2257,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2924,7 +2934,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "arboard",
  "env_logger",
@@ -2943,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-core"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "libc",
  "log",
@@ -2964,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "log",
  "parking_lot",
@@ -2973,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty-host"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "log",
  "parking_lot",
@@ -2984,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "glyphon",
  "js-sys",
@@ -3000,10 +3010,19 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "log",
  "wgpu",
+]
+
+[[package]]
+name = "xiu-term"
+version = "0.23.1"
+dependencies = [
+ "memchr",
+ "unicode-width",
+ "vte",
 ]
 
 [[package]]
