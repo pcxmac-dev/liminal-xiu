@@ -5,12 +5,12 @@
 //! button that does nothing where Xiu runs (minimise and close in a browser) is drawn with its
 //! glyph at 36% and never lights. Where each part is comes from xiu-core; here are the colours
 //! and the triangles, in the backdrop's vertex format (clip-space place, then RGBA), drawn in its
-//! pass with the dots.
+//! pass with the symbols in the upper-left corner.
 //!
 //! The glyphs are drawn as shapes, not from Microsoft's Segoe Fluent Icons (not bundled, D21):
 //! straight strokes as whole-pixel rectangles (crisp), the X's diagonals and the squares' rounded
 //! corners anti-aliased by their geometry (a band one pixel wide whose alpha falls to 0 across
-//! it, as the dots' edges), so no multisampling is needed.
+//! it, as the symbols' edges), so no multisampling is needed.
 
 use xiu_core::controls::{Button, Chrome, Glyph, Look, Shape, button, glyph};
 

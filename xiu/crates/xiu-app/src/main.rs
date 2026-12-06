@@ -195,6 +195,8 @@ let b = \"//\"; "
         for pinned in [
             ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
             "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
+            // the square and the X (2026-12-06): drawn again, nothing else
+            "Action::ToggleSquare | Action::ToggleCross => { log::info!( \"the square is {}, the X {}\", lit(self.pointer.square()), lit(self.pointer.cross()) ); self.misses.rearm(); window.request_redraw(); }",
             "Action::Minimise => window.set_minimized(true),",
             "let maximised = os::is_maximised(&window);",
             "window.set_maximized(!maximised);",
@@ -250,6 +252,7 @@ let b = \"//\"; "
         for pinned in [
             "pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),",
             "Some(Action::ToggleOverlay) => self.toggle_overlay(),",
+            "Some(Action::ToggleSquare | Action::ToggleCross) => { let lit = |on: bool| if on { \"lit\" } else { \"grey\" }; log::info!( \"the square is {}, the X {}\", lit(self.pointer.square()), lit(self.pointer.cross()) ); self.after(Effect::Redraw); }",
             "let full = full_screen();",
             "if let Err(e) = set_full_screen(!full) {",
             "let root = document.document_element().ok_or(\"no document element\")?; call_full_screen(&root, &REQUEST_FULL_SCREEN, \"full screen refused\")",

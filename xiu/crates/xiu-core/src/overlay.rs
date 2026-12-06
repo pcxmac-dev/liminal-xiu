@@ -7,8 +7,10 @@
 //! Everything here is plain Rust, the same natively and in a browser, and tested without either:
 //! where the circle is at a scale ([`circle`]), the invisible square around it that a click or a
 //! tap hits ([`Circle::hit`]), and how far down the text starts so nothing is drawn under either
-//! ([`text_top_px`]). What the pointer (a mouse, a pen, a finger) does to it, and to the green
-//! dot beside it and the window's controls (0.22.7), is [`crate::controls`]'s. The overlay's
+//! ([`text_top_px`]). It is the first of the four symbols on its row (2026-12-06: the circle, the
+//! green triangle that was the green dot, a blue square and a yellow X, [`crate::controls::Symbol`]);
+//! what the pointer (a mouse, a pen, a finger) does to them and to the window's controls (0.22.7)
+//! is [`crate::controls`]'s. The overlay's
 //! state, and the gate that keeps keys from the shell while it is hidden, are the shell's
 //! (`Shell::overlay`).
 //!
@@ -40,14 +42,16 @@ pub const CENTRE_Y_PX: f64 = 14.0;
 pub const PADDING_PX: f64 = CENTRE_Y_PX - DIAMETER_PX / 2.0;
 
 /// The side of the invisible square, centred on the circle, that a click or a tap hits, at scale
-/// 1, clamped to the surface and, since the green dot sits 20 px to its right (0.22.7), cut at the
-/// midpoint between the two ([`SPLIT_X_PX`]): from the surface's top-left corner to 24,29. A
-/// 12 px circle is a small target; the square is a finger's.
+/// 1, clamped to the surface and, since the next symbol (the triangle, the green dot until
+/// 2026-12-06) sits 20 px to its right (0.22.7), cut at the midpoint between the two
+/// ([`SPLIT_X_PX`]): from the surface's top-left corner to 24,29. A 12 px circle is a small target;
+/// the square is a finger's. Every symbol's target is this side ([`crate::controls::symbol`]).
 pub const TARGET_PX: f64 = 30.0;
 
-/// Where the red circle's target ends and the green dot's begins at scale 1 (0.22.7): halfway
-/// between their centres (14 and 34 since 0.22.8), so the two targets never overlap and a click
-/// between them goes to the nearer.
+/// Where the red circle's target ends and the triangle's (the green dot's until 2026-12-06)
+/// begins at scale 1 (0.22.7): halfway between their centres (14 and 34 since 0.22.8), so the two
+/// targets never overlap and a click between them goes to the nearer. The first of
+/// [`crate::controls::SPLITS_X_PX`].
 pub const SPLIT_X_PX: f64 = (CENTRE_X_PX + crate::controls::GREEN_CENTRE_X_PX) / 2.0;
 
 /// The space between the target's bottom edge and the text's first row at scale 1.
@@ -73,9 +77,10 @@ pub(crate) fn scale_of(scale: f64) -> f64 {
     }
 }
 
-/// A circle (the red one, or the green dot beside it), in physical pixels: its centre, its
-/// radius, half the side of the square around it that a click or a tap hits, and where that
-/// square is cut on the left and on the right (the midpoint between the two dots).
+/// A symbol's box (the red circle's, or one of the three beside it: the triangle, the square, the
+/// X), in physical pixels: its centre, its radius (half the 12 px box), half the side of the square
+/// around it that a click or a tap hits, and where that square is cut on the left and on the right
+/// (the midpoints to its neighbours).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Circle {
     pub x: f64,
@@ -91,7 +96,8 @@ pub struct Circle {
 impl Circle {
     /// The target square, clamped to the surface and cut at the split: (left, top, right,
     /// bottom), physical pixels; its left and top edges are in it, its right and bottom ones are
-    /// not (as a pixel's), so the two dots' targets meet at the split without sharing a point.
+    /// not (as a pixel's), so neighbouring symbols' targets meet at the split without sharing a
+    /// point.
     pub fn target(&self) -> (f64, f64, f64, f64) {
         (
             (self.x - self.half).max(self.min_x).max(0.0),

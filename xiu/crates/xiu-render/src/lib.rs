@@ -401,7 +401,8 @@ impl Renderer {
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
     /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
-    /// corner the overlay's circle and the green dot, in the upper-right one the window's controls,
+    /// corner the four symbols (the overlay's circle, the triangle, the square, the X), in the
+    /// upper-right one the window's controls,
     /// as `chrome` has them (`xiu_core::controls`).
     pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
         present(&mut WgpuSurface {

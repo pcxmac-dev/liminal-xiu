@@ -3,10 +3,11 @@
 //! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), the overlay's circle in
 //! the upper-left corner, written as a PNG. As Xiu starts, the shell's text is hidden (the grey
 //! circle, the backdrop alone, nothing typed reaching the shell) unless `--overlay` shows it (the
-//! red circle) before anything is typed; a typed `overlay off` hides it again. The green dot and the
-//! window's controls are hidden as Xiu starts unless `--controls` shows them, drawn with the pointer
-//! over one (`--hover`) or pressed on one (`--press`), maximised (`--maximised`: the restore glyph)
-//! or as in a browser (`--as-browser`: minimise and close disabled). No
+//! red circle) before anything is typed; a typed `overlay off` hides it again. The green triangle
+//! and the window's controls are hidden as Xiu starts unless `--controls` shows them, drawn with
+//! the pointer over one (`--hover`) or pressed on one (`--press`), maximised (`--maximised`: the
+//! restore glyph) or as in a browser (`--as-browser`: minimise and close disabled); the square and
+//! the X are grey unless `--square` or `--cross` lights them. No
 //! window is opened, nothing is kept (the window's place is not read or written), and nothing is
 //! shown but a line on the terminal.
 
@@ -56,14 +57,18 @@ pub fn typed_shell(
 }
 
 /// What a snapshot draws over the scheme: the red circle as the shell's text is `overlay` shown or
-/// not, and the green dot and the controls as the command line says.
+/// not, and the green triangle, the controls, the square and the X as the command line says.
 pub fn snapshot_chrome(overlay: bool, c: &SnapshotControls) -> Chrome {
     let host = if c.browser {
         Host::Browser
     } else {
         Host::Native
     };
-    Chrome::new(overlay, c.shown, c.maximised, host, c.hover, c.pressed)
+    Chrome {
+        square: c.square,
+        cross: c.cross,
+        ..Chrome::new(overlay, c.shown, c.maximised, host, c.hover, c.pressed)
+    }
 }
 
 /// How often a bench types at the prompt: a character every this many frames (six a second at
@@ -305,9 +310,12 @@ mod tests {
             pressed: None,
             maximised: true,
             browser: false,
+            square: false,
+            cross: false,
         };
         let chrome = snapshot_chrome(true, &c);
         assert!(chrome.overlay && chrome.controls && chrome.restore);
+        assert!(!chrome.square && !chrome.cross, "grey unless asked");
         assert_eq!(chrome.looks, [Look::Rest, Look::Rest, Look::Hover]);
         let web = snapshot_chrome(
             false,
@@ -318,6 +326,27 @@ mod tests {
             },
         );
         assert_eq!(web.looks, [Look::Disabled, Look::Pressed, Look::Disabled]);
+        // --square and --cross light them, with the controls hidden or shown
+        for (square, cross) in [(true, false), (false, true), (true, true)] {
+            let lit = snapshot_chrome(
+                false,
+                &SnapshotControls {
+                    square,
+                    cross,
+                    ..SnapshotControls::default()
+                },
+            );
+            assert_eq!((lit.square, lit.cross), (square, cross));
+            assert_eq!(
+                Chrome {
+                    square: false,
+                    cross: false,
+                    ..lit
+                },
+                Chrome::at_start(false, Host::Native),
+                "nothing else"
+            );
+        }
     }
 
     #[test]

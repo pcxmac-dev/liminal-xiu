@@ -44,15 +44,17 @@ pub struct Snapshot {
     /// `--bench SECONDS`: after the picture, frames drawn for this long at 60 a second, and
     /// what they cost printed.
     pub bench: Option<f64>,
-    /// The green dot and the window's controls (0.22.7): hidden, as Xiu starts, unless
-    /// `--controls` shows them.
+    /// The green triangle and the window's controls (0.22.7): hidden, as Xiu starts, unless
+    /// `--controls` shows them; the square and the X grey unless `--square` or `--cross` lights
+    /// them (2026-12-06).
     pub controls: SnapshotControls,
 }
 
-/// The controls in a snapshot (0.22.7): shown (`--controls`, as after a click on the green dot),
-/// the pointer over one (`--hover NAME`) or pressed on one (`--press NAME`), the window maximised
-/// (`--maximised`: the restore glyph), and drawn as in a browser (`--as-browser`: minimise and
-/// close disabled).
+/// The controls in a snapshot (0.22.7): shown (`--controls`, as after a click on the green
+/// triangle), the pointer over one (`--hover NAME`) or pressed on one (`--press NAME`), the window
+/// maximised (`--maximised`: the restore glyph), and drawn as in a browser (`--as-browser`:
+/// minimise and close disabled); and the square and the X lit (`--square`, `--cross`, as after a
+/// click on each: they have no job yet, 2026-12-06).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotControls {
     pub shown: bool,
@@ -60,6 +62,10 @@ pub struct SnapshotControls {
     pub pressed: Option<Button>,
     pub maximised: bool,
     pub browser: bool,
+    /// The square drawn lit (blue).
+    pub square: bool,
+    /// The X drawn lit (yellow).
+    pub cross: bool,
 }
 
 /// The line `--version` prints.
@@ -80,27 +86,31 @@ Usage:
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
                             [--overlay] [--type TEXT]...
                             [--controls [--hover B] [--press B] [--maximised] [--as-browser]]
+                            [--square] [--cross]
                              draw the shell off-screen, without a window, with the same renderer,
                              and write it to FILE.png ({w}x{h} at scale 1 unless said): as Xiu
                              starts, its text hidden (the grey circle), unless --overlay shows it
                              (the red circle); each --type is then typed at the prompt and Enter
                              pressed after it (nothing reaches a hidden shell); the animation
                              behind the text as it is T seconds in ({t} unless said);
-                             --controls shows the window's controls (the green dot), --hover or
-                             --press B (minimise, maximise or close) draws one under the pointer
+                             --controls shows the window's controls (the green triangle), --hover
+                             or --press B (minimise, maximise or close) draws one under the pointer
                              or pressed, --maximised the restore glyph, --as-browser minimise and
-                             close disabled as in a browser
+                             close disabled as in a browser; --square and --cross draw the blue
+                             square and the yellow X lit
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second: drawn with --overlay), and print
                              what they cost
 
 The shell's commands: help, clear, echo, backend, version, whoami, scheme, mystify, overlay, exit.
-The red circle in the upper-left corner hides the shell's text and the grey one shows it (click
-or tap it, or press Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed
-reaches the shell. The dot beside it shows the window's controls (minimise, maximise, close) in the
-top-right corner when green and hides them when grey; Xiu starts with them hidden. The window is
-moved by its top strip and resized from its edges.
+Four symbols sit in the upper-left corner, left to right: a circle, a triangle, a square and an X.
+The red circle hides the shell's text and the grey one shows it (click or tap it, or press
+Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed reaches the shell. The
+triangle shows the window's controls (minimise, maximise, close) in the top-right corner when green
+and hides them when grey; Xiu starts with them hidden. The square (blue) and the X (yellow) have no
+job yet: a click or a tap lights them or greys them, nothing else. The window is moved by its top
+strip and resized from its edges.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -154,6 +164,8 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
             "--controls" => controls.shown = true,
             "--maximised" | "--maximized" => controls.maximised = true,
             "--as-browser" => controls.browser = true,
+            "--square" => controls.square = true,
+            "--cross" => controls.cross = true,
             _ => alone = false,
         }
         if alone {
@@ -191,8 +203,8 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         i += 2;
     }
     let path = path.ok_or(
-        "--size, --scale, --time, --bench, --overlay, --type and --controls go with --snapshot \
-         FILE.png",
+        "--size, --scale, --time, --bench, --overlay, --type, --controls, --square and --cross go \
+         with --snapshot FILE.png",
     )?;
     if let Some(flag) = needs_controls
         && !controls.shown
@@ -289,6 +301,10 @@ mod tests {
         assert!(help.contains("mystify") && help.contains("scheme"));
         assert!(help.contains("[--overlay]") && help.contains("Xiu starts with it hidden"));
         assert!(help.contains("[--controls [--hover B]") && help.contains("green"));
+        // the four symbols, left to right (2026-12-06), and no dot left
+        assert!(help.contains("a circle, a triangle, a square and an X"));
+        assert!(help.contains("[--square] [--cross]") && help.contains("no\njob yet"));
+        assert!(!help.contains(" dot"), "the dots are symbols now");
     }
 
     #[test]
@@ -392,6 +408,8 @@ mod tests {
                 pressed: None,
                 maximised: true,
                 browser: false,
+                square: false,
+                cross: false,
             }
         );
         let c = parse([
@@ -428,6 +446,33 @@ mod tests {
         );
         assert!(parse(["--snapshot", "a.png", "--controls", "--hover"]).is_err());
         assert!(parse(["--controls"]).unwrap_err().contains("--snapshot"));
+    }
+
+    #[test]
+    fn a_snapshot_draws_the_square_and_the_x_lit_without_the_controls() {
+        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "a.png"]) else {
+            panic!()
+        };
+        assert!(
+            !s.controls.square && !s.controls.cross,
+            "grey, as Xiu starts"
+        );
+        let c = parse(["--snapshot", "a.png", "--square"]);
+        let Ok(Command::Snapshot(s)) = c else {
+            panic!("{c:?}")
+        };
+        assert!(s.controls.square && !s.controls.cross && !s.controls.shown);
+        let c = parse(["--cross", "--snapshot", "a.png", "--square", "--controls"]);
+        let Ok(Command::Snapshot(s)) = c else {
+            panic!("{c:?}")
+        };
+        assert!(s.controls.square && s.controls.cross && s.controls.shown);
+        assert!(
+            parse(["--square"])
+                .unwrap_err()
+                .contains("--square and --cross go")
+        );
+        assert!(parse(["--snapshot", "a.png", "--square", "x"]).is_err());
     }
 
     #[test]

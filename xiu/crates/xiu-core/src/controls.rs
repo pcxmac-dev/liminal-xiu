@@ -1,13 +1,19 @@
-//! The green dot and the window's controls (0.22.7). The user, 2026-12-03: "also make a second dot
-//! green, and it enables and disables the window controls that look exactly like windows 11
-//! minimize, maximize and close", then "same spacing and look".
+//! The symbols in the upper-left corner and the window's controls (0.22.7; the symbols 2026-12-06).
+//! The user, 2026-12-03: "also make a second dot green, and it enables and disables the window
+//! controls that look exactly like windows 11 minimize, maximize and close", then "same spacing and
+//! look"; 2026-12-06: "change the dots on the corner of the terminal to symbols about the same size,
+//! same effect, same deal, first one (left to right) is circle, triangle, square then X", coloured
+//! "RGBY" in that order.
 //!
-//! - The green dot sits on the red circle's row, 20 px to its right (macOS's spacing for 12 px
-//!   buttons with an 8 px gap): its centre at 34,14 (30 until 0.22.8 moved both 4 px right). It is
-//!   drawn as the red one is (xiu-render's
-//!   `toggle`): green (#28C840) while the controls are shown, grey while they are hidden, as they
-//!   are at start ([`SHOWN_AT_START`]). The two dots' targets meet at the midpoint between their
-//!   centres ([`crate::overlay::SPLIT_X_PX`]) and never overlap.
+//! - Four symbols on one row ([`Symbol`]), each in the 12 px box the dots had, their centres 20 px
+//!   apart (macOS's spacing for 12 px buttons with an 8 px gap): at 14, 34, 54 and 74 across, 14
+//!   down. Each is drawn as the red circle is (xiu-render's `toggle`): coloured while it is on, the
+//!   same grey while it is off. The circle (red) shows or hides the shell's text
+//!   ([`crate::overlay`]); the triangle (green, the green dot until 2026-12-06) shows or hides the
+//!   window's controls, hidden at start ([`SHOWN_AT_START`]); the square (blue) and the X (yellow)
+//!   have no job yet: a click or a tap lights them or greys them and does nothing else. Their
+//!   targets meet at the midpoints between neighbouring centres ([`SPLITS_X_PX`]) and never
+//!   overlap.
 //! - The controls are Windows 11's caption buttons, which Xiu draws itself (its window has no OS
 //!   title bar): minimise, maximise (restore while maximised or full screen) and close, each
 //!   46 x 32 px, flush in the top-right corner ([`button`]), a 10 x 10 px glyph of 1 px strokes
@@ -16,7 +22,7 @@
 //!   close are drawn disabled and do nothing ([`Host::enabled`]); so is maximise where the page may
 //!   not go full screen (an iframe not allowed it, a phone's browser without it:
 //!   [`Layout::maximise`]).
-//! - Natively the window has no OS frame: it is moved by dragging its top strip outside the dots
+//! - Natively the window has no OS frame: it is moved by dragging its top strip outside the symbols
 //!   and the buttons ([`Zone::Drag`], a double click there maximises or restores, as Windows does:
 //!   two presses close together on the screen, the window's own move counted,
 //!   [`Pointer::window_at`]), and resized from a border a few pixels wide along its edges
@@ -27,7 +33,8 @@
 //! ([`Layout::zone`]), and what the pointer (a mouse, a pen, a finger) does ([`Pointer`]): the
 //! action for the window to take, the cursor to show, and how each button looks ([`Chrome`], what
 //! xiu-render draws). Sizes are logical pixels at scale 1 (CSS pixels in a browser); every place
-//! is in physical pixels. The keyboard does nothing new: there is no shortcut for the controls.
+//! is in physical pixels. The keyboard does nothing new: there is no shortcut for the controls, the
+//! square or the X.
 
 use crate::overlay::{self, Circle, scale_of};
 
@@ -35,10 +42,124 @@ use crate::overlay::{self, Circle, scale_of};
 /// green dot starts grey). The state is per window or page, not kept for the next run.
 pub const SHOWN_AT_START: bool = false;
 
-/// How far the green dot's centre is from the surface's left edge at scale 1: 20 px right of the
-/// red circle's (14 since 0.22.8), macOS's centre-to-centre spacing for 12 px buttons with an
-/// 8 px gap. Its size, its row (14 from the top) and its target's side are the red one's.
-pub const GREEN_CENTRE_X_PX: f64 = overlay::CENTRE_X_PX + 20.0;
+/// The space between two neighbouring symbols' centres at scale 1: macOS's centre-to-centre
+/// spacing for 12 px buttons with an 8 px gap.
+pub const SYMBOL_SPACING_PX: f64 = 20.0;
+
+/// How far the triangle's centre (the green dot's until 2026-12-06) is from the surface's left edge
+/// at scale 1: 20 px right of the circle's (14 since 0.22.8). Its box (12 px), its row (14 from the
+/// top) and its target's side are the circle's.
+pub const GREEN_CENTRE_X_PX: f64 = overlay::CENTRE_X_PX + SYMBOL_SPACING_PX;
+
+/// How far the square's centre is from the surface's left edge at scale 1: 20 px right of the
+/// triangle's.
+pub const SQUARE_CENTRE_X_PX: f64 = GREEN_CENTRE_X_PX + SYMBOL_SPACING_PX;
+
+/// How far the X's centre is from the surface's left edge at scale 1: 20 px right of the square's.
+pub const CROSS_CENTRE_X_PX: f64 = SQUARE_CENTRE_X_PX + SYMBOL_SPACING_PX;
+
+/// Where one symbol's target ends and the next one's begins at scale 1, left to right: halfway
+/// between their centres (24, 44 and 64), so no two targets overlap and a click between two goes
+/// to the nearer. The first is [`overlay::SPLIT_X_PX`].
+pub const SPLITS_X_PX: [f64; 3] = [
+    overlay::SPLIT_X_PX,
+    (GREEN_CENTRE_X_PX + SQUARE_CENTRE_X_PX) / 2.0,
+    (SQUARE_CENTRE_X_PX + CROSS_CENTRE_X_PX) / 2.0,
+];
+
+/// Whether the square and the X are lit when Xiu starts: no (the user, 2026-12-06: they have "no
+/// job yet"). Per window or page, not kept for the next run.
+pub const SYMBOL_LIT_AT_START: bool = false;
+
+/// A symbol in the upper-left corner, left to right (the user, 2026-12-06: "circle, triangle,
+/// square then X", "RGBY").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Symbol {
+    /// Red: shows or hides the shell's text ([`crate::overlay`]).
+    Circle,
+    /// Green: shows or hides the window's controls (the green dot until 2026-12-06).
+    Triangle,
+    /// Blue. No job yet (the user, 2026-12-06): a click or a tap lights it or greys it, nothing
+    /// else.
+    Square,
+    /// Yellow. No job yet (the user, 2026-12-06): a click or a tap lights it or greys it, nothing
+    /// else.
+    Cross,
+}
+
+impl Symbol {
+    /// The four, left to right.
+    pub const ALL: [Symbol; 4] = [
+        Symbol::Circle,
+        Symbol::Triangle,
+        Symbol::Square,
+        Symbol::Cross,
+    ];
+
+    /// Its place among [`Symbol::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            Symbol::Circle => 0,
+            Symbol::Triangle => 1,
+            Symbol::Square => 2,
+            Symbol::Cross => 3,
+        }
+    }
+
+    /// How far its centre is from the surface's left edge at scale 1.
+    pub fn centre_x_px(self) -> f64 {
+        match self {
+            Symbol::Circle => overlay::CENTRE_X_PX,
+            Symbol::Triangle => GREEN_CENTRE_X_PX,
+            Symbol::Square => SQUARE_CENTRE_X_PX,
+            Symbol::Cross => CROSS_CENTRE_X_PX,
+        }
+    }
+
+    /// What a click or a tap on it lands on.
+    pub fn target(self) -> Target {
+        match self {
+            Symbol::Circle => Target::Red,
+            Symbol::Triangle => Target::Green,
+            Symbol::Square => Target::Square,
+            Symbol::Cross => Target::Cross,
+        }
+    }
+
+    /// Its name, as the snapshot's flags and the logs say it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Symbol::Circle => "circle",
+            Symbol::Triangle => "triangle",
+            Symbol::Square => "square",
+            Symbol::Cross => "cross",
+        }
+    }
+}
+
+/// `sym`'s box and target on a surface at `scale`: its centre on the row 14 px down, half its
+/// 12 px box as the radius (the circle's own), and its 30 px target cut at the splits beside it
+/// ([`SPLITS_X_PX`]); the first one's reaches the surface's left edge, the last one's is cut by
+/// nothing on its right (its own side: to 89 at scale 1).
+pub fn symbol(sym: Symbol, scale: f64) -> Circle {
+    let s = scale_of(scale);
+    let i = sym.index();
+    Circle {
+        x: sym.centre_x_px() * s,
+        y: overlay::CENTRE_Y_PX * s,
+        r: overlay::DIAMETER_PX / 2.0 * s,
+        half: overlay::TARGET_PX / 2.0 * s,
+        min_x: if i == 0 { 0.0 } else { SPLITS_X_PX[i - 1] * s },
+        max_x: if i + 1 < Symbol::ALL.len() {
+            SPLITS_X_PX[i] * s
+        } else {
+            f64::INFINITY
+        },
+    }
+}
+
+/// Where the last symbol's target ends at scale 1 (89): the top strip moves the window right of it.
+pub const SYMBOLS_END_X_PX: f64 = CROSS_CENTRE_X_PX + overlay::TARGET_PX / 2.0;
 
 /// A caption button's width at scale 1: Windows 11's.
 pub const BUTTON_WIDTH_PX: f64 = 46.0;
@@ -60,11 +181,12 @@ pub const RESIZE_BORDER_PX: f64 = 4.0;
 /// How far from a corner, along each edge, the border resizes diagonally at scale 1.
 pub const RESIZE_CORNER_PX: f64 = 12.0;
 /// The height of the top strip that moves the window at scale 1 (natively): a Windows 11 title
-/// bar's, the caption buttons' height. The dots' and the buttons' targets in it are theirs.
+/// bar's, the caption buttons' height. The symbols' and the buttons' targets in it are theirs.
 pub const DRAG_STRIP_PX: f64 = 32.0;
-/// The window's smallest inner size at scale 1 (natively): the dots' targets and the three buttons
-/// never meet (49 + 3 x 46 = 187 px), and a row of text fits under them.
-pub const MIN_SIZE_PX: (f64, f64) = (200.0, 100.0);
+/// The window's smallest inner size at scale 1 (natively): the symbols' targets and the three
+/// buttons never meet (89 + 3 x 46 = 227 px, with room to spare), and a row of text fits under
+/// them. It was 200 while two dots' targets ended at 49.
+pub const MIN_SIZE_PX: (f64, f64) = (240.0, 100.0);
 
 /// Two presses on the top strip this close in time make a double click (Windows' default; the OS's
 /// own setting is read natively where there is one).
@@ -74,18 +196,20 @@ pub const DOUBLE_CLICK_MS: f64 = 500.0;
 /// default).
 pub const DOUBLE_CLICK_PX: f64 = 4.0;
 
-/// The green dot on a surface at `scale`: the red circle's size and row, 20 px to its right, its
-/// target from the split (24) to 49,29 at scale 1.
+/// The triangle (the green dot until 2026-12-06) on a surface at `scale`: the circle's box and
+/// row, 20 px to its right, its target from the split (24) to the next (44), 0 to 29 at scale 1.
 pub fn green(scale: f64) -> Circle {
-    let s = scale_of(scale);
-    Circle {
-        x: GREEN_CENTRE_X_PX * s,
-        y: overlay::CENTRE_Y_PX * s,
-        r: overlay::DIAMETER_PX / 2.0 * s,
-        half: overlay::TARGET_PX / 2.0 * s,
-        min_x: overlay::SPLIT_X_PX * s,
-        max_x: f64::INFINITY,
-    }
+    symbol(Symbol::Triangle, scale)
+}
+
+/// The square on a surface at `scale`: its target from 44 to 64, 0 to 29 at scale 1.
+pub fn square(scale: f64) -> Circle {
+    symbol(Symbol::Square, scale)
+}
+
+/// The X on a surface at `scale`: its target from 64 to 89, 0 to 29 at scale 1.
+pub fn cross(scale: f64) -> Circle {
+    symbol(Symbol::Cross, scale)
 }
 
 /// A caption button, left to right as Windows has them.
@@ -298,9 +422,26 @@ pub enum Edge {
 pub enum Target {
     /// The red circle: the shell's text.
     Red,
-    /// The green dot: the controls.
+    /// The green triangle: the controls.
     Green,
+    /// The blue square: no job yet (the user, 2026-12-06), it only lights or greys.
+    Square,
+    /// The yellow X: no job yet (the user, 2026-12-06), it only lights or greys.
+    Cross,
     Button(Button),
+}
+
+impl Target {
+    /// The symbol it is, if it is one.
+    pub fn symbol(self) -> Option<Symbol> {
+        match self {
+            Target::Red => Some(Symbol::Circle),
+            Target::Green => Some(Symbol::Triangle),
+            Target::Square => Some(Symbol::Square),
+            Target::Cross => Some(Symbol::Cross),
+            Target::Button(_) => None,
+        }
+    }
 }
 
 /// The part of the surface a point is on.
@@ -309,15 +450,15 @@ pub enum Zone {
     /// The shell's own: a press there is not the controls'.
     Content,
     Target(Target),
-    /// The top strip, outside the dots and the buttons: it moves the window (natively).
+    /// The top strip, outside the symbols and the buttons: it moves the window (natively).
     Drag,
     /// The border along the edges: it resizes the window (natively, while not maximised).
     Resize(Edge),
 }
 
 /// Where everything is now: the surface's size and scale, where Xiu runs, whether the controls are
-/// shown, whether the window is maximised or full screen (`restore`), and whether maximise can act
-/// at all (`maximise`).
+/// shown, whether the window is maximised or full screen (`restore`), whether maximise can act at
+/// all (`maximise`), and whether the square and the X are lit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub size: (u32, u32),
@@ -330,6 +471,10 @@ pub struct Layout {
     /// not in a browser that has no full screen for a page). Where it cannot, maximise is drawn
     /// disabled and does nothing, as minimise and close are.
     pub maximise: bool,
+    /// Whether the square is lit (blue) or grey; no job yet (the user, 2026-12-06).
+    pub square: bool,
+    /// Whether the X is lit (yellow) or grey; no job yet (the user, 2026-12-06).
+    pub cross: bool,
 }
 
 impl Layout {
@@ -343,6 +488,8 @@ impl Layout {
             controls: SHOWN_AT_START,
             restore: false,
             maximise: true,
+            square: SYMBOL_LIT_AT_START,
+            cross: SYMBOL_LIT_AT_START,
         }
     }
 
@@ -352,6 +499,11 @@ impl Layout {
 
     pub fn green(&self) -> Circle {
         green(self.scale)
+    }
+
+    /// A symbol's box and target.
+    pub fn symbol(&self, sym: Symbol) -> Circle {
+        symbol(sym, self.scale)
     }
 
     pub fn button(&self, b: Button) -> Bounds {
@@ -368,11 +520,11 @@ impl Layout {
         self.host.enabled(button) && (button != Button::Maximise || self.maximise)
     }
 
-    /// Whether a click or a tap on `target` does something now: the dots always; a button while
-    /// the controls are shown, if it can act here ([`Layout::usable`]).
+    /// Whether a click or a tap on `target` does something now: the symbols always; a button
+    /// while the controls are shown, if it can act here ([`Layout::usable`]).
     pub fn enabled(&self, target: Target) -> bool {
         match target {
-            Target::Red | Target::Green => true,
+            Target::Red | Target::Green | Target::Square | Target::Cross => true,
             Target::Button(b) => self.controls && self.usable(b),
         }
     }
@@ -408,7 +560,7 @@ impl Layout {
     }
 
     /// The part the point (`x`, `y`), in physical pixels, is on: the resizing border first, then
-    /// the buttons (while shown), the dots, the top strip, and else the shell's. A point off the
+    /// the buttons (while shown), the symbols, the top strip, and else the shell's. A point off the
     /// surface is the shell's (nothing).
     pub fn zone(&self, x: f64, y: f64) -> Zone {
         let (w, h) = (f64::from(self.size.0), f64::from(self.size.1));
@@ -425,11 +577,11 @@ impl Layout {
         {
             return Zone::Target(Target::Button(b));
         }
-        if self.red().hit(x, y) {
-            return Zone::Target(Target::Red);
-        }
-        if self.green().hit(x, y) {
-            return Zone::Target(Target::Green);
+        if let Some(sym) = Symbol::ALL
+            .into_iter()
+            .find(|sym| self.symbol(*sym).hit(x, y))
+        {
+            return Zone::Target(sym.target());
         }
         if self.host.moves() && y < DRAG_STRIP_PX * scale_of(self.scale) {
             return Zone::Drag;
@@ -452,19 +604,24 @@ pub enum Look {
 }
 
 /// What xiu-render draws over the scheme: the red circle (the shell's text shown or not), the
-/// green dot and the controls (shown or not), the maximise or restore glyph, and each button's look.
+/// green triangle and the controls (shown or not), the square and the X (lit or not), the maximise
+/// or restore glyph, and each button's look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chrome {
     pub overlay: bool,
     pub controls: bool,
     pub restore: bool,
     pub looks: [Look; 3],
+    /// The square lit (blue) or grey.
+    pub square: bool,
+    /// The X lit (yellow) or grey.
+    pub cross: bool,
 }
 
 impl Chrome {
     /// The chrome with `hover` the button the pointer is over and `pressed` the one a held press
     /// began on (and is over): a disabled button is drawn disabled whatever the pointer does, and
-    /// a hover is shown only while nothing is pressed.
+    /// a hover is shown only while nothing is pressed. The square and the X grey, as Xiu starts.
     pub fn new(
         overlay: bool,
         controls: bool,
@@ -489,10 +646,22 @@ impl Chrome {
             controls,
             restore,
             looks: Button::ALL.map(look),
+            square: SYMBOL_LIT_AT_START,
+            cross: SYMBOL_LIT_AT_START,
         }
     }
 
-    /// As Xiu starts: the controls hidden, nothing under the pointer.
+    /// Whether `sym` is drawn coloured (on) or grey (off).
+    pub fn lit(&self, sym: Symbol) -> bool {
+        match sym {
+            Symbol::Circle => self.overlay,
+            Symbol::Triangle => self.controls,
+            Symbol::Square => self.square,
+            Symbol::Cross => self.cross,
+        }
+    }
+
+    /// As Xiu starts: the controls hidden, the square and the X grey, nothing under the pointer.
     pub fn at_start(overlay: bool, host: Host) -> Self {
         Chrome::new(overlay, SHOWN_AT_START, false, host, None, None)
     }
@@ -507,8 +676,12 @@ impl Chrome {
 pub enum Action {
     /// Show or hide the shell's text (the red circle).
     ToggleOverlay,
-    /// The controls were shown or hidden (the green dot): draw again.
+    /// The controls were shown or hidden (the green triangle): draw again.
     ToggleControls,
+    /// The square was lit or greyed: draw again, nothing else (no job yet, the user, 2026-12-06).
+    ToggleSquare,
+    /// The X was lit or greyed: draw again, nothing else (no job yet, the user, 2026-12-06).
+    ToggleCross,
     Minimise,
     /// Maximise, or restore when maximised (natively); full screen on or off (in a browser).
     MaximiseRestore,
@@ -525,7 +698,7 @@ pub enum Action {
 pub enum Cursor {
     /// The arrow: on the shell's text, the top strip and the buttons (as Windows' caption buttons).
     Default,
-    /// The hand: on the dots.
+    /// The hand: on the symbols.
     Hand,
     /// The OS's sizing arrows for an edge.
     Resize(Edge),
@@ -573,7 +746,7 @@ impl DoubleClick {
     }
 }
 
-/// The pointer over the dots, the controls, the top strip and the border: where the mouse is, the
+/// The pointer over the symbols, the controls, the top strip and the border: where the mouse is, the
 /// target a held press began on, the finger that touched one, and the last press on the top strip
 /// (for a double click). A click acts when the button is pressed and released on the same target (a
 /// press that slides off and is released elsewhere does nothing, as with any button, and shows the
@@ -635,7 +808,7 @@ impl Pointer {
     /// The cursor the pointer has now.
     pub fn cursor(&self) -> Cursor {
         match self.zone() {
-            Zone::Target(Target::Red | Target::Green) => Cursor::Hand,
+            Zone::Target(t) if t.symbol().is_some() => Cursor::Hand,
             Zone::Resize(edge) => Cursor::Resize(edge),
             _ => Cursor::Default,
         }
@@ -657,6 +830,16 @@ impl Pointer {
         }
     }
 
+    /// Whether the square is lit now.
+    pub fn square(&self) -> bool {
+        self.layout.square
+    }
+
+    /// Whether the X is lit now.
+    pub fn cross(&self) -> bool {
+        self.layout.cross
+    }
+
     /// What to draw now, the shell's text `overlay` shown or not.
     pub fn chrome(&self, overlay: bool) -> Chrome {
         Chrome {
@@ -664,6 +847,8 @@ impl Pointer {
             controls: self.layout.controls,
             restore: self.layout.restore,
             looks: Button::ALL.map(|b| self.look(b)),
+            square: self.layout.square,
+            cross: self.layout.cross,
         }
     }
 
@@ -726,6 +911,14 @@ impl Pointer {
             Target::Green => {
                 self.layout.controls = !self.layout.controls;
                 Action::ToggleControls
+            }
+            Target::Square => {
+                self.layout.square = !self.layout.square;
+                Action::ToggleSquare
+            }
+            Target::Cross => {
+                self.layout.cross = !self.layout.cross;
+                Action::ToggleCross
             }
             Target::Button(Button::Minimise) => Action::Minimise,
             Target::Button(Button::Maximise) => Action::MaximiseRestore,
@@ -858,6 +1051,8 @@ mod tests {
             controls,
             restore,
             maximise: true,
+            square: false,
+            cross: false,
         }
     }
 
@@ -889,11 +1084,12 @@ mod tests {
             assert!((green.x - red.x - 20.0 * s).abs() < 1e-9, "{s}");
             // an 8 px gap between the two circles' edges, as macOS's buttons
             assert!(((green.x - green.r) - (red.x + red.r) - 8.0 * s).abs() < 1e-9);
-            // its target: from the midpoint (24) to 49, 0 to 29
+            // its target: from the midpoint to the circle (24) to the one to the square (44; 49
+            // until the square came, 2026-12-06), 0 to 29
             let (l, t, r, b) = green.target();
             assert!((l - 24.0 * s).abs() < 1e-9 && t == 0.0, "{s}: {l},{t}");
             assert!(
-                (r - 49.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
+                (r - 44.0 * s).abs() < 1e-9 && (b - 29.0 * s).abs() < 1e-9,
                 "{s}"
             );
             assert!(f64::from(text_top_px(s)) >= b, "{s}: the text below it");
@@ -938,6 +1134,316 @@ mod tests {
             let split = 24.0 * s;
             assert!(red.hit(split - 0.01, 14.0 * s) && !green.hit(split - 0.01, 14.0 * s));
             assert!(green.hit(split, 14.0 * s) && !red.hit(split, 14.0 * s));
+        }
+    }
+
+    /// The user, 2026-12-06: "change the dots on the corner of the terminal to symbols about the
+    /// same size, same effect, same deal, first one (left to right) is circle, triangle, square
+    /// then X".
+    #[test]
+    fn the_four_symbols_sit_in_12_px_boxes_20_px_apart_on_the_dots_row() {
+        assert_eq!(
+            Symbol::ALL.map(Symbol::centre_x_px),
+            [14.0, 34.0, 54.0, 74.0]
+        );
+        assert_eq!(SPLITS_X_PX, [24.0, 44.0, 64.0]);
+        assert_eq!(SYMBOLS_END_X_PX, 89.0);
+        assert_eq!(
+            Symbol::ALL.map(Symbol::name),
+            ["circle", "triangle", "square", "cross"]
+        );
+        // left to right, each target its own: (left, right) at scale 1
+        let spans = [(0.0, 24.0), (24.0, 44.0), (44.0, 64.0), (64.0, 89.0)];
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            for (sym, (left, right)) in Symbol::ALL.into_iter().zip(spans) {
+                let c = symbol(sym, s);
+                assert_eq!(
+                    sym.index(),
+                    Symbol::ALL.iter().position(|o| *o == sym).unwrap()
+                );
+                // the dot's box: 12 px across, its centre on the row 14 down
+                assert!((c.r * 2.0 - 12.0 * s).abs() < 1e-9, "{s} {sym:?}");
+                assert!((c.y - 14.0 * s).abs() < 1e-9, "{s} {sym:?}");
+                let want_x = 14.0 + 20.0 * sym.index() as f64;
+                assert!((c.x - want_x * s).abs() < 1e-9, "{s} {sym:?}: {}", c.x);
+                // 20 px apart: an 8 px gap between neighbouring boxes
+                if sym.index() > 0 {
+                    let before = symbol(Symbol::ALL[sym.index() - 1], s);
+                    assert!((c.x - before.x - 20.0 * s).abs() < 1e-9, "{s} {sym:?}");
+                    assert!(((c.x - c.r) - (before.x + before.r) - 8.0 * s).abs() < 1e-9);
+                }
+                // the target: a 30 px finger's square, cut at the splits beside it
+                assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s} {sym:?}");
+                let (l, t, r, b) = c.target();
+                assert!((l - left * s).abs() < 1e-9, "{s} {sym:?}: left {l}");
+                assert!((r - right * s).abs() < 1e-9, "{s} {sym:?}: right {r}");
+                assert!(t == 0.0 && (b - 29.0 * s).abs() < 1e-9, "{s} {sym:?}");
+                // the box whole inside its target, and the text below it
+                assert!(
+                    l <= c.x - c.r && c.x + c.r < r && c.y + c.r < b,
+                    "{s} {sym:?}"
+                );
+                assert!(f64::from(text_top_px(s)) >= b, "{s} {sym:?}");
+                assert_eq!(
+                    Layout {
+                        scale: s,
+                        ..Layout::new(Host::Native)
+                    }
+                    .symbol(sym),
+                    c
+                );
+            }
+            // the circle and the triangle are where the red circle and the green dot were
+            assert_eq!(symbol(Symbol::Circle, s), circle(s), "{s}");
+            assert_eq!(symbol(Symbol::Triangle, s), green(s), "{s}");
+            assert_eq!(symbol(Symbol::Square, s), square(s), "{s}");
+            assert_eq!(symbol(Symbol::Cross, s), cross(s), "{s}");
+        }
+        // a scale that is not a number is taken as 1
+        assert_eq!(symbol(Symbol::Cross, f64::NAN), symbol(Symbol::Cross, 1.0));
+    }
+
+    #[test]
+    fn the_four_targets_meet_at_the_midpoints_and_never_overlap() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let all = Symbol::ALL.map(|sym| symbol(sym, s));
+            for pair in all.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                assert_eq!(a.target().2, b.target().0, "{s}: they meet");
+                assert!(
+                    (a.target().2 - (a.x + b.x) / 2.0).abs() < 1e-9,
+                    "{s}: the midpoint"
+                );
+                // just left of the split is the left one's, the split itself the right one's
+                let split = a.target().2;
+                assert!(a.hit(split - 0.01, a.y) && !b.hit(split - 0.01, a.y), "{s}");
+                assert!(b.hit(split, a.y) && !a.hit(split, a.y), "{s}");
+            }
+            // every point of the row's band: on one target or none, never two; each symbol's own
+            // box is its own
+            let step = 0.25;
+            let mut y = 0.0;
+            while y < 32.0 * s {
+                let mut x = 0.0;
+                while x < 100.0 * s {
+                    let hits: Vec<usize> = (0..4).filter(|i| all[*i].hit(x, y)).collect();
+                    assert!(hits.len() <= 1, "{s}: {x},{y} hits {hits:?}");
+                    for (i, c) in all.iter().enumerate() {
+                        if (x - c.x).abs() <= c.r && (y - c.y).abs() <= c.r {
+                            assert_eq!(hits, vec![i], "{s}: {x},{y} in box {i}");
+                        }
+                    }
+                    x += step;
+                }
+                y += step;
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_or_a_tap_on_each_symbol_toggles_its_own_state_and_nothing_else() {
+        for s in [1.0, 1.5, 2.0] {
+            for host in [Host::Native, Host::Browser] {
+                let mut p = pointer(host, s, false);
+                // at start: the controls hidden, the square and the X grey
+                assert!(!p.square() && !p.cross() && !p.controls());
+                assert_eq!(p.chrome(false), Chrome::at_start(false, host));
+                let want = [
+                    Action::ToggleOverlay,
+                    Action::ToggleControls,
+                    Action::ToggleSquare,
+                    Action::ToggleCross,
+                ];
+                for (sym, action) in Symbol::ALL.into_iter().zip(want) {
+                    let c = symbol(sym, s);
+                    let before = (p.controls(), p.square(), p.cross(), *p.layout());
+                    // the hand over each, as over the dots
+                    p.moved(c.x, c.y);
+                    assert_eq!(p.cursor(), Cursor::Hand, "{s} {sym:?}");
+                    p.pressed(0.0);
+                    assert!(p.held(), "{s} {sym:?}");
+                    let up = p.released();
+                    assert_eq!(up.action, Some(action), "{s} {host:?} {sym:?}");
+                    let after = (p.controls(), p.square(), p.cross());
+                    // only its own state moved (the circle's is the shell's: none here)
+                    let flipped = [
+                        before.0 != after.0,
+                        before.1 != after.1,
+                        before.2 != after.2,
+                    ];
+                    let own = match sym {
+                        Symbol::Circle => [false, false, false],
+                        Symbol::Triangle => [true, false, false],
+                        Symbol::Square => [false, true, false],
+                        Symbol::Cross => [false, false, true],
+                    };
+                    assert_eq!(flipped, own, "{s} {host:?} {sym:?}");
+                    assert_eq!(up.redraw, sym != Symbol::Circle, "{s} {sym:?}: drawn again");
+                    // the chrome: lit as the state says
+                    let chrome = p.chrome(false);
+                    assert_eq!(chrome.lit(Symbol::Square), p.square());
+                    assert_eq!(chrome.lit(Symbol::Cross), p.cross());
+                    assert_eq!(chrome.lit(Symbol::Triangle), p.controls());
+                    // nothing else in the layout moved
+                    let mut l = *p.layout();
+                    l.controls = before.3.controls;
+                    l.square = before.3.square;
+                    l.cross = before.3.cross;
+                    assert_eq!(l, before.3, "{s} {sym:?}");
+                }
+                assert!(p.controls() && p.square() && p.cross());
+                // a tap on each: back off
+                for sym in [Symbol::Square, Symbol::Cross] {
+                    let c = symbol(sym, s);
+                    p.touch_started(9, c.x, c.y);
+                    let want = if sym == Symbol::Square {
+                        Action::ToggleSquare
+                    } else {
+                        Action::ToggleCross
+                    };
+                    assert_eq!(p.touch_ended(9, c.x, c.y).action, Some(want), "{s} {sym:?}");
+                }
+                assert!(!p.square() && !p.cross() && p.controls());
+                // pressed on the square, released on the X: nothing
+                let (sq, x) = (square(s), cross(s));
+                p.moved(sq.x, sq.y);
+                p.pressed(0.0);
+                p.moved(x.x, x.y);
+                assert_eq!(p.released().action, None, "{s}");
+                assert!(!p.square() && !p.cross());
+            }
+        }
+    }
+
+    #[test]
+    fn the_square_and_the_x_change_nothing_but_their_own_colour() {
+        for s in [1.0, 1.5, 2.0] {
+            for host in [Host::Native, Host::Browser] {
+                for controls in [false, true] {
+                    let mut p = pointer(host, s, controls);
+                    let start = p.chrome(true);
+                    let zones = |p: &Pointer| {
+                        let l = *p.layout();
+                        let (w, h) = (f64::from(l.size.0), f64::from(l.size.1));
+                        let mut out = Vec::new();
+                        let mut y = 0.0;
+                        while y < h {
+                            let mut x = 0.0;
+                            while x < w {
+                                out.push(l.zone(x, y));
+                                x += 7.0 * s;
+                            }
+                            y += 11.0 * s;
+                        }
+                        out
+                    };
+                    let map = zones(&p);
+                    for (i, sym) in [Symbol::Square, Symbol::Cross, Symbol::Square, Symbol::Cross]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let c = symbol(sym, s);
+                        let out = {
+                            p.moved(c.x, c.y);
+                            p.pressed(1000.0 * i as f64);
+                            p.released()
+                        };
+                        // an action that only says it toggled; no window action, no new cursor
+                        assert!(
+                            matches!(out.action, Some(Action::ToggleSquare | Action::ToggleCross)),
+                            "{s} {sym:?}"
+                        );
+                        assert!(out.redraw && out.cursor.is_none(), "{s} {sym:?}");
+                        let now = p.chrome(true);
+                        // the overlay, the controls, the glyph and every button's look as before
+                        assert_eq!(
+                            (now.overlay, now.controls, now.restore),
+                            (start.overlay, start.controls, start.restore),
+                            "{s} {sym:?}"
+                        );
+                        assert_eq!(now.looks, start.looks, "{s} {sym:?}");
+                        // every part where it was
+                        assert_eq!(zones(&p), map, "{s} {host:?} {sym:?}");
+                    }
+                    // two clicks each: grey again, the chrome as it started
+                    assert_eq!(p.chrome(true), start, "{s} {host:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_top_strip_starts_right_of_the_last_target() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let l = layout(Host::Native, s, false, false);
+            let end = SYMBOLS_END_X_PX * s;
+            assert_eq!(cross(s).target().2, end, "{s}");
+            for y in [0.5 * s, 14.0 * s, 28.5 * s] {
+                // the resizing border at the very top aside
+                if l.edge(end - 0.01, y).is_some() {
+                    continue;
+                }
+                assert_eq!(
+                    l.zone(end - 0.01, y),
+                    Zone::Target(Target::Cross),
+                    "{s} {y}"
+                );
+                assert_eq!(l.zone(end, y), Zone::Drag, "{s} {y}");
+                assert_eq!(l.zone(end + 20.0 * s, y), Zone::Drag, "{s} {y}");
+            }
+            // every point left of the end, on the targets' rows, is a symbol's: none is the strip
+            let mut x = 4.0 * s;
+            while x < end {
+                assert!(
+                    matches!(l.zone(x, 14.0 * s), Zone::Target(t) if t.symbol().is_some()),
+                    "{s}: {x}"
+                );
+                x += 0.5;
+            }
+            // below the targets, in the strip still: the strip's
+            assert_eq!(l.zone(74.0 * s, 30.0 * s), Zone::Drag, "{s}");
+            // a page has no strip
+            let web = layout(Host::Browser, s, false, false);
+            assert_eq!(web.zone(end, 14.0 * s), Zone::Content, "{s}");
+        }
+    }
+
+    #[test]
+    fn the_smallest_window_keeps_the_buttons_clear_of_the_symbols() {
+        // 89 + 3 x 46 = 227 at scale 1: the smallest window is wider, at every scale
+        assert!(MIN_SIZE_PX.0 >= SYMBOLS_END_X_PX + 3.0 * BUTTON_WIDTH_PX);
+        assert!(MIN_SIZE_PX.1 >= BUTTON_HEIGHT_PX);
+        let mut s: f64 = 1.0;
+        while s <= 4.0 {
+            let size = (
+                (MIN_SIZE_PX.0 * s).ceil() as u32,
+                (MIN_SIZE_PX.1 * s).ceil() as u32,
+            );
+            let l = Layout {
+                size,
+                scale: s,
+                controls: true,
+                ..Layout::new(Host::Native)
+            };
+            let minimise = l.button(Button::Minimise);
+            let end = l.symbol(Symbol::Cross).target().2;
+            assert!(
+                minimise.left >= end,
+                "{s}: minimise at {} < {end}",
+                minimise.left
+            );
+            // and a click by the last target is the X's, one past it the button's or the strip's
+            assert_eq!(
+                l.zone(end - 0.5, 14.0 * s),
+                Zone::Target(Target::Cross),
+                "{s}"
+            );
+            assert_ne!(
+                l.zone(minimise.left, 14.0 * s),
+                Zone::Target(Target::Cross),
+                "{s}"
+            );
+            s += 0.25;
         }
     }
 
@@ -1148,15 +1654,16 @@ mod tests {
                             bottom,
                         }
                     };
-                    let mut parts: Vec<Bounds> = vec![bounds(l.red()), bounds(l.green())];
+                    let mut parts: Vec<Bounds> =
+                        Symbol::ALL.map(|sym| bounds(l.symbol(sym))).to_vec();
                     parts.extend(Button::ALL.map(|b| l.button(b)));
                     for (i, a) in parts.iter().enumerate() {
                         for b in &parts[i + 1..] {
                             assert!(!a.overlaps(b), "{s} {size:?}: {a:?} and {b:?}");
                         }
                     }
-                    // the dots' discs and the glyphs are never in the resizing border
-                    for c in [l.red(), l.green()] {
+                    // the symbols' boxes and the glyphs are never in the resizing border
+                    for c in Symbol::ALL.map(|sym| l.symbol(sym)) {
                         for (x, y) in [(c.x - c.r, c.y), (c.x, c.y - c.r), (c.x + c.r - 0.01, c.y)]
                         {
                             assert!(l.edge(x, y).is_none(), "{s}: {x},{y}");
@@ -1714,7 +2221,9 @@ mod tests {
                 overlay: true,
                 controls: false,
                 restore: false,
-                looks: [Rest; 3]
+                looks: [Rest; 3],
+                square: false,
+                cross: false,
             }
         );
     }

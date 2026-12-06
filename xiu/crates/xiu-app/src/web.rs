@@ -16,10 +16,13 @@
 //! nothing typed reaches the shell, and the textarea is read-only, so it holds no text and no
 //! on-screen keyboard opens for it. The page's state is not kept (a reload starts hidden again).
 //!
-//! Beside it the green dot shows or hides the window's controls (`xiu_core::controls`, 0.22.7),
+//! Beside it the green triangle (the green dot until 2026-12-06) shows or hides the window's
+//! controls (`xiu_core::controls`, 0.22.7),
 //! drawn as natively in the canvas's top-right corner: maximise switches the page to full screen
 //! and back, its glyph restore's while full screen; minimise and close are drawn disabled and do
-//! nothing, as a page cannot do either. The controls start hidden.
+//! nothing, as a page cannot do either. The controls start hidden. A blue square and a yellow X
+//! follow on the row; they have no job yet (the user, 2026-12-06): a click or a tap lights or greys
+//! them, nothing else.
 //!
 //! Full screen is the whole document's (`document.documentElement.requestFullscreen()`, read and
 //! called from Rust, no JavaScript of Xiu's own), not the canvas's alone as winit's own full
@@ -126,8 +129,9 @@ struct WebXiu {
     /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
     input: Option<HtmlTextAreaElement>,
     placed: Option<(i64, i64, i64)>,
-    /// The dots and the controls: the pointer over them, a press or a touch that began on one,
-    /// whether the controls are shown, whether the page is full screen.
+    /// The symbols and the controls: the pointer over them, a press or a touch that began on one,
+    /// whether the controls are shown and the square and the X lit, whether the page is full
+    /// screen.
     pointer: Pointer,
     /// The textarea, writable while the shell's text is shown and read-only while it is hidden.
     writable: Follow,
@@ -349,7 +353,7 @@ impl WebXiu {
         });
     }
 
-    /// Acts on what the pointer did to the dots or the controls: the cursor, a frame when the chrome
+    /// Acts on what the pointer did to the symbols or the controls: the cursor, a frame when the chrome
     /// looks different, and the action. Maximise switches full screen on or off; minimise and
     /// close are disabled in a browser, and a page is never moved or resized by its strip or its
     /// edges, so those never come.
@@ -369,6 +373,16 @@ impl WebXiu {
                 log::info!(
                     "the controls are {}",
                     if shown { "shown" } else { "hidden" }
+                );
+                self.after(Effect::Redraw);
+            }
+            Some(Action::ToggleSquare | Action::ToggleCross) => {
+                // no job yet (the user, 2026-12-06): lit or grey, drawn again, nothing else
+                let lit = |on: bool| if on { "lit" } else { "grey" };
+                log::info!(
+                    "the square is {}, the X {}",
+                    lit(self.pointer.square()),
+                    lit(self.pointer.cross())
                 );
                 self.after(Effect::Redraw);
             }
