@@ -4,7 +4,8 @@
 //! cleanly (the shell's own exit, then the graceful close), and only a session whose child outlives its close by
 //! the session's own watch (10 s, [`Event::CloseIgnored`]) is ended forcibly, which the recording and the log say.
 //! The visible windows are listed before, every 50 ms during, and after each session. Each recording's header names
-//! the recorder's own SHA-256.
+//! the recorder's own SHA-256 and whether the recorder has a console (the C1 addendum runs it without one, as
+//! `liminal-xiu.exe` is).
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -70,6 +71,8 @@ struct Recorder {
     reply: bool,
     cursor: (u16, u16),
     last_output: Instant,
+    /// When the reader's first chunk came in (`close-at-first-output`).
+    first_output: Option<Instant>,
     bytes: usize,
     /// The output so far, for `expect` (at most 4 MiB kept).
     seen: Vec<u8>,
@@ -78,6 +81,7 @@ struct Recorder {
 impl Feed for Recorder {
     fn feed(&mut self, chunk: &[u8], replies: &mut Vec<Vec<u8>>) {
         self.last_output = Instant::now();
+        self.first_output.get_or_insert(self.last_output);
         self.bytes += chunk.len();
         if self.seen.len() < 4 << 20 {
             self.seen.extend_from_slice(chunk);
@@ -214,8 +218,9 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
         tab: None,
     };
     let block = xiu_pty::env::windows_block(&xiu_pty::env::child_vars(&env_vars, &additions));
+    let console = console_words(has_console());
     log::info!(
-        "record: {} with {} ({host}, Windows {os}), {} environment variables, recorder pid {}",
+        "record: {} with {} ({host}, Windows {os}), {} environment variables, recorder pid {}; {console}",
         script.display(),
         api.name,
         env_vars.len(),
@@ -224,7 +229,8 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
     rec.lock().note(
         "h",
         &format!(
-            "recording by liminal-xiu-pty {} (sha256 {}) at {}: conpty {} ({host}); Windows {os}; script {}",
+            "recording by liminal-xiu-pty {} (sha256 {}) at {}: conpty {} ({host}); Windows {os}; script {}; \
+             {console}",
             env!("CARGO_PKG_VERSION"),
             crate::digest::own_executable(),
             xiu_core::stamp::now(),
@@ -350,6 +356,17 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
                     .map_err(|e| e.to_string())?;
                 l.wait_until(CLOSE_AFTER + Duration::from_secs(5), |l| l.closed);
             }
+            Step::CloseAtFirstOutput { max_ms } => {
+                let l = live.as_mut().ok_or("close-at-first-output before start")?;
+                l.wait_until(Duration::from_millis(max_ms), |l| {
+                    l.output_ended || l.state.with(|st| st.first_output.is_some())
+                });
+                let (first, wrote) = l.state.with(|st| (st.first_output, st.bytes));
+                let note = first_output_close(l.started, first, wrote, Instant::now(), max_ms);
+                rec.lock().note("n", &note);
+                l.session.close().map_err(|e| e.to_string())?;
+                l.wait_until(CLOSE_AFTER + Duration::from_secs(5), |l| l.closed);
+            }
             Step::End => {
                 if let Some(l) = live.take() {
                     forced |= finish(l, &rec);
@@ -418,6 +435,7 @@ fn start(
         reply: s.reply,
         cursor: s.cursor,
         last_output: Instant::now(),
+        first_output: None,
         bytes: 0,
         seen: Vec::new(),
     }));
@@ -556,6 +574,49 @@ fn quiet_enough(last_output: Instant, began: Instant, now: Instant, quiet: Durat
     now.duration_since(last_output.max(began)) >= quiet
 }
 
+/// `close-at-first-output`'s note: when the first chunk came, and when the close was asked after it; or that none
+/// came within the wait, so the close goes through the gate's time half.
+fn first_output_close(
+    started: Instant,
+    first: Option<Instant>,
+    wrote: usize,
+    now: Instant,
+    max_ms: u64,
+) -> String {
+    let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_secs_f64() * 1000.0;
+    match first {
+        Some(f) => format!(
+            "close at the first output: the first chunk {:.2} ms after the start, the close asked {:.2} ms after it \
+             ({:.2} ms after the start), {wrote} bytes of output so far",
+            ms(started, f),
+            ms(f, now),
+            ms(started, now)
+        ),
+        None => format!(
+            "close at the first output: no output in {max_ms} ms ({:.2} ms after the start): the graceful close \
+             anyway, through the gate's time half",
+            ms(started, now)
+        ),
+    }
+}
+
+/// Whether the recorder itself has a console (M7: the window check means most from a console-less recorder, as
+/// `liminal-xiu.exe` is): named in each recording's header.
+fn console_words(has_console: bool) -> &'static str {
+    if has_console {
+        "the recorder has a console"
+    } else {
+        "the recorder has no console (started detached, as a GUI program is)"
+    }
+}
+
+fn has_console() -> bool {
+    use windows_sys::Win32::System::Console::GetConsoleProcessList;
+    let mut pids = [0u32; 4];
+    // SAFETY: a buffer of 4 process ids and its length; 0 means no console is attached.
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) != 0 }
+}
+
 fn quiet_errors() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
@@ -582,5 +643,77 @@ mod tests {
             t0 + ms(1800),
             ms(800)
         ));
+    }
+
+    /// The C1 addendum (M6): the close at the first output says when the chunk came and how soon the close
+    /// followed it; with no output it says so and names the gate's time half.
+    #[test]
+    fn the_first_outputs_close_says_when_and_how_soon() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let seen = first_output_close(t0, Some(t0 + ms(12)), 19, t0 + ms(13), 10_000);
+        assert!(
+            seen.contains("the first chunk 12.00 ms after the start")
+                && seen.contains("the close asked 1.00 ms after it (13.00 ms after the start)")
+                && seen.contains("19 bytes"),
+            "{seen}"
+        );
+        let none = first_output_close(t0, None, 0, t0 + ms(10_000), 10_000);
+        assert!(
+            none.contains("no output in 10000 ms") && none.contains("the gate's time half"),
+            "{none}"
+        );
+    }
+
+    /// The C1 addendum (M6): the recorder keeps the time of the reader's first chunk, not a later one's. Its two
+    /// files go to the system's temporary folder and are removed after.
+    #[test]
+    fn the_first_chunks_time_is_kept() {
+        let dir = std::env::temp_dir();
+        let name = format!("xiu-pty-host-first-output-{}", std::process::id());
+        let (exact, text) = (
+            dir.join(format!("{name}.jsonl")),
+            dir.join(format!("{name}.txt")),
+        );
+        let rec: Shared = Arc::new(parking_lot::Mutex::new(Rec {
+            exact: BufWriter::new(File::create(&exact).unwrap()),
+            text: BufWriter::new(File::create(&text).unwrap()),
+            t0: Instant::now(),
+        }));
+        let mut r = Recorder {
+            rec,
+            scanner: Scanner::default(),
+            reply: false,
+            cursor: (1, 1),
+            last_output: Instant::now(),
+            first_output: None,
+            bytes: 0,
+            seen: Vec::new(),
+        };
+        let before = Instant::now();
+        r.feed(b"\x1b[?9001h", &mut Vec::new());
+        let first = r.first_output.expect("the first chunk's time");
+        std::thread::sleep(Duration::from_millis(5));
+        r.feed(b"PS> ", &mut Vec::new());
+        assert!(first >= before && r.first_output == Some(first) && r.last_output > first);
+        assert_eq!(r.bytes, 12);
+        drop(r);
+        let _ = (std::fs::remove_file(exact), std::fs::remove_file(text));
+    }
+
+    /// The C1 addendum (M7): each header says whether the recorder had a console, and this test binary has one
+    /// or not as cargo started it, so only the words are pinned, and that the header carries them.
+    #[test]
+    fn the_header_says_whether_the_recorder_has_a_console() {
+        assert_eq!(console_words(true), "the recorder has a console");
+        assert!(console_words(false).starts_with("the recorder has no console"));
+        let source = include_str!("record.rs").replace("\r\n", "\n");
+        let header = source
+            .split("rec.lock().note(\n        \"h\",")
+            .nth(1)
+            .unwrap();
+        let header = header.split(");\n").next().unwrap();
+        assert!(header.contains("{console}"), "{header}");
+        let _ = has_console();
     }
 }

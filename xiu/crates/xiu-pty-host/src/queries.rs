@@ -23,7 +23,15 @@ pub enum Query {
     Background,
     /// OSC 4 ; N ; ?
     Palette(u8),
+    /// OSC 20462 ; q: objects' question (the C1 addendum; planning/logs/2026-12-05/terminal-objects/design.md §3.2).
+    Objects,
 }
+
+/// Objects' answer to `OSC 20462 ; q`, from that design's constants (§3.2, question 5): the in-band cap of 1 MiB,
+/// the kinds carried in band, one cell a placeholder. The cell size is the recorder's stand-in: it has no window.
+const OBJECTS_IN: u32 = 1 << 20;
+const OBJECTS_KINDS: &str = "png,qoi,table";
+const RECORDER_CELL: (u16, u16) = (10, 20);
 
 impl Query {
     pub fn name(&self) -> String {
@@ -36,6 +44,7 @@ impl Query {
             Query::Foreground => "OSC10?".into(),
             Query::Background => "OSC11?".into(),
             Query::Palette(n) => format!("OSC4;{n}?"),
+            Query::Objects => "OSC20462;q".into(),
         }
     }
 
@@ -51,6 +60,13 @@ impl Query {
             Query::Foreground => b"\x1b]10;rgb:d0d0/d0d0/d0d0\x1b\\".to_vec(),
             Query::Background => b"\x1b]11;rgb:1010/1010/1010\x1b\\".to_vec(),
             Query::Palette(n) => format!("\x1b]4;{n};rgb:8080/0000/0000\x1b\\").into_bytes(),
+            Query::Objects => {
+                let (w, h) = RECORDER_CELL;
+                format!(
+                    "\x1b]20462;ok;v=1;in={OBJECTS_IN};k={OBJECTS_KINDS};cell={w}x{h};pw=1\x1b\\"
+                )
+                .into_bytes()
+            }
         }
     }
 }
@@ -148,6 +164,7 @@ fn osc(body: &[u8]) -> Option<Query> {
     match body {
         b"10;?" => Some(Query::Foreground),
         b"11;?" => Some(Query::Background),
+        b"20462;q" => Some(Query::Objects),
         _ => {
             let rest = body.strip_prefix(b"4;")?.strip_suffix(b";?")?;
             let n: u8 = std::str::from_utf8(rest).ok()?.parse().ok()?;
@@ -188,14 +205,35 @@ mod tests {
         );
     }
 
+    /// The C1 addendum: objects' `q` is found and answered as Xiu will answer it once objects land; their other
+    /// verbs (a 4 KiB chunk among them) are not questions, and what follows a string past the limit is still read.
+    #[test]
+    fn objects_q_is_answered_and_their_other_verbs_are_not_questions() {
+        let mut s = Scanner::default();
+        assert_eq!(s.scan(b"\x1b]20462;q\x1b\\"), [Query::Objects]);
+        assert_eq!(s.scan(b"\x1b]20462;q\x07"), [Query::Objects]);
+        assert_eq!(
+            Query::Objects.answer((7, 7)),
+            b"\x1b]20462;ok;v=1;in=1048576;k=png,qoi,table;cell=10x20;pw=1\x1b\\"
+        );
+        assert_eq!(Query::Objects.name(), "OSC20462;q");
+        let mut run = b"\x1b]20462;d;i=1;o=0;".to_vec();
+        run.extend("QUJD".repeat(1000).as_bytes());
+        run.extend(
+            b"\x1b\\\x1b]20462;b;i=1;t=png\x07\x1b]20462;qq\x07\x1b]20462;q;x\x07\x1b]20462;q\x07",
+        );
+        assert_eq!(s.scan(&run), [Query::Objects]);
+    }
+
     #[test]
     fn a_query_split_across_chunks_is_found_once() {
-        let stream = b"x\x1b[?6n y \x1b]11;?\x1b\\";
+        let stream = b"x\x1b[?6n y \x1b]11;?\x1b\\\x1b]20462;q\x1b\\";
         for cut in 0..stream.len() {
             let mut s = Scanner::default();
             let mut q = s.scan(&stream[..cut]);
             q.extend(s.scan(&stream[cut..]));
-            assert_eq!(q, [Query::CursorDec, Query::Background], "cut at {cut}");
+            let want = [Query::CursorDec, Query::Background, Query::Objects];
+            assert_eq!(q, want, "cut at {cut}");
         }
     }
 

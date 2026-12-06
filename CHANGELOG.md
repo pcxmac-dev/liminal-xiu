@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased: step 0's C1 addendum (before 0.23.1)
+
+Step 0's review and verify asked for a short C1 addendum, and you allowed it on C1's rules (objects' design §19,
+question 11). Its recordings and answers are in Desktop/planning/logs/2026-12-05/xiu-0.23.1/c1-addendum.md.
+
+- **The recorder** (`liminal-xiu-pty --record`, hidden):
+  - answers `OSC 20462 ; q` as Xiu will once objects land (`ok`, `v=1`, the in-band cap of 1 MiB, PNG, QOI and
+    tables, one cell a placeholder; a stand-in cell size, as the recorder has no window), so a recording shows
+    whether a reply to a private OSC reaches the program;
+  - `close-at-first-output [MS]`: the graceful close as soon as the reader's first chunk is in, with the chunk's time
+    and the close's delay in the recording (review M6);
+  - each recording's header says whether the recorder has a console; the addendum ran it without one, as
+    `liminal-xiu.exe` runs (review M7).
+- **The addendum** (14 recordings, 92 sessions; inbox conhost and Microsoft's ConPTY 1.25; Windows PowerShell 5.1 and
+  cmd; the recorder console-less; every shell ended, one only by the job after the 10 s watch):
+  - closes at the first output: 79 of 80 clean (0xC000013A); one of Microsoft's, the run's first (cmd, 9.1 ms),
+    ignored and ended by the job after the watch, so the output half of rule 6's gate is not enough there alone;
+  - no window of a console's class appeared before, during or after any session;
+  - inbox conhost forwards OSC 20462 (a 4 KiB chunk intact) but drops the reply, and swallows the APC and the DCS;
+    Microsoft's passes all three and the reply; 160 chunks of 4 KiB printed during five resizes arrived intact on
+    both;
+  - plane 16 (U+100000, U+10B000, U+10E1FF, U+10EEEE) is one column on both ConPTYs, in PowerShell and in cmd;
+    cmd's widths on inbox conhost equal PowerShell's;
+  - a height shrink with the prompt on the last row: inbox conhost drops its top rows and repaints the rest from
+    the top; growing again repaints them at the top with blank rows below and pulls nothing back.
+
 ## 0.23.0 (2026-12-05)
 
 Xiu as a real terminal, step 0: the ConPTY spike (O7·T10, design §19 step 0; the design of 2026-12-05 and its answers).

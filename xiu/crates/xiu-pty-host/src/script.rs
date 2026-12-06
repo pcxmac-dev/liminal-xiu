@@ -20,6 +20,8 @@
 //! mark resized narrower     a note in the recording
 //! close                     the graceful close (rule 6's gate), then the child's end and the output's
 //! close-at-once             C1 question 8: the close without the gate, as soon as the child is started
+//! close-at-first-output 10000   the C1 addendum (review M6): the graceful close as soon as the reader's first
+//!                           chunk is in (at most 10000 ms waited, the default)
 //! end                       the session's end: closed, the child ended, every thread joined
 //! ```
 
@@ -43,6 +45,7 @@ pub enum Step {
     Mark(String),
     Close,
     CloseAtOnce,
+    CloseAtFirstOutput { max_ms: u64 },
     End,
 }
 
@@ -138,6 +141,12 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "mark" => Step::Mark(rest.to_string()),
             "close" => Step::Close,
             "close-at-once" => Step::CloseAtOnce,
+            "close-at-first-output" => Step::CloseAtFirstOutput {
+                max_ms: match rest.trim() {
+                    "" => 10_000,
+                    _ => nums(1)?[0],
+                },
+            },
             "end" => Step::End,
             _ => return Err(fail("unknown command")),
         };
@@ -256,6 +265,23 @@ mod tests {
         assert!(
             unescape(r"\xZZ").is_err() && unescape("\\").is_err() && unescape(&no_braces).is_err()
         );
+    }
+
+    /// The C1 addendum (review M6): the close at the reader's first chunk, with its wait's bound or the default.
+    #[test]
+    fn close_at_first_output_reads_with_its_bound() {
+        let steps =
+            parse("close-at-first-output\nclose-at-first-output 2500\nclose-at-once\n").unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::CloseAtFirstOutput { max_ms: 10_000 },
+                Step::CloseAtFirstOutput { max_ms: 2500 },
+                Step::CloseAtOnce,
+            ]
+        );
+        assert!(parse("close-at-first-output soon").is_err());
+        assert!(parse("close-at-first-output 1 2").is_err());
     }
 
     /// n11: one hex digit at a line's end is refused, not read as a byte; a cursor's error names a row and column.
