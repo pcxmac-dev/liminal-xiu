@@ -4,7 +4,8 @@
 
 Everything in this repository is Liminal's own code, released under the **BSD Zero Clause License (0BSD)**: the Python
 login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-scheme, xiu-render, xiu-app, and
-since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`; since 0.23.1 xiu-term, the emulator). The
+since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`; since 0.23.1 xiu-term, the emulator; since 0.23.2
+xiu-stream, the stream between a window and its pty host). The
 full text is in [LICENSE](LICENSE). You may use, copy, modify and distribute it for any purpose, with or without a fee,
 and nothing is asked of you in return: no notice to keep, no credit to give, no conditions. It comes with no warranty.
 (Until 2026-12-03 the Rust workspace said `license = "MIT"`; it now says `0BSD`.)
@@ -67,6 +68,14 @@ dependencies (`log`, `bitflags`, `cursor-icon`, `serde`) come only with features
 lock through it. vte is compiled into Xiu once the window and the page lay out its screen (0.23.4); its notice
 then goes into the notices file below with the rest.
 
+Since 0.23.2 (the ptys, the stream and the pty host, design §19 step 2) no crate is new to the lock. **xiu-stream** is
+ours and has no dependency. **xiu-pty** names, on Linux, **rustix** 1.1.6 (Apache-2.0 WITH LLVM-exception OR
+Apache-2.0 OR MIT; Liminal takes MIT, D21) with its `pty`, `termios`, `process`, `event` and `fs` features, which add
+bindings only (its dependencies, bitflags and linux-raw-sys 0.12.1, were in the lock already through wgpu and winit),
+and on Unix **libc** 0.2.191 (MIT OR Apache-2.0) for the passwd entry, the wait and the steps between fork and exec;
+**xiu-pty-host** names libc too (its SIGTERM handler), and xiu-stream and parking_lot on every system. No GPL, LGPL or
+MPL.
+
 Tests only, never compiled into Xiu (a dev-dependency of xiu-term since the 0.23.1 fix round; the verify's question 4
 (a), D21): **vt100** 0.18.1 (MIT), a second emulator that the differential test compares xiu-term against, and its one
 dependency new to the lock, **itoa** 1.0.19 (MIT OR Apache-2.0; Liminal takes MIT). Its other dependencies, vte 0.15.0
@@ -77,9 +86,10 @@ and unicode-width 0.2.3, are xiu-term's own. Neither is in a build, a wheel or t
 outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
 asked first and would carry its MIT notice.
 
-The lock file holds 317 `[[package]]` entries (counted 2026-12-07 at 0.23.1, four more than at 0.23.0: xiu-term and vte,
-and the tests' vt100 and itoa): 8 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty, xiu-pty-host and
-xiu-term in this repository, xiu-demos from plugin-xiu-demos) and 309 third-party crates. Their licence families, as
+The lock file holds 318 `[[package]]` entries (counted 2026-12-07 at 0.23.2: 317 at 0.23.1, four more than at 0.23.0
+with xiu-term and vte and the tests' vt100 and itoa, then xiu-stream): 9 are ours (xiu-core, xiu-scheme, xiu-render,
+xiu-app, xiu-pty, xiu-pty-host, xiu-term and xiu-stream in this repository, xiu-demos from plugin-xiu-demos) and 309
+third-party crates. Their licence families, as
 each crate declares them (recounted 2026-12-05 from `cargo metadata --locked`, vte the one new; vt100 and itoa added
 2026-12-07 from their manifests): MIT OR Apache-2.0 in its spellings (188), MIT (65),
 Apache-2.0 (11), Unlicense OR MIT (6), choices including Zlib (17), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT

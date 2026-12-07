@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.23.2 (2026-12-07)
+
+Xiu as a real terminal, step 2: the ptys, the stream and the pty host (O7·T10, design §19 step 2), and the 0.23.1
+verify's follow-ups. Nothing changes in the window or the page yet: a tab runs a shell at 0.23.5. Check C2 (the Unix
+pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its plan is in the planning logs
+(`2026-12-07/T10-0.23.2/c2-plan.md`).
+
+- **xiu-pty's Unix half** (Linux, WSL Ubuntu included; §4.2), on rustix 1.1 and libc:
+  - the pty: `posix_openpt` with `O_NOCTTY | O_CLOEXEC`, the follower the same, `IUTF8` on, the start size with its
+    pixels (`TIOCSWINSZ`), clamped to 1,000 × 500 as on Windows;
+  - the child through std's `Command`: the shell's path and argv[0], the follower as its standard handles, the
+    environment, the start folder, and between fork and exec `setsid`, `TIOCSCTTY` on fd 0, SIGHUP, SIGINT, SIGQUIT,
+    SIGTERM, SIGCHLD and SIGALRM back to their defaults, and every descriptor above 2 marked close-on-exec, never
+    closed (`close_range` with `CLOSE_RANGE_CLOEXEC`, else `fcntl` up to the limit). The steps run over a small
+    system interface, so their order and the fallback are tested with a stand-in; a missing shell is "not found";
+  - rule 1 (§3.2): the reader and the writer wait in `poll` beside an `eventfd`; the close signals it, the reader
+    closes the leader itself, and a writer stuck on a full pty is released; EIO is the hang-up;
+  - the wait reaps only after a `WNOWAIT` wait, so the forced end (only ever at your order) never signals a pid that
+    is another process's; signals said by name ("ended by signal 15, TERM");
+  - rule 6's gate (output or 10 s before `ClosePseudoConsole`) only where the pty asks for it: ConPTY.
+- **The shell on Linux** (§10.1): the passwd entry's shell, then `$SHELL`, then `/bin/sh`, each absolute and
+  executable; a login shell (`-bash`) outside a desktop session, a plain one inside; the passwd home as the start
+  folder. **The child's environment on Linux** (§4.3): Xiu's own without other terminals' marks or an outer Xiu's
+  address, Xiu's values, `LANG=C.UTF-8` only when no locale is named; bytes kept exact.
+- **What still runs** on Linux: the shell's session from `/proc/*/stat` (names only) and the pty's foreground group.
+- **A session's life** (§4.6) and **a tab's close** (§14), as states and questions on the caller's clock: Ended
+  needs both the child's end and the output's; ConPTY's left-behind programs named and asked about; an idle tab
+  closes at once, a busy or opaque one asks (Interrupt and close by default, Close now, Cancel); End forcibly only in
+  a second question after Close now did not work; a shutdown never asks; OSC 133 changes only the words.
+- **xiu-stream** (new; no dependency; native and wasm32, CI's wasm32 steps build and lint it): §4.4's frames (a u32
+  length, big-endian, at most 1 MiB; a type byte; the payload) and messages both ways; output in frames of 64 KiB;
+  the host's 2 MiB window and the client's acks; the protocol's check and the deadlines (5 s for the client's hello,
+  30 s for the host's). Objects' reservations (their design §15, 2.1 to 2.3): a capability list in both hellos, empty
+  in 0.23, unknown names ignored; 0x09 to 0x0F and 0x88 to 0x8F reserved, pinned, and refused in words unless both
+  hellos agreed them; only output moves the window.
+- **The pty host's stream mode** (`liminal-xiu-pty` with no argument): its hello at once; the client's within 5 s;
+  the profile resolved by the host from its own list (Linux: `login`; Windows: the ConPTY profiles by full path);
+  `started` with the clamped size, or `ended` with the reason and nothing started; output carried exactly as read
+  behind the 2 MiB window; input, sizes, busy and the two closes; on the end of its input the hang-up, 5 s for the
+  exit status, `ended`, exit; SIGTERM or the console's shutdown interrupts then closes. Its records go out as `log`
+  frames, nothing on standard error. A trace-level test sends marker strings as typed text, a title, OSC 9, OSC 1337
+  and a DCS and finds none in any record (§15).
+- **The 0.23.1 verify's follow-ups:**
+  - **Screen-wide sequences cost the cells written** (its question 1 (a)): the grid keeps, beside each row, how far it
+    may have been written since it was last erased whole and the cell it was erased with. ED 0, 1 and 2, EL, ECH,
+    SU, SD, IL and DL then cost the cells written, never the screen's width; a region's rows move once per sequence;
+    DECALN's fill and the rows of SU, SD, IL and DL share REP's work budget (each cut counted, `work_clamped`); ED is
+    never cut. A row erased with the pen's background and not written since holds no output, so ED 2 lets it go
+    rather than keeping it. 1 MiB at 240 × 67 in 64 KiB reads (`cargo bench -p xiu-term -- screen`), before and
+    after: DECALN 2,140 and 9 ms, ED 0 from home 1,580 and 49, ED 2 4,281 and 71, DECALN with ED 2 4,249 and 69, SU
+    1,224 and 38, DECALN with SU 2,499 and 18, SD 1,911 and 9, IL from home 1,385 and 8; ED 2 with a background
+    colour 39 ms. Tests pin each cost with the grid's own counters (test builds only), and every generated stream
+    now checks each row's mark.
+  - The Q8 test covers all of U+3248 to U+324F; the m3 test's comment counts 12 bytes (193 cells); `width.rs` names
+    U+2D7F and U+1171E as marks; the bench's REP lines are aligned; the 0.23.1 section's ASCII range and M3 bullet
+    below are corrected.
+- **Licences** (D21): no crate new to the lock (318 entries: xiu-stream is ours); rustix 1.1.6 and libc 0.2.191,
+  already locked, are now named by xiu-pty and xiu-pty-host directly (LICENSE.md).
+
 ## 0.23.1 (2026-12-07)
 
 Xiu as a real terminal, step 1: the emulator (O7·T10, design §19 step 1; C1 and its addendum's findings). Nothing
@@ -29,7 +88,7 @@ the verify and rebases the step onto the C1 addendum and the corner's symbols.
     keep conhost's count.
   - **The designs** (question 7 (a)): B1's clause in the shrink rule (design-4.5's inbox rule and design §5.8), and
     the C1 addendum's proposed edits to design-4.5 and the objects design.
-  - **Plain ASCII stays short of §17's 200 MB/s** (question 2 (b)): landed at about 189 (183 to 187 in this round's
+  - **Plain ASCII stays short of §17's 200 MB/s** (question 2 (b)): landed at about 189 (182.4 to 187.6 in this round's
     runs, on a loaded machine); the bench runs again with review m10's counting allocator before any arena.
 
 - **xiu-term** (new; no I/O and no threads; native and wasm32-unknown-unknown): a tab's emulator, bytes in, a screen
@@ -81,7 +140,8 @@ the verify and rebases the step onto the C1 addendum and the corner's symbols.
     MiB of marks). A scan now runs at once only when the last one freed an eighth of its table; otherwise it waits
     for 8 KiB of input, and the entry is dropped and counted (`cluster_scans`, `link_scans`): 15 ms a MiB.
   - **M3** (question 2, the review's option (c)): REP keeps §5.2's clamp and has a work budget, 16 cells for each byte
-    read plus one screen per read, counted when it clamps: 1 MiB of `CSI 65535 b` 3.1 s before, 31 ms now.
+    read, counted when it clamps: 1 MiB of `CSI 65535 b` 3.1 s before, 31 ms now. (The review's fix renewed one
+    screen at every read; since the fix round above at most one screen is carried between reads.)
   - **M4**: a scrollback row counts its links' addresses and ids (17.9 MB were held under a 256 KiB cap), and the
     link table has a 1 MiB cap beside its 4,096 entries.
   - **M5**: a scroll of the whole primary screen keeps a selection (§8.2): its rows keep their absolute lines and
