@@ -99,6 +99,8 @@ impl HostRun {
                     self.output.extend(b);
                 }
                 Host::Log { message, .. } => self.log.push(message),
+                // the input credit (review B1): this client's input is small
+                Host::InputTaken(_) => {}
                 m => return Some(m),
             }
         }
@@ -118,6 +120,7 @@ impl HostRun {
                         self.output.extend(b);
                     }
                     Host::Log { message, .. } => self.log.push(message),
+                    Host::InputTaken(_) => {}
                     other => panic!("{other:?} while waiting for {needle:?}"),
                 }
             }
@@ -284,14 +287,24 @@ fn c2_interrupt_then_close_and_close_now() {
     r.input("sleep 100\n");
     std::thread::sleep(Duration::from_millis(500));
     r.send(&Client::BusyQuery);
-    assert_eq!(
-        r.next(Duration::from_secs(5)),
-        Some(Host::Busy(vec!["sleep".into()]))
+    // a login shell's profile may start more than the job (review m16): the job is among them
+    let busy = r.next(Duration::from_secs(5));
+    assert!(
+        matches!(&busy, Some(Host::Busy(b)) if b.iter().any(|n| n == "sleep")),
+        "{busy:?}"
     );
     let pid = shell_pid(&r);
+    let asked = Instant::now();
     r.send(&Client::Close(CloseMode::InterruptThenClose));
+    // Ctrl+C ended the job (review M1: never behind queued input, never lost), so the hang-up followed at once: an
+    // unasked busy at 10 s would say the job outlived it (review M2)
     let ended = r.next(Duration::from_secs(15));
     assert!(matches!(ended, Some(Host::Ended { .. })), "{ended:?}");
+    assert!(
+        asked.elapsed() < Duration::from_secs(9),
+        "the close took {:?}: Ctrl+C did not end the job",
+        asked.elapsed()
+    );
     assert!(r.exited(Duration::from_secs(10)).is_some());
     assert!(session_left(pid).is_empty());
     println!("C2 interrupt-then-close: {ended:?}; records: {:?}", r.log);

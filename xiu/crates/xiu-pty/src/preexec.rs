@@ -33,13 +33,17 @@ pub enum Step {
     },
 }
 
-/// The plan, built before the fork. `fd_limit` is the descriptor limit (`sysconf(_SC_OPEN_MAX)`).
+/// The plan, built before the fork. `fd_limit` is the descriptor limit (`sysconf(_SC_OPEN_MAX)`); one it could not
+/// tell (-1, or nothing sensible) scans up to [`FD_SCAN_MAX`] rather than marking nothing (review m12).
 pub fn plan(fd_limit: i64) -> Vec<Step> {
     let mut steps = vec![Step::Setsid, Step::ControllingTerminal];
     steps.extend(RESET_SIGNALS.iter().map(|&s| Step::ResetSignal(s)));
-    steps.push(Step::CloexecFrom3 {
-        limit: fd_limit.clamp(3, FD_SCAN_MAX as i64) as i32,
-    });
+    let limit = if fd_limit <= 3 {
+        FD_SCAN_MAX
+    } else {
+        fd_limit.min(FD_SCAN_MAX as i64) as i32
+    };
+    steps.push(Step::CloexecFrom3 { limit });
     steps
 }
 
@@ -244,7 +248,11 @@ mod tests {
             plan(1 << 30).last(),
             Some(&Step::CloexecFrom3 { limit: FD_SCAN_MAX })
         );
-        assert_eq!(plan(-1).last(), Some(&Step::CloexecFrom3 { limit: 3 }));
+        // a limit sysconf could not tell scans to the cap, never marks nothing (review m12)
+        assert_eq!(
+            plan(-1).last(),
+            Some(&Step::CloexecFrom3 { limit: FD_SCAN_MAX })
+        );
         // HUP, INT, QUIT, TERM, CHLD, ALRM: SIGPIPE and the mask are std's
         assert_eq!(RESET_SIGNALS, [1, 2, 3, 15, 17, 14]);
         assert!(!RESET_SIGNALS.contains(&13));

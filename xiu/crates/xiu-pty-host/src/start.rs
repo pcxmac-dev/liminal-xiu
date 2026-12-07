@@ -15,6 +15,21 @@ fn usable_folder(folder: Option<&str>) -> Option<std::path::PathBuf> {
     (f.is_absolute() && f.is_dir()).then_some(f)
 }
 
+/// A start's failure in words. std changes to the start folder before the shell's own `exec`, and a folder gone by
+/// then fails as "not found", which would name the shell (review m8): the folder is checked again and named.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn start_failed(
+    e: &std::io::Error,
+    cwd: &std::path::Path,
+    is_dir: impl Fn(&std::path::Path) -> bool,
+) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound && !is_dir(cwd) {
+        format!("the start folder {} is not there", cwd.display())
+    } else {
+        e.to_string()
+    }
+}
+
 /// What still runs besides the idle shell, for `busy`.
 fn busy_of(pty: std::sync::Arc<dyn xiu_pty::Pty>) -> Box<dyn Fn() -> Option<Vec<String>> + Send> {
     let pid = pty.pid();
@@ -44,15 +59,18 @@ impl Starter for System {
             socket: None,
             tab: None,
         };
+        let cwd: std::path::PathBuf =
+            usable_folder(folder).unwrap_or_else(|| sh.home.clone().into());
         let start = xiu_pty::linux::Start {
             program: sh.program.clone(),
             arg0: sh.arg0,
             args: Vec::new(),
-            cwd: Some(usable_folder(folder).unwrap_or_else(|| sh.home.clone().into())),
+            cwd: Some(cwd.clone()),
             env: xiu_pty::env::unix_vars(&source, &add),
             size,
         };
-        let spawned = xiu_pty::linux::spawn(&start).map_err(|e| e.to_string())?;
+        let spawned = xiu_pty::linux::spawn(&start)
+            .map_err(|e| start_failed(&e, &cwd, |p: &std::path::Path| p.is_dir()))?;
         Ok(Started {
             busy: busy_of(spawned.pty().clone()),
             spawned,
@@ -130,5 +148,26 @@ impl Starter for System {
     }
     fn start(&self, _: &str, _: Size, _: Option<&str>) -> Result<Started, String> {
         Err("no pty on this system".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review m8: a start that fails as "not found" while its folder is gone names the folder, not the shell.
+    #[test]
+    fn a_missing_start_folder_is_named() {
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let here = std::path::Path::new("/home/someone/gone");
+        let words = start_failed(&gone, here, |_| false);
+        assert!(
+            words.contains("start folder") && words.contains("gone"),
+            "{words}"
+        );
+        let words = start_failed(&gone, here, |_| true);
+        assert!(!words.contains("start folder"), "{words}");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(!start_failed(&denied, here, |_| false).contains("start folder"));
     }
 }
