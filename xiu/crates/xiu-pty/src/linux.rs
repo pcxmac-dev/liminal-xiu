@@ -309,7 +309,12 @@ impl Pty for UnixPty {
     }
 
     fn running(&self) -> Option<Vec<Proc>> {
-        crate::procs::read_session(self.pid)
+        // the session's processes, and a foreground job they do not show (design §4.2, item 6)
+        crate::procs::with_foreground(
+            crate::procs::read_session(self.pid),
+            self.foreground(),
+            self.pid,
+        )
     }
 
     fn end_forcibly(&self) -> io::Result<()> {

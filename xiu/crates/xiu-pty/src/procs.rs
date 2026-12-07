@@ -63,31 +63,86 @@ pub fn foreground_job(tcpgrp: Option<i32>, shell_pid: u32) -> bool {
     tcpgrp.is_some_and(|g| g > 0 && g != shell_pid as i32)
 }
 
-/// The processes of the session `sid`, read from `/proc`; `None` when `/proc` cannot be read (unknown is never
-/// idle: the tab is then asked about before it closes).
-#[cfg(target_os = "linux")]
-pub fn read_session(sid: u32) -> Option<Vec<Proc>> {
+/// What a tab shows of its processes once the pty's foreground group is known (design §4.2, item 6): the session's
+/// list, plus the foreground group as a process of its own (named `?`) when a foreground job runs that the list
+/// does not show (its leader read as gone, or left the session). An unreadable list stays unknown.
+pub fn with_foreground(
+    procs: Option<Vec<Proc>>,
+    tcpgrp: Option<i32>,
+    shell_pid: u32,
+) -> Option<Vec<Proc>> {
+    let mut procs = procs?;
+    if foreground_job(tcpgrp, shell_pid)
+        && let Some(g) = tcpgrp
+        && !procs.iter().any(|p| p.pid == g as u32)
+    {
+        procs.push(Proc {
+            pid: g as u32,
+            name: String::new(),
+        });
+    }
+    Some(procs)
+}
+
+/// One `/proc/<pid>/stat` file's bytes as a [`Stat`]. `comm` is any bytes (cut at 15 in the middle of a character,
+/// or set by the program itself): read lossily, never refused, so no process drops out of "what still runs".
+pub fn stat_of(bytes: &[u8]) -> Option<Stat> {
+    parse_stat(&String::from_utf8_lossy(bytes))
+}
+
+/// What reading a process's `stat` said.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Read {
+    /// Its line, read.
+    Stat(Stat),
+    /// It ended since the listing (`ENOENT`, `ESRCH`).
+    Gone,
+    /// Anything else: the tab's processes cannot be told.
+    Unknown,
+}
+
+/// Reads one process's `stat` with `read` (the file's bytes); only "not found" and ESRCH mean it is gone.
+pub fn read_stat(read: impl FnOnce() -> std::io::Result<Vec<u8>>) -> Read {
+    match read() {
+        Ok(bytes) => stat_of(&bytes).map_or(Read::Unknown, Read::Stat),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => {
+            Read::Gone
+        }
+        Err(_) => Read::Unknown,
+    }
+}
+
+/// The processes of the session `sid` from a `/proc` at `root` (`/proc` itself, or a stand-in in the tests); `None`
+/// when it cannot be read, or one of its processes cannot (unknown is never idle: the tab is then asked about before
+/// it closes).
+pub fn read_session_in(root: &std::path::Path, sid: u32) -> Option<Vec<Proc>> {
     let mut stats = Vec::new();
-    for entry in std::fs::read_dir("/proc").ok()? {
+    for entry in std::fs::read_dir(root).ok()? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let Some(pid) = name
             .to_str()
-            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         else {
             continue;
         };
-        // a process that ended since the listing is simply gone
-        if let Ok(line) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            && let Some(s) = parse_stat(&line)
-        {
-            stats.push(s);
+        match read_stat(|| std::fs::read(root.join(pid).join("stat"))) {
+            Read::Stat(s) => stats.push(s),
+            Read::Gone => {} // a process that ended since the listing is simply gone
+            Read::Unknown => return None,
         }
     }
     if stats.is_empty() {
         return None;
     }
     Some(session_procs(&stats, sid))
+}
+
+/// The processes of the session `sid`, read from `/proc`; `None` when `/proc` cannot be read (unknown is never
+/// idle: the tab is then asked about before it closes).
+#[cfg(target_os = "linux")]
+pub fn read_session(sid: u32) -> Option<Vec<Proc>> {
+    read_session_in(std::path::Path::new("/proc"), sid)
 }
 
 #[cfg(test)]
@@ -155,5 +210,85 @@ mod tests {
         assert!(foreground_job(Some(20), 10));
         assert!(!foreground_job(None, 10));
         assert!(!foreground_job(Some(-1), 10));
+    }
+
+    /// Review M4: a process whose `comm` is not UTF-8 (a cut in the middle of a character, or `prctl`) is still
+    /// listed; only a process that is gone drops out, and any other error makes the list unknown.
+    #[test]
+    fn a_process_whose_name_is_not_utf8_is_still_listed() {
+        let s = stat_of(b"77 (test_\xe3\x83\x87\xe3\x83\xbc\xe3\x82\xbf\xe5) S 1 77 10 0 -1 0")
+            .unwrap();
+        assert_eq!((s.pid, s.session), (77, 10));
+        assert!(
+            s.comm.starts_with("test_") && s.comm.ends_with('\u{FFFD}'),
+            "{}",
+            s.comm
+        );
+        let root = std::env::temp_dir().join(format!("xiu-procs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (pid, stat) in [
+            ("10", &b"10 (bash) S 1 10 10 0 -1 0"[..]),
+            ("77", &b"77 (rev\xffiew) S 10 77 10 0 -1 0"[..]),
+            ("88", &b"88 (other) S 1 88 88 0 -1 0"[..]),
+        ] {
+            std::fs::create_dir_all(root.join(pid)).unwrap();
+            std::fs::write(root.join(pid).join("stat"), stat).unwrap();
+        }
+        // a process listed, then gone before its stat was read
+        std::fs::create_dir_all(root.join("99")).unwrap();
+        std::fs::create_dir_all(root.join("self")).unwrap();
+        let procs = read_session_in(&root, 10).unwrap();
+        let names: Vec<&str> = procs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["bash", "rev\u{FFFD}iew"]);
+        assert_eq!(
+            crate::running::besides_shell(Some(&procs), 10),
+            Some(vec!["rev\u{FFFD}iew".to_string()])
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            read_session_in(&root, 10),
+            None,
+            "an unreadable /proc is unknown"
+        );
+        let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert_eq!(read_stat(denied), Read::Unknown);
+        assert_eq!(
+            read_stat(|| Err(std::io::Error::from_raw_os_error(3))),
+            Read::Gone
+        );
+    }
+
+    /// Review m7: a foreground job the session's list does not show still counts (design §4.2, item 6).
+    #[test]
+    fn a_foreground_job_the_list_misses_is_still_running() {
+        let shell = vec![Proc {
+            pid: 10,
+            name: "bash".into(),
+        }];
+        let with = with_foreground(Some(shell.clone()), Some(20), 10).unwrap();
+        assert_eq!(
+            crate::running::besides_shell(Some(&with), 10),
+            Some(vec!["?".to_string()])
+        );
+        assert_eq!(
+            with_foreground(Some(shell.clone()), Some(10), 10),
+            Some(shell.clone())
+        );
+        assert_eq!(with_foreground(Some(shell.clone()), None, 10), Some(shell));
+        assert_eq!(with_foreground(None, Some(20), 10), None);
+        let both = vec![
+            Proc {
+                pid: 10,
+                name: "bash".into(),
+            },
+            Proc {
+                pid: 20,
+                name: "vim".into(),
+            },
+        ];
+        assert_eq!(
+            with_foreground(Some(both.clone()), Some(20), 10),
+            Some(both)
+        );
     }
 }
