@@ -9,8 +9,36 @@
 //! **Plane 16's private use area is pinned** (objects' design §15, 1.5): one column, two only with the profile's wide
 //! setting. Placement will count a placeholder as its cell's columns, so the range's width can never follow a table
 //! that changes (an icon font's, say). C1's addendum measured one column there under both ConPTYs.
+//!
+//! **glibc's own cases** ([`glibc_override`], the 0.23.1 verify's question 8 (a), review m5): on Linux and WSL tabs a
+//! small table gives glibc's width where glibc decides a character on purpose and `unicode-width` answers otherwise.
+//! Measured 2026-12-07 against glibc 2.39's `wcwidth` in C.UTF-8 (every code point; the planning logs'
+//! `T10-0.23.1/glibc-widths.log`): 231 code points differ, and these 16 are glibc's own rules (its `utf8_gen.py`):
+//! - U+00AD SOFT HYPHEN: 1 (glibc keeps it visible), 0 in `unicode-width`;
+//! - U+3164 HANGUL FILLER: 2 (a wide letter), and U+FFA0 HALFWIDTH HANGUL FILLER: 1; `unicode-width` gives both 0 as
+//!   default ignorables;
+//! - the prepended concatenation marks U+0605, U+070F, U+0890, U+0891 and U+08E2: 1 (glibc's rule for them), 0;
+//! - U+3248 to U+324F, circled numbers on black squares: 2 (glibc takes these ambiguous ones as wide), 1.
+//!
+//! Left to `unicode-width` (C3 compares against the system's `wcwidth` later): Unicode 16's new wide symbols that glibc
+//! 2.39 (Unicode 15) does not have yet (124: U+2630 to U+2637, U+268A to U+268F, U+1D300 to U+1D376); marks and
+//! signs that join a grapheme, 0 here and 1 or 2 in glibc (68, U+09BE, U+302E and U+16FF0 among them); format
+//! controls glibc gives 0 and `unicode-width` 1 (21: U+2D7F, U+FFF9 to U+FFFB, U+1171E, U+13430 to U+1343F); U+17A4
+//! and U+17D8 (1 in glibc, 2 here).
+//! Inbox ConPTY tabs keep conhost's count.
 
 use unicode_width::UnicodeWidthChar;
+
+/// glibc's width where glibc decides a character on purpose and `unicode-width` answers otherwise (the module's list).
+/// Linux and WSL tabs only, before `unicode-width` is asked; `None` for every other character.
+#[inline]
+pub fn glibc_override(c: char) -> Option<usize> {
+    match c as u32 {
+        0x00AD | 0x0605 | 0x070F | 0x0890 | 0x0891 | 0x08E2 | 0xFFA0 => Some(1),
+        0x3164 | 0x3248..=0x324F => Some(2),
+        _ => None,
+    }
+}
 
 /// Who decides a width in this tab.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +81,10 @@ impl Widths {
                 // pinned before any table is asked (1.5)
                 if is_plane16_private(c) {
                     return if ambiguous_wide { 2 } else { 1 };
+                }
+                // then glibc's own cases, as the program measures them (question 8 (a))
+                if let Some(w) = glibc_override(c) {
+                    return w;
                 }
                 let w = if ambiguous_wide {
                     c.width_cjk()
@@ -113,6 +145,37 @@ mod tests {
         assert_eq!(NARROW.width('±'), 1);
         assert_eq!(WIDE.width('±'), 2);
         assert_eq!(NARROW.width('│'), 1);
+    }
+
+    /// Question 8 (a): on Linux and WSL tabs glibc's own cases win over `unicode-width` (glibc 2.39's `wcwidth`,
+    /// measured 2026-12-07), with either ambiguous setting; inbox ConPTY tabs keep conhost's count.
+    #[test]
+    fn glibc_overrides_on_linux_tabs() {
+        let cases = [
+            ('\u{00AD}', 1),
+            ('\u{3164}', 2),
+            ('\u{FFA0}', 1),
+            ('\u{0605}', 1),
+            ('\u{070F}', 1),
+            ('\u{0890}', 1),
+            ('\u{0891}', 1),
+            ('\u{08E2}', 1),
+            ('\u{3248}', 2),
+            ('\u{324F}', 2),
+        ];
+        for (c, w) in cases {
+            assert_eq!(NARROW.width(c), w, "U+{:04X}", c as u32);
+            assert_eq!(WIDE.width(c), w, "U+{:04X} wide", c as u32);
+        }
+        // their neighbours, and what glibc 2.39 lacks of Unicode 16, still follow unicode-width
+        assert_eq!(NARROW.width('\u{3163}'), 2);
+        assert_eq!(NARROW.width('\u{3247}'), 2);
+        assert_eq!(NARROW.width('\u{0604}'), 1);
+        assert_eq!(NARROW.width('\u{2630}'), 2);
+        assert_eq!(NARROW.width('\u{0301}'), 0);
+        // inbox ConPTY tabs: conhost's count, untouched
+        assert_eq!(Widths::Conhost.width('\u{00AD}'), 1);
+        assert_eq!(Widths::Conhost.width('\u{3164}'), 1);
     }
 
     /// C1 (design-4.5 answer 4, and cmd's widths in the addendum): conhost's count per code point.

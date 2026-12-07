@@ -667,6 +667,23 @@ fn n6_ctrl_alt_backspace_sends_esc_first() {
     assert_eq!(encode_key(&k, &m).unwrap(), b"\x1b\x08");
 }
 
+// ---- m5: glibc's widths on Linux tabs (the verify's question 8 (a)) ----
+
+/// P13's two: a soft hyphen takes a column and a Hangul filler two on a Linux tab, as zsh and readline count them
+/// with glibc, so the cursor stays where the program thinks it is; an inbox ConPTY tab keeps conhost's count.
+#[test]
+fn m5_glibc_widths_keep_the_cursor_where_the_program_counts() {
+    let mut t = term(20, 2);
+    feed(&mut t, "a\u{00AD}b");
+    assert_eq!(t.cursor().col, 3);
+    assert_eq!(line(&t, 0), "a\u{00AD}b");
+    feed(&mut t, "\r\n\u{3164}x");
+    assert_eq!(t.cursor().col, 3);
+    let mut t = of(TabKind::ConptyInbox, 20, 2);
+    feed(&mut t, "\u{3164}x");
+    assert_eq!(t.cursor().col, 2);
+}
+
 // ---- The verify's gaps (2026-12-05 verify.md, Blocking 2): seven parts of the fixes and of objects' reservations
 // that no test failed without. Each test began in the verify's verify_gaps.rs and fails with its part undone. ----
 
