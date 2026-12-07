@@ -104,6 +104,8 @@ fn stream() -> i32 {
             clock: std::sync::Arc::new(xiu_pty::rules::SystemClock::new()),
             shutdown: &signals::STOP,
             version: version.clone(),
+            #[cfg(test)]
+            handled: None,
         },
     );
     log::info!(

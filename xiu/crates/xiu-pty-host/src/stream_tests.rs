@@ -3,18 +3,23 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use xiu_pty::rules::Clock;
+use xiu_pty::session::Event;
 use xiu_pty::{Ended, Proc, Pty, Size, Spawned};
 use xiu_stream::msg::RESERVED_HOST;
 use xiu_stream::{Agreed, Cells, Client, CloseMode, EndKind, Host, PROTOCOL, Reader};
 
-use crate::stream::{Ctx, EXIT_WAIT, HostEnd, INTERRUPT_WAIT, Out, Started, Starter, serve};
+use crate::signals::{STOP_CONSOLE, STOP_TERM};
+use crate::stream::{
+    CONSOLE_INTERRUPT_WAIT, Ctx, EXIT_WAIT, HostEnd, INTERRUPT_WAIT, LOOK_EVERY, Out, Started,
+    Starter, serve,
+};
 
 /// A clock the test moves.
 #[derive(Default)]
@@ -102,6 +107,8 @@ struct FakePty {
     closed: AtomicBool,
     sizes: Mutex<Vec<Size>>,
     running: Mutex<Vec<Proc>>,
+    /// The process list cannot be read (`running()` is `None`).
+    unreadable: AtomicBool,
 }
 
 impl Pty for FakePty {
@@ -127,6 +134,9 @@ impl Pty for FakePty {
         false
     }
     fn running(&self) -> Option<Vec<Proc>> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return None;
+        }
         Some(self.running.lock().clone())
     }
     fn end_forcibly(&self) -> std::io::Result<()> {
@@ -163,17 +173,20 @@ impl Starter for FakeStarter {
             spawned: Spawned::new(Box::new(reader), writer, pty),
             program: "/bin/fake".into(),
             arg_count: 0,
-            busy: Box::new(move || xiu_pty::running::besides_shell(Some(&p.running.lock()), 42)),
+            busy: Box::new(move || xiu_pty::running::besides_shell(p.running().as_deref(), 42)),
         })
     }
 }
 
-/// Input the pty received.
+/// Input the pty received; while `held`, a write waits (a program that does not read its input).
 #[derive(Clone, Default)]
-struct Typed(Arc<Mutex<Vec<u8>>>);
+struct Typed(Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>);
 
 impl Write for Typed {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        while self.1.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(2));
+        }
         self.0.lock().extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -195,10 +208,17 @@ struct Rig {
     pty_reads: Arc<AtomicUsize>,
     typed: Typed,
     seen: Arc<Mutex<Seen>>,
-    stop: &'static AtomicBool,
+    stop: &'static AtomicU8,
+    /// The session events the host's loop has handled, in its order.
+    handled: Receiver<Event>,
 }
 
 fn rig(exit_on_close: bool) -> Rig {
+    rig_with(exit_on_close, false)
+}
+
+/// A rig whose pty takes no input until the test lets it (`typed.1`).
+fn rig_with(exit_on_close: bool, held: bool) -> Rig {
     let (to_host, host_in) = mpsc::channel();
     let (host_out, from_host) = mpsc::channel();
     let (shell_out, pty_out_rx) = mpsc::channel();
@@ -211,22 +231,26 @@ fn rig(exit_on_close: bool) -> Rig {
         closed: AtomicBool::new(false),
         sizes: Mutex::new(Vec::new()),
         running: Mutex::new(Vec::new()),
+        unreadable: AtomicBool::new(false),
     });
     let (pty_reader, pty_reads) = ChanReader::new(pty_out_rx);
     let typed = Typed::default();
+    typed.1.store(held, Ordering::SeqCst);
+    let (handled_tx, handled) = mpsc::channel();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let starter = FakeStarter {
         seen: seen.clone(),
         parts: Mutex::new(Some((pty_reader, Box::new(typed.clone()), pty.clone()))),
     };
     let clock = Arc::new(FakeClock::default());
-    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let stop: &'static AtomicU8 = Box::leak(Box::new(AtomicU8::new(0)));
     let (input, _) = ChanReader::new(host_in);
     let ctx = Ctx {
         starter: Box::new(starter),
         clock: clock.clone(),
         shutdown: stop,
         version: "0.23.2".into(),
+        handled: Some(handled_tx),
     };
     let host = thread::spawn(move || {
         serve(
@@ -248,6 +272,7 @@ fn rig(exit_on_close: bool) -> Rig {
         typed,
         seen,
         stop,
+        handled,
     }
 }
 
@@ -291,6 +316,46 @@ impl Rig {
             match self.next() {
                 Host::Log { .. } => continue,
                 m => return m,
+            }
+        }
+    }
+    /// The next message that is neither a log record nor an input credit.
+    fn next_shown(&mut self) -> Host {
+        loop {
+            match self.next_said() {
+                Host::InputTaken(_) => continue,
+                m => return m,
+            }
+        }
+    }
+    /// A busy query's answer: every message before it is handled by the host's loop.
+    fn round_trip(&mut self) -> Vec<String> {
+        self.send(&Client::BusyQuery);
+        loop {
+            match self.next_shown() {
+                Host::Busy(b) => return b,
+                Host::Output(_) => continue,
+                m => panic!("not busy's answer: {m:?}"),
+            }
+        }
+    }
+    /// Reads the host's messages until it has said it took `n` bytes of input in all.
+    fn wait_taken(&mut self, n: u32) {
+        let mut told = 0;
+        while told < n {
+            if let Host::InputTaken(k) = self.next_said() {
+                told += k;
+            }
+        }
+        assert_eq!(told, n);
+    }
+    /// Waits until the host's loop has handled `e`.
+    fn handled(&self, e: Event) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if self.handled.recv_timeout(left).expect("never handled") == e {
+                return;
             }
         }
     }
@@ -466,10 +531,48 @@ fn past_two_mib_unacknowledged_the_host_stops_reading_the_pty() {
     wait_for(|| r.pty_reads.load(Ordering::SeqCst) == 33);
     thread::sleep(Duration::from_millis(50));
     assert_eq!(r.pty_reads.load(Ordering::SeqCst), 33);
-    // the client goes: the hang-up opens the gate, so the close never waits on the window
+    // the client goes with the window full: the hang-up opens the gate, so the reader reaches its read and sees the
+    // close, and the shell's own end is said (the clock stands still: no 5 s wait could end it instead)
     r.to_host.send(None).unwrap();
-    assert!(matches!(r.end(), HostEnd::Hungup(_)));
+    loop {
+        match r.next_shown() {
+            Host::Output(_) => continue,
+            m => {
+                assert_eq!(
+                    m,
+                    Host::Ended {
+                        status: 1,
+                        kind: EndKind::Signal,
+                        text: "ended by signal 1, HUP".into()
+                    }
+                );
+                break;
+            }
+        }
+    }
+    assert_eq!(r.end(), HostEnd::Hungup(Some(Ended::Signal(1))));
     assert!(r.pty.closed.load(Ordering::SeqCst));
+}
+
+/// Review m11: a read takes at most what the window has left, so no more than 2 MiB is ever unacknowledged.
+#[test]
+fn never_more_than_two_mib_is_unacknowledged() {
+    let mut r = rig(true);
+    r.started();
+    r.shell_out.send(Some(vec![b'a'; 100])).unwrap();
+    for _ in 0..40 {
+        r.shell_out.send(Some(vec![b'o'; 64 * 1024])).unwrap();
+    }
+    let mut got = 0;
+    while got < 2 * 1024 * 1024 {
+        let Host::Output(b) = r.next_shown() else {
+            panic!()
+        };
+        got += b.len();
+    }
+    assert_eq!(got, 2 * 1024 * 1024, "past the window");
+    r.to_host.send(None).unwrap();
+    r.end();
 }
 
 /// The end of the host's input (whoever started it is gone): the hang-up, the shell's end, `ended`, then exit.
@@ -509,11 +612,15 @@ fn a_shell_that_outlives_the_hang_up_by_five_seconds_is_left_and_the_host_ends()
     assert_eq!(r.end(), HostEnd::Hungup(None));
 }
 
+/// By its order (review m2): the exit is handled first, and `ended` waits for the output's end the test holds.
 #[test]
 fn a_shell_that_ends_by_itself_is_told_once_its_output_has_ended() {
     let mut r = rig(true);
     r.started();
     r.shell_exit.send(Ended::Exit(3)).unwrap();
+    r.handled(Event::Exited(Ended::Exit(3)));
+    // the loop has handled the exit; its output has not ended: no `ended` comes before this answer
+    assert_eq!(r.round_trip(), Vec::<String>::new());
     r.shell_out.send(Some(b"last".to_vec())).unwrap();
     assert_eq!(r.next_said(), Host::Output(b"last".to_vec()));
     r.shell_out.send(None).unwrap();
@@ -553,9 +660,11 @@ fn interrupt_then_close_sends_ctrl_c_and_hangs_up_once_the_job_ends() {
         "hung up while the job ran"
     );
     r.pty.running.lock().truncate(1);
+    // what still runs is read every 200 ms of the host's clock (review m14)
+    r.clock.advance(LOOK_EVERY);
     wait_for(|| r.pty.closed.load(Ordering::SeqCst));
     r.end();
-    // still running after 10 s: the hang-up anyway (the window asked you already)
+    // still running after 10 s (review M2): said unasked, never hung up; the window asks again
     let mut r = rig(true);
     r.started();
     *r.pty.running.lock() = vec![Proc {
@@ -564,7 +673,40 @@ fn interrupt_then_close_sends_ctrl_c_and_hangs_up_once_the_job_ends() {
     }];
     r.send(&Client::Close(CloseMode::InterruptThenClose));
     wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
+    assert_eq!(r.round_trip(), ["vim"]);
     r.clock.advance(INTERRUPT_WAIT);
+    assert_eq!(
+        r.next_shown(),
+        Host::Busy(vec!["vim".into()]),
+        "not said unasked"
+    );
+    r.clock.advance(INTERRUPT_WAIT * 3);
+    assert_eq!(r.round_trip(), ["vim"]);
+    assert!(
+        !r.pty.closed.load(Ordering::SeqCst),
+        "hung up without asking again"
+    );
+    // Cancel: the job keeps running, and no close goes on
+    r.send(&Client::Close(CloseMode::Cancel));
+    r.round_trip();
+    r.clock.advance(INTERRUPT_WAIT * 3);
+    r.pty.running.lock().clear();
+    r.round_trip();
+    r.clock.advance(Duration::from_secs(1));
+    r.round_trip();
+    assert!(
+        !r.pty.closed.load(Ordering::SeqCst),
+        "a cancelled close went on"
+    );
+    // interrupt then close again, and close now when it still runs
+    *r.pty.running.lock() = vec![Proc {
+        pid: 50,
+        name: "vim".into(),
+    }];
+    r.send(&Client::Close(CloseMode::InterruptThenClose));
+    wait_for(|| r.typed.0.lock().as_slice() == [0x03, 0x03]);
+    r.round_trip();
+    r.send(&Client::Close(CloseMode::Now));
     wait_for(|| r.pty.closed.load(Ordering::SeqCst));
     r.end();
     let mut r = rig(true);
@@ -583,9 +725,30 @@ fn asked_to_stop_the_host_interrupts_then_closes_without_a_question() {
         pid: 50,
         name: "make".into(),
     }];
-    r.stop.store(true, Ordering::SeqCst);
+    r.stop.store(STOP_TERM, Ordering::SeqCst);
     wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
     r.clock.advance(INTERRUPT_WAIT);
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    assert_eq!(r.end(), HostEnd::Shutdown(Some(Ended::Signal(1))));
+}
+
+/// Review m9: the console's close leaves Windows' handler about 4.5 s: the hang-up after 3 s, not 10.
+#[test]
+fn the_consoles_close_hangs_up_within_windows_time() {
+    let mut r = rig(true);
+    r.started();
+    *r.pty.running.lock() = vec![Proc {
+        pid: 50,
+        name: "make".into(),
+    }];
+    r.stop.store(STOP_CONSOLE, Ordering::SeqCst);
+    wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
+    r.round_trip();
+    r.clock
+        .advance(CONSOLE_INTERRUPT_WAIT - Duration::from_millis(1));
+    r.round_trip();
+    assert!(!r.pty.closed.load(Ordering::SeqCst));
+    r.clock.advance(Duration::from_millis(1));
     wait_for(|| r.pty.closed.load(Ordering::SeqCst));
     assert_eq!(r.end(), HostEnd::Shutdown(Some(Ended::Signal(1))));
 }
@@ -693,4 +856,172 @@ fn capture() -> Arc<Mutex<Vec<String>>> {
             records
         })
         .clone()
+}
+
+/// Review B1: input the program does not read never stops the host hearing its client. The pty takes nothing; the
+/// client sends its whole credit (with output asking for cursor reports meanwhile, a DSR flood), then an ack, a
+/// resize, a busy query and the close: each is heard, and the close hangs up at once.
+#[test]
+fn input_the_program_does_not_read_never_deafens_the_host() {
+    let mut r = rig_with(true, true);
+    r.started();
+    r.shell_out.send(Some(b"\x1b[6n".repeat(10_000))).unwrap();
+    let mut window = xiu_stream::InputWindow::new();
+    let reply = b"\x1b[24;80R".repeat(6_000);
+    let mut sent = 0;
+    while window.room() > 0 {
+        let at = sent % reply.len();
+        let n = (window.room() as usize)
+            .min(reply.len() - at)
+            .min(64 * 1024);
+        r.send(&Client::Input(reply[at..at + n].to_vec()));
+        window.sent(n);
+        sent += n;
+    }
+    assert_eq!(sent as u64, xiu_stream::flow::INPUT_WINDOW);
+    r.send(&Client::Ack(60_000));
+    r.send(&Client::Resize(Cells {
+        cols: 90,
+        rows: 20,
+        px_width: 0,
+        px_height: 0,
+    }));
+    assert_eq!(r.round_trip(), Vec::<String>::new());
+    r.send(&Client::Close(CloseMode::Now));
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.typed.1.store(false, Ordering::SeqCst);
+    r.end();
+}
+
+/// Review B1: the host says what it took, so the client's credit comes back; a client past its credit is refused
+/// in words and the tab hung up, with what the host holds bounded.
+#[test]
+fn the_host_tells_what_it_took_and_refuses_a_client_past_its_credit() {
+    let mut r = rig(true);
+    r.started();
+    r.send(&Client::Input(b"ls\r".to_vec()));
+    let mut told = 0;
+    while told < 3 {
+        if let Host::InputTaken(n) = r.next_said() {
+            told += n;
+        }
+    }
+    assert_eq!(told, 3);
+    r.to_host.send(None).unwrap();
+    r.end();
+    let mut r = rig_with(true, true);
+    r.started();
+    let frame = vec![b'p'; 1024 * 1024 - 64];
+    for _ in 0..6 {
+        // the host stops reading once it refuses: a send after that finds nobody
+        let _ = r.to_host.send(Some(Client::Input(frame.clone()).encode()));
+    }
+    let words = loop {
+        if let Host::Notice(w) = r.next_shown() {
+            break w;
+        }
+    };
+    assert!(words.contains("credit"), "{words}");
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.typed.1.store(false, Ordering::SeqCst);
+    r.end();
+}
+
+/// Review M1: "interrupt then close" behind input the program has not read: the unsent input is dropped, and 0x03
+/// follows only the part already handed to the pty, never lost; the same for a stop (SIGTERM).
+#[test]
+fn ctrl_c_of_a_close_or_a_stop_goes_before_the_input_not_yet_written() {
+    for stop in [false, true] {
+        let mut r = rig_with(true, true);
+        r.started();
+        *r.pty.running.lock() = vec![Proc {
+            pid: 50,
+            name: "cat".into(),
+        }];
+        for _ in 0..4 {
+            r.send(&Client::Input(vec![b'p'; 64 * 1024]));
+        }
+        // the writer holds its first part, in a write the pty does not take
+        r.wait_taken(xiu_pty::rules::WRITE_CHUNK as u32);
+        if stop {
+            r.stop.store(STOP_TERM, Ordering::SeqCst);
+        } else {
+            r.send(&Client::Close(CloseMode::InterruptThenClose));
+        }
+        r.round_trip();
+        r.typed.1.store(false, Ordering::SeqCst);
+        wait_for(|| r.typed.0.lock().contains(&0x03));
+        r.round_trip();
+        let typed = r.typed.0.lock().clone();
+        assert_eq!(
+            typed.iter().position(|&b| b == 0x03),
+            Some(xiu_pty::rules::WRITE_CHUNK),
+            "stop {stop}: 0x03 not right after the part in flight"
+        );
+        assert_eq!(typed.len(), xiu_pty::rules::WRITE_CHUNK + 1, "stop {stop}");
+        r.pty.running.lock().clear();
+        r.clock.advance(LOOK_EVERY);
+        wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+        r.end();
+    }
+}
+
+/// Review R4: a close with a process list that cannot be read never takes the tab for idle: after Ctrl+C it waits,
+/// and says so unasked at 10 s.
+#[test]
+fn a_close_with_an_unreadable_process_list_waits_and_asks() {
+    let mut r = rig(true);
+    r.started();
+    r.pty.unreadable.store(true, Ordering::SeqCst);
+    r.send(&Client::Close(CloseMode::InterruptThenClose));
+    assert_eq!(r.round_trip(), ["?"]);
+    r.clock.advance(INTERRUPT_WAIT);
+    assert_eq!(r.next_shown(), Host::Busy(vec!["?".into()]));
+    assert!(!r.pty.closed.load(Ordering::SeqCst));
+    r.send(&Client::Close(CloseMode::Now));
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.end();
+}
+
+/// Review m3: asked to stop before the client's hello, the host starts nothing and says why.
+#[test]
+fn a_stop_before_the_hello_starts_nothing() {
+    let mut r = rig(true);
+    assert!(matches!(r.next(), Host::Hello { .. }));
+    r.stop.store(STOP_TERM, Ordering::SeqCst);
+    let Host::Ended { kind, text, .. } = r.next_said() else {
+        panic!()
+    };
+    assert_eq!(kind, EndKind::NotStarted);
+    assert!(text.contains("asked to stop"), "{text}");
+    r.hello("login", 80, 24);
+    assert!(matches!(r.end(), HostEnd::NotStarted(_)));
+    assert!(r.seen.lock().starts.is_empty());
+}
+
+/// Review m6: a hello's version and profile are short printable names, or nothing starts.
+#[test]
+fn a_hello_with_a_long_or_unprintable_name_starts_nothing() {
+    for (version, profile) in [
+        ("0.23.2\nforged record", "login"),
+        ("0.23.2", &*"l".repeat(65)),
+    ] {
+        let mut r = rig(true);
+        r.next();
+        r.send(&Client::Hello {
+            protocol: PROTOCOL,
+            version: version.into(),
+            size: Cells::default(),
+            profile: profile.into(),
+            folder: None,
+            caps: vec![],
+        });
+        let Host::Ended { kind, text, .. } = r.next_said() else {
+            panic!()
+        };
+        assert_eq!(kind, EndKind::NotStarted);
+        assert!(text.contains("printable"), "{text}");
+        r.end();
+        assert!(r.seen.lock().starts.is_empty());
+    }
 }

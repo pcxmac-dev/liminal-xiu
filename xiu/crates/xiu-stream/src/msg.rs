@@ -5,7 +5,7 @@
 //! takes them ([`TABLE`] is pinned), and one arrives as [`Host::Agreed`] or [`Client::Agreed`] only when both hellos
 //! agreed a capability naming it ([`crate::hello`]); otherwise the stream is refused in words.
 
-use crate::frame::{Get, Put, encode};
+use crate::frame::{FRAME_MAX, Get, LIST_MAX, Put, encode};
 use crate::hello::Agreed;
 use crate::{OUTPUT_CHUNK, Refused};
 
@@ -19,6 +19,8 @@ pub mod host {
     pub const BUSY: u8 = 0x06;
     pub const LOG: u8 = 0x07;
     pub const STARTED: u8 = 0x08;
+    /// The input credit (review B1): past objects' reserved 0x09 to 0x0F.
+    pub const INPUT_TAKEN: u8 = 0x10;
 }
 
 /// The types, client to host.
@@ -33,7 +35,7 @@ pub mod client {
 }
 
 /// Every type 0.23 speaks, both ways (design §4.4).
-pub const TABLE: [u8; 15] = [
+pub const TABLE: [u8; 16] = [
     host::HELLO,
     host::OUTPUT,
     host::ENDED,
@@ -42,6 +44,7 @@ pub const TABLE: [u8; 15] = [
     host::BUSY,
     host::LOG,
     host::STARTED,
+    host::INPUT_TAKEN,
     client::HELLO,
     client::INPUT,
     client::RESIZE,
@@ -109,7 +112,14 @@ pub enum CloseMode {
     InterruptThenClose,
     /// The hang-up now.
     Now,
+    /// The close called off (§14's Cancel, asked again after a job outlived Ctrl+C): the job keeps running.
+    Cancel,
 }
+
+/// The most log fields a record carries.
+pub const LOG_FIELDS_MAX: usize = 64;
+/// The input a frame carries at most ([`input_frames`]).
+pub const INPUT_CHUNK: usize = 64 * 1024;
 
 /// A log record's level (a `log` record's, carried by number).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -166,6 +176,9 @@ pub enum Host {
     },
     /// The shell started: the accepted size, the profile's display name.
     Started { cols: u16, rows: u16, name: String },
+    /// The host handed this many more bytes of input to the pty (or dropped them at a close): the client's credit
+    /// ([`crate::flow::InputWindow`]). Unasked, as input is taken.
+    InputTaken(u32),
     /// A reserved type both hellos agreed (none in 0.23): its type and payload, untouched.
     Agreed { ty: u8, payload: Vec<u8> },
 }
@@ -228,11 +241,13 @@ impl Host {
             Host::Busy(_) => host::BUSY,
             Host::Log { .. } => host::LOG,
             Host::Started { .. } => host::STARTED,
+            Host::InputTaken(_) => host::INPUT_TAKEN,
             Host::Agreed { ty, .. } => *ty,
         }
     }
 
-    /// The message as one frame.
+    /// The message as one frame (output as frames of at most [`OUTPUT_CHUNK`], one after the other); never past
+    /// [`FRAME_MAX`]: texts and lists are capped, and a `busy` list past [`LIST_MAX`] ends "and N more".
     pub fn encode(&self) -> Vec<u8> {
         let mut p = Put::default();
         match self {
@@ -243,7 +258,7 @@ impl Host {
             } => {
                 p.u16(*protocol).text(version).texts(caps);
             }
-            Host::Output(b) => return encode(host::OUTPUT, b),
+            Host::Output(b) => return output_frames(b).flatten().collect(),
             Host::Ended { status, kind, text } => {
                 p.i32(*status).u8(kind.code()).text(text);
             }
@@ -254,7 +269,13 @@ impl Host {
                 p.u32(*call).texts(args);
             }
             Host::Busy(names) => {
-                p.texts(names);
+                if names.len() > LIST_MAX {
+                    let mut kept = names[..LIST_MAX - 1].to_vec();
+                    kept.push(format!("and {} more", names.len() - (LIST_MAX - 1)));
+                    p.texts(&kept);
+                } else {
+                    p.texts(names);
+                }
             }
             Host::Log {
                 level,
@@ -263,16 +284,20 @@ impl Host {
                 fields,
             } => {
                 p.u8(*level as u8).text(target).text(message);
-                p.u16(fields.len().min(u16::MAX as usize) as u16);
-                for (k, v) in fields.iter().take(u16::MAX as usize) {
+                p.u16(fields.len().min(LOG_FIELDS_MAX) as u16);
+                for (k, v) in fields.iter().take(LOG_FIELDS_MAX) {
                     p.text(k).text(v);
                 }
             }
             Host::Started { cols, rows, name } => {
                 p.u16(*cols).u16(*rows).text(name);
             }
+            Host::InputTaken(n) => {
+                p.u32(*n);
+            }
             Host::Agreed { ty, payload } => return encode(*ty, payload),
         }
+        debug_assert!(p.0.len() < FRAME_MAX);
         encode(self.ty(), &p.0)
     }
 
@@ -322,6 +347,7 @@ impl Host {
                 rows: g.u16()?,
                 name: g.text()?,
             },
+            host::INPUT_TAKEN => Host::InputTaken(g.u32()?),
             t if RESERVED_HOST.contains(&t) => {
                 if !agreed.allows(t) {
                     return Err(Refused::NotAgreed(t));
@@ -356,7 +382,8 @@ impl Client {
         }
     }
 
-    /// The message as one frame.
+    /// The message as one frame (input as frames of at most [`INPUT_CHUNK`], one after the other); never past
+    /// [`FRAME_MAX`]: texts and lists are capped, and a command's output is cut to fit.
     pub fn encode(&self) -> Vec<u8> {
         let mut p = Put::default();
         match self {
@@ -377,7 +404,7 @@ impl Client {
                 };
                 p.texts(caps);
             }
-            Client::Input(b) => return encode(client::INPUT, b),
+            Client::Input(b) => return input_frames(b).flatten().collect(),
             Client::Resize(c) => put_cells(&mut p, *c),
             Client::Ack(n) => {
                 p.u32(*n);
@@ -386,6 +413,7 @@ impl Client {
                 p.u8(match mode {
                     CloseMode::InterruptThenClose => 0,
                     CloseMode::Now => 1,
+                    CloseMode::Cancel => 2,
                 });
             }
             Client::CommandResult {
@@ -393,11 +421,14 @@ impl Client {
                 status,
                 output,
             } => {
-                p.u32(*call).i32(*status).bytes(output);
+                p.u32(*call)
+                    .i32(*status)
+                    .bytes(&output[..output.len().min(FRAME_MAX - 64)]);
             }
             Client::BusyQuery => {}
             Client::Agreed { ty, payload } => return encode(*ty, payload),
         }
+        debug_assert!(p.0.len() < FRAME_MAX);
         encode(self.ty(), &p.0)
     }
 
@@ -423,6 +454,7 @@ impl Client {
             client::CLOSE => Client::Close(match g.u8()? {
                 0 => CloseMode::InterruptThenClose,
                 1 => CloseMode::Now,
+                2 => CloseMode::Cancel,
                 _ => return Err(Refused::Malformed(ty, "an unknown close")),
             }),
             client::COMMAND_RESULT => Client::CommandResult {
@@ -450,9 +482,23 @@ impl Client {
     }
 }
 
-/// The pty's bytes as output frames of at most [`OUTPUT_CHUNK`] each.
+/// The pty's bytes as output frames of at most [`OUTPUT_CHUNK`] each (no bytes: one empty frame).
 pub fn output_frames(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
-    bytes.chunks(OUTPUT_CHUNK).map(|c| encode(host::OUTPUT, c))
+    let empty = bytes.is_empty().then(|| encode(host::OUTPUT, &[]));
+    bytes
+        .chunks(OUTPUT_CHUNK)
+        .map(|c| encode(host::OUTPUT, c))
+        .chain(empty)
+}
+
+/// Input for the pty as frames of at most [`INPUT_CHUNK`] each (review m5: a paste of 1 MiB with its brackets is
+/// past one frame's limit); no bytes: one empty frame.
+pub fn input_frames(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let empty = bytes.is_empty().then(|| encode(client::INPUT, &[]));
+    bytes
+        .chunks(INPUT_CHUNK)
+        .map(|c| encode(client::INPUT, c))
+        .chain(empty)
 }
 
 #[cfg(test)]
@@ -519,6 +565,7 @@ mod tests {
             rows: 30,
             name: "login shell".into(),
         });
+        round_host(Host::InputTaken(4096));
         round_client(Client::Hello {
             protocol: 1,
             version: "0.23.2".into(),
@@ -550,6 +597,7 @@ mod tests {
         round_client(Client::Ack(u32::MAX));
         round_client(Client::Close(CloseMode::InterruptThenClose));
         round_client(Client::Close(CloseMode::Now));
+        round_client(Client::Close(CloseMode::Cancel));
         round_client(Client::CommandResult {
             call: 3,
             status: -2,
@@ -569,9 +617,10 @@ mod tests {
                 host::COMMAND,
                 host::BUSY,
                 host::LOG,
-                host::STARTED
+                host::STARTED,
+                host::INPUT_TAKEN
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8]
+            [1, 2, 3, 4, 5, 6, 7, 8, 0x10]
         );
         assert_eq!(
             [
@@ -667,7 +716,7 @@ mod tests {
             Err(Refused::Malformed(0x84, _))
         ));
         assert!(Client::decode(client::RESIZE, &[0, 1], &none()).is_err());
-        assert!(Client::decode(client::CLOSE, &[2], &none()).is_err());
+        assert!(Client::decode(client::CLOSE, &[3], &none()).is_err());
         assert!(Host::decode(host::ENDED, &[0, 0, 0, 0, 9, 0, 0, 0, 0], &none()).is_err());
         assert!(Host::decode(host::OUTPUT, &vec![0; OUTPUT_CHUNK + 1], &none()).is_err());
     }
@@ -679,5 +728,84 @@ mod tests {
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].len(), 5 + OUTPUT_CHUNK);
         assert_eq!(frames[2].len(), 5 + 1);
+    }
+
+    /// Review m5: no message passes the frame's limit, in release builds too: output and input go as frames of
+    /// 64 KiB; a long `busy` list ends "and N more"; texts, log fields and a command's output are capped.
+    #[test]
+    fn no_message_passes_the_frames_limit() {
+        fn frames(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
+            let mut r = Reader::new();
+            r.push(bytes);
+            let mut out = Vec::new();
+            while let Some(f) = r.next_frame().unwrap() {
+                out.push(f);
+            }
+            assert_eq!(r.pending(), 0);
+            out
+        }
+        let paste = [
+            b"\x1b[200~".as_slice(),
+            &vec![b'p'; 1024 * 1024],
+            b"\x1b[201~",
+        ]
+        .concat();
+        let f = frames(&Client::Input(paste.clone()).encode());
+        assert_eq!(f.len(), 17);
+        let joined: Vec<u8> = f
+            .iter()
+            .flat_map(|(ty, p)| {
+                assert_eq!(*ty, client::INPUT);
+                assert!(p.len() <= INPUT_CHUNK);
+                p.clone()
+            })
+            .collect();
+        assert_eq!(joined, paste);
+        assert_eq!(input_frames(&paste).count(), 17);
+        let f = frames(&Host::Output(vec![1; OUTPUT_CHUNK * 3]).encode());
+        assert_eq!(f.len(), 3);
+        // 65,535 names of 15 bytes: 1.245 MB as one list
+        let names: Vec<String> = (0..65_535).map(|i| format!("{i:015}")).collect();
+        let f = frames(&Host::Busy(names).encode());
+        let Ok(Host::Busy(got)) = Host::decode(f[0].0, &f[0].1, &none()) else {
+            panic!()
+        };
+        assert_eq!(got.len(), LIST_MAX);
+        assert_eq!(
+            got.last().unwrap(),
+            &format!("and {} more", 65_535 - (LIST_MAX - 1))
+        );
+        let long = "x".repeat(2 * FRAME_MAX);
+        // texts past the cap, in lists past theirs: over the limit uncapped (300 x 10 KB), small to build
+        let mid = "y".repeat(10_000);
+        for m in [
+            Host::Ended {
+                status: 0,
+                kind: EndKind::NotStarted,
+                text: long.clone(),
+            },
+            Host::Notice(long.clone()),
+            Host::Log {
+                level: LogLevel::Info,
+                target: long.clone(),
+                message: long.clone(),
+                fields: vec![(mid.clone(), mid.clone()); 300],
+            },
+            Host::Command {
+                call: 1,
+                args: vec![mid.clone(); 300],
+            },
+        ] {
+            let f = m.encode();
+            assert!(f.len() - 4 <= FRAME_MAX, "{}", m.ty());
+            assert_eq!(frames(&f).len(), 1);
+        }
+        let f = Client::CommandResult {
+            call: 1,
+            status: 0,
+            output: vec![0; 2 * FRAME_MAX],
+        }
+        .encode();
+        assert!(f.len() - 4 <= FRAME_MAX);
     }
 }

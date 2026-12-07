@@ -244,6 +244,17 @@ impl Session {
         self.queue(|o| o.raw(bytes))
     }
 
+    /// Raw input handed to the pty (or dropped at a close) so far ([`Outbox::raw_taken`]).
+    pub fn input_taken(&self) -> u64 {
+        self.shared.outbox.lock().raw_taken()
+    }
+
+    /// The pty host's own Ctrl+C ([`Outbox::interrupt_raw`]): the unsent raw input dropped, 0x03 next. Returns the
+    /// bytes dropped.
+    pub fn interrupt_input(&self) -> usize {
+        self.queue(|o| o.interrupt_raw())
+    }
+
     /// A reply from outside the reader (the reader's own go in through [`Feed`]); dropped and counted when full.
     pub fn reply(&self, bytes: Vec<u8>) -> bool {
         self.queue(|o| o.reply(bytes))

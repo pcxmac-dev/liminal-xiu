@@ -3,6 +3,12 @@
 //!
 //! The window counts output (0x02) bytes alone (objects' design §15, 2.3): no other message moves it, so later
 //! object frames, with credit of their own, never stall the text, nor the text them.
+//!
+//! Input has a credit of its own (0.23.2, review B1): the client keeps at most [`INPUT_WINDOW`] of input (0x82) the
+//! host has not yet handed to the pty, and the host says what it handed (`input taken`, 0x10). A paste that does not
+//! fit waits in the window's own queue, where rule 3 shows it and rule 5's Ctrl+C drops its rest; the stream carries
+//! little input, so a close or an ack behind it is heard at once, and the host's memory is bounded. A client past
+//! its credit is refused.
 
 /// The most output the host keeps unacknowledged.
 pub const WINDOW: u64 = 2 * 1024 * 1024;
@@ -41,6 +47,12 @@ impl Window {
         self.unacked < WINDOW
     }
 
+    /// How much the host may read and send before the window is full: a read takes at most this, so no more than
+    /// [`WINDOW`] is ever unacknowledged (review m11).
+    pub fn room(&self) -> u64 {
+        WINDOW.saturating_sub(self.unacked)
+    }
+
     /// Output sent and not yet acknowledged.
     pub fn unacked(&self) -> u64 {
         self.unacked
@@ -77,6 +89,81 @@ impl Acker {
         } else {
             None
         }
+    }
+}
+
+/// The most input (0x82 bytes) the client keeps unconfirmed: what the host holds for the pty at most.
+pub const INPUT_WINDOW: u64 = 256 * 1024;
+
+/// The client's side of the input credit: input sent and not yet taken by the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputWindow {
+    unconfirmed: u64,
+}
+
+impl InputWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many bytes of input may go now; the rest waits in the window's queue.
+    pub fn room(&self) -> u64 {
+        INPUT_WINDOW.saturating_sub(self.unconfirmed)
+    }
+
+    /// `n` bytes of input were sent.
+    pub fn sent(&mut self, n: usize) {
+        self.unconfirmed += n as u64;
+    }
+
+    /// The host took `n` more bytes (clamped to what was sent).
+    pub fn taken(&mut self, n: u32) {
+        self.unconfirmed = self.unconfirmed.saturating_sub(u64::from(n));
+    }
+
+    pub fn unconfirmed(&self) -> u64 {
+        self.unconfirmed
+    }
+}
+
+/// The host's side of the input credit: input received, what it has taken (handed to the pty, or dropped by a
+/// close), and what it has told the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputCredit {
+    received: u64,
+    taken: u64,
+    told: u64,
+}
+
+impl InputCredit {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `n` bytes of input arrived: false when the client went past its credit (the stream is then refused).
+    pub fn received(&mut self, n: usize) -> bool {
+        self.received += n as u64;
+        self.received - self.taken.min(self.received) <= INPUT_WINDOW
+    }
+
+    /// The host has taken `total` bytes so far (never more than it received).
+    pub fn taken_total(&mut self, total: u64) {
+        self.taken = self.taken.max(total.min(self.received));
+    }
+
+    /// What to tell the client now, if anything: the bytes taken since the last time.
+    pub fn tell(&mut self) -> Option<u32> {
+        let n = (self.taken - self.told).min(u64::from(u32::MAX));
+        if n == 0 {
+            return None;
+        }
+        self.told += n;
+        Some(n as u32)
+    }
+
+    /// Input received and not yet taken.
+    pub fn held(&self) -> u64 {
+        self.received - self.taken
     }
 }
 
@@ -144,5 +231,53 @@ mod tests {
             reads += 1;
         }
         assert_eq!(reads, 32);
+    }
+
+    /// Review m11: a host that reads at most the window's room never has more than 2 MiB unacknowledged.
+    #[test]
+    fn a_read_takes_at_most_the_windows_room() {
+        let mut w = Window::new();
+        w.sent_output((WINDOW - 100) as usize);
+        assert_eq!(w.room(), 100);
+        let read = 64 * 1024u64;
+        w.sent_output(read.min(w.room()) as usize);
+        assert_eq!(w.unacked(), WINDOW);
+        assert!(!w.open());
+        assert_eq!(w.room(), 0);
+    }
+
+    /// Review B1: the client keeps at most 256 KiB of input unconfirmed; the host refuses one that goes past it, and
+    /// tells what it took once.
+    #[test]
+    fn input_waits_for_its_credit_and_a_client_past_it_is_refused() {
+        let mut c = InputWindow::new();
+        let mut h = InputCredit::new();
+        let paste = 1024 * 1024u64;
+        let mut sent = 0;
+        // the client sends what its credit allows; the host takes it, the client hears so, and sends more
+        while sent < paste {
+            let n = c.room().min(paste - sent).min(64 * 1024) as usize;
+            assert!(n > 0);
+            c.sent(n);
+            sent += n as u64;
+            assert!(h.received(n), "a client within its credit is refused");
+            assert!(h.held() <= INPUT_WINDOW);
+            if c.room() == 0 {
+                h.taken_total(sent);
+                let told = h.tell().unwrap();
+                assert_eq!(h.tell(), None, "told twice");
+                c.taken(told);
+            }
+        }
+        assert_eq!(sent, paste);
+        // a client that ignores its credit
+        let mut h = InputCredit::new();
+        assert!(h.received(INPUT_WINDOW as usize));
+        assert!(!h.received(1));
+        // what was taken is clamped to what came
+        let mut h = InputCredit::new();
+        h.received(10);
+        h.taken_total(99);
+        assert_eq!(h.tell(), Some(10));
     }
 }

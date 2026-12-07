@@ -99,6 +99,65 @@ struct Item {
     bytes: Vec<u8>,
     sent: usize,
     paste: Option<bool>,
+    /// A pty host's raw input from its stream ([`Outbox::raw`]): counted in [`Outbox::raw_taken`].
+    raw: bool,
+}
+
+/// Where the raw input written so far stands with bracketed paste's markers: whether a paste is open, and the end of
+/// what was written when it is the start of a marker cut by a part's edge. The host's own Ctrl+C reads it to finish
+/// a paste it cuts short ([`Outbox::interrupt_raw`]).
+#[derive(Debug, Default)]
+struct Marks {
+    open: bool,
+    tail: Vec<u8>,
+}
+
+fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
+}
+
+impl Marks {
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.tail.is_empty() && !bytes.contains(&0x1b) {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.tail);
+        buf.extend_from_slice(bytes);
+        match (rfind(&buf, PASTE_START), rfind(&buf, PASTE_END)) {
+            (Some(s), Some(e)) => self.open = s > e,
+            (Some(_), None) => self.open = true,
+            (None, Some(_)) => self.open = false,
+            (None, None) => {}
+        }
+        for k in (1..PASTE_START.len().min(buf.len() + 1)).rev() {
+            let end = &buf[buf.len() - k..];
+            if PASTE_START.starts_with(end) || PASTE_END.starts_with(end) {
+                self.tail = end.to_vec();
+                break;
+            }
+        }
+    }
+
+    /// What finishes the paste when the raw input from `head` on (its first bytes) is dropped: the rest of a marker
+    /// cut at the edge, then the closing bracket if a paste is open.
+    fn ending(&self, head: &[u8]) -> Vec<u8> {
+        let mut ending = Vec::new();
+        let mut open = self.open;
+        if !self.tail.is_empty() {
+            let need = PASTE_START.len() - self.tail.len();
+            if head.len() >= need {
+                let whole = [self.tail.as_slice(), &head[..need]].concat();
+                if whole == PASTE_START || whole == PASTE_END {
+                    ending.extend_from_slice(&head[..need]);
+                    open = whole == PASTE_START;
+                }
+            }
+        }
+        if open {
+            ending.extend_from_slice(PASTE_END);
+        }
+        ending
+    }
 }
 
 /// What the writer sends, in the order §3.2 sets.
@@ -116,6 +175,9 @@ pub struct Outbox {
     /// `ClosePseudoConsole` must never overlap on one pseudoconsole).
     resizing: bool,
     stopped: bool,
+    /// Raw input handed to the writer or dropped ([`Outbox::raw_taken`]).
+    raw_taken: u64,
+    marks: Marks,
     /// Replies dropped because their queue was full, and their bytes (`term.cap`); never those refused after
     /// [`Outbox::stop`], which the close drained rather than the queue dropped.
     pub replies_dropped: u64,
@@ -137,8 +199,9 @@ impl Outbox {
     }
 
     /// Raw bytes for the pty (a pty host's input from its stream: keys, pastes and replies the client already put in
-    /// order): queued when they fit or when the queue is empty, else they wait for room; never dropped, so the host
-    /// stops reading its stream instead. Ctrl+C's rule 5 leaves them as they are (the client applies it).
+    /// order): queued when they fit or when the queue is empty, else they wait for room; never dropped. The client
+    /// keeps its input within the host's credit (`xiu-stream`'s input window), so little ever waits. Rule 5's Ctrl+C
+    /// is the client's; the host's own (a close, a shutdown) is [`Outbox::interrupt_raw`].
     pub fn raw(&mut self, bytes: &[u8]) -> Admit {
         if self.stopped {
             return Admit::Dropped;
@@ -147,7 +210,79 @@ impl Outbox {
             return Admit::Wait;
         }
         self.push_input(bytes.to_vec(), None);
+        if let Some(item) = self.input.back_mut() {
+            item.raw = true;
+        }
         Admit::Queued
+    }
+
+    /// Raw input handed to the writer (it is in the pty, or being written) or dropped, so far: what a pty host tells
+    /// its client it has taken.
+    pub fn raw_taken(&self) -> u64 {
+        self.raw_taken
+    }
+
+    /// The pty host's own Ctrl+C (a close's, a shutdown's; review M1): every raw byte not yet handed to the writer is
+    /// dropped, a paste it cuts short gets the rest of its marker and its closing bracket, and 0x03 goes next, never
+    /// through admission, so it is neither queued behind the input nor lost to a full queue. Returns the raw bytes
+    /// dropped. Bytes already in the pty's own buffer stay (rule 5).
+    pub fn interrupt_raw(&mut self) -> usize {
+        if self.stopped {
+            return 0;
+        }
+        let mut head = Vec::new();
+        let mut dropped = 0;
+        let take_head = |head: &mut Vec<u8>, rest: &[u8]| {
+            let want = PASTE_START.len().saturating_sub(head.len());
+            head.extend(rest.iter().take(want));
+        };
+        if let Some(item) = self.current.take() {
+            if item.raw {
+                let rest = &item.bytes[item.sent..];
+                take_head(&mut head, rest);
+                dropped += rest.len();
+                self.input_bytes -= rest.len();
+            } else {
+                self.current = Some(item);
+            }
+        }
+        let mut kept = VecDeque::with_capacity(self.input.len());
+        for item in self.input.drain(..) {
+            if item.raw {
+                take_head(&mut head, &item.bytes);
+                dropped += item.bytes.len();
+                self.input_bytes -= item.bytes.len();
+            } else {
+                kept.push_back(item);
+            }
+        }
+        self.input = kept;
+        self.raw_taken += dropped as u64;
+        let ending = self.marks.ending(&head);
+        self.marks = Marks::default();
+        // 0x03 first, behind only the bracket's ending (the item being written, so no reply comes inside it)
+        self.input_bytes += 1;
+        self.input.push_front(Item {
+            bytes: vec![INTERRUPT],
+            sent: 0,
+            paste: None,
+            raw: false,
+        });
+        if !ending.is_empty() {
+            self.input_bytes += ending.len();
+            let item = Item {
+                bytes: ending,
+                sent: 0,
+                paste: None,
+                raw: false,
+            };
+            if self.current.is_none() {
+                self.current = Some(item);
+            } else {
+                self.input.push_front(item);
+            }
+        }
+        dropped
     }
 
     /// A paste: refused over the cap; queued when it fits, or when the queue is empty (so a paste at the cap is never
@@ -180,6 +315,7 @@ impl Outbox {
             bytes,
             sent: 0,
             paste,
+            raw: false,
         });
     }
 
@@ -230,6 +366,7 @@ impl Outbox {
                                 bytes: ending,
                                 sent: 0,
                                 paste: None,
+                                raw: false,
                             });
                         }
                     } else {
@@ -264,6 +401,14 @@ impl Outbox {
     /// to the writer is still in flight until [`Outbox::resized`].
     pub fn stop(&mut self) {
         self.stopped = true;
+        let unsent: usize = self
+            .current
+            .iter()
+            .chain(self.input.iter())
+            .filter(|i| i.raw)
+            .map(|i| i.bytes.len() - i.sent)
+            .sum();
+        self.raw_taken += unsent as u64;
         self.input.clear();
         self.current = None;
         self.input_bytes = 0;
@@ -315,6 +460,10 @@ impl Outbox {
         let end = (item.sent + WRITE_CHUNK).min(item.bytes.len());
         let part = item.bytes[item.sent..end].to_vec();
         item.sent = end;
+        if item.raw {
+            self.raw_taken += part.len() as u64;
+            self.marks.feed(&part);
+        }
         self.input_bytes -= part.len();
         if item.sent == item.bytes.len() {
             self.current = None;
@@ -749,5 +898,79 @@ mod tests {
             handed >= 18,
             "the lock was handed over {handed} times of 20"
         );
+    }
+
+    /// Review M1: the host's own Ctrl+C drops the raw input not yet written and goes next, even when the queue is
+    /// exactly full; what was dropped and written counts as taken.
+    #[test]
+    fn the_hosts_ctrl_c_drops_the_unsent_raw_input_and_goes_first() {
+        let mut out = Outbox::new();
+        assert_eq!(out.raw(&vec![b'p'; WRITE_CHUNK]), Admit::Queued);
+        assert_eq!(out.raw(&vec![b'q'; INPUT_CAP - WRITE_CHUNK]), Admit::Queued);
+        assert_eq!(out.input_bytes(), INPUT_CAP, "the queue is exactly full");
+        // the writer holds its first part
+        assert_eq!(
+            out.next_action(),
+            Some(Action::Write(vec![b'p'; WRITE_CHUNK]))
+        );
+        assert_eq!(out.raw_taken(), WRITE_CHUNK as u64);
+        let dropped = out.interrupt_raw();
+        assert_eq!(dropped, INPUT_CAP - WRITE_CHUNK);
+        assert_eq!(out.raw_taken(), INPUT_CAP as u64);
+        assert_eq!(bytes(&drain(&mut out)), [INTERRUPT]);
+        // with keys queued behind raw input mid-write: 0x03 still before both the rest and the keys
+        let mut out = Outbox::new();
+        out.raw(&vec![b'a'; 3 * WRITE_CHUNK]);
+        out.next_action();
+        out.raw(b"later");
+        out.interrupt_raw();
+        assert_eq!(bytes(&drain(&mut out)), [INTERRUPT]);
+        assert_eq!(out.input_bytes(), 0);
+    }
+
+    /// Review M1: a paste the host's Ctrl+C cuts short is finished first (the rest of a cut marker, then the closing
+    /// bracket), wherever the cut falls, so 0x03 is never read as pasted text.
+    #[test]
+    fn the_hosts_ctrl_c_finishes_a_paste_it_cuts_at_any_point() {
+        let paste = [PASTE_START, &vec![b'x'; 2 * WRITE_CHUNK], PASTE_END].concat();
+        // the raw input as the client framed it: the paste after some keys, cut into frames anywhere
+        let stream = [b"ls\r".as_slice(), &paste, b"after"].concat();
+        for frame in [1, 5, 7, WRITE_CHUNK - 2, WRITE_CHUNK + 3, stream.len()] {
+            for parts in 0..=3 {
+                let mut out = Outbox::new();
+                for f in stream.chunks(frame) {
+                    assert_eq!(out.raw(f), Admit::Queued);
+                }
+                let mut written = Vec::new();
+                for _ in 0..parts {
+                    if let Some(Action::Write(b)) = out.next_action() {
+                        written.extend(b);
+                    }
+                }
+                let cut = written.len();
+                out.interrupt_raw();
+                written.extend(bytes(&drain(&mut out)));
+                let at = written.iter().rposition(|&b| b == INTERRUPT).unwrap();
+                let before = &written[..at];
+                let starts = before.windows(6).filter(|w| *w == PASTE_START).count();
+                let ends = before.windows(6).filter(|w| *w == PASTE_END).count();
+                assert_eq!(
+                    starts, ends,
+                    "frame {frame}, cut {cut}: a paste left open before 0x03"
+                );
+                assert_eq!(&written[at + 1..], b"", "frame {frame}, cut {cut}");
+                assert!(written.starts_with(&stream[..cut]));
+            }
+        }
+    }
+
+    /// The stop counts the raw input it drops as taken (a host then tells its client all of it).
+    #[test]
+    fn the_stop_counts_the_raw_input_it_drops() {
+        let mut out = Outbox::new();
+        out.raw(&[1; 10]);
+        out.key(b"k");
+        out.stop();
+        assert_eq!(out.raw_taken(), 10);
     }
 }

@@ -20,7 +20,7 @@ pub mod frame;
 pub mod hello;
 pub mod msg;
 
-pub use flow::{Acker, Window};
+pub use flow::{Acker, InputCredit, InputWindow, Window};
 pub use frame::{FRAME_MAX, Reader};
 pub use hello::{Agreed, CAPABILITIES, Deadline, PROTOCOL};
 pub use msg::{Cells, Client, CloseMode, EndKind, Host, LogLevel};
@@ -45,6 +45,8 @@ pub enum Refused {
     Protocol(u16),
     /// A message that may come only once came again, or one came before the hellos.
     OutOfOrder(u8),
+    /// The client sent more input than its credit allows (review B1): the bytes the host then held.
+    PastCredit(u64),
 }
 
 impl Refused {
@@ -72,6 +74,10 @@ impl Refused {
             Refused::OutOfOrder(t) => {
                 format!("a message of type 0x{t:02X} out of its order; the stream is closed")
             }
+            Refused::PastCredit(n) => format!(
+                "input past its credit ({n} bytes held, at most {}); the stream is closed",
+                flow::INPUT_WINDOW
+            ),
         }
     }
 }

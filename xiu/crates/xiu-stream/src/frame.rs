@@ -6,7 +6,8 @@ use crate::Refused;
 /// The largest frame: its type byte and payload together (design §4.4: "a u32 length (at most 1 MiB)").
 pub const FRAME_MAX: usize = 1024 * 1024;
 
-/// The bytes of one frame.
+/// The bytes of one frame. The payload must be under [`FRAME_MAX`]: the messages' encoders keep theirs there (bytes
+/// in frames of 64 KiB, texts and lists capped; review m5).
 pub fn encode(ty: u8, payload: &[u8]) -> Vec<u8> {
     debug_assert!(
         payload.len() < FRAME_MAX,
@@ -26,7 +27,8 @@ pub struct Reader {
     buf: Vec<u8>,
     /// Where the next frame starts in `buf` (bytes before it are consumed and dropped in batches).
     at: usize,
-    refused: bool,
+    /// The first refusal, said again by every later call (review m17).
+    refused: Option<Refused>,
 }
 
 impl Reader {
@@ -45,8 +47,8 @@ impl Reader {
 
     /// The next whole frame (its type and payload), `None` until one is whole. After a refusal it refuses again.
     pub fn next_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, Refused> {
-        if self.refused {
-            return Err(Refused::Length(0));
+        if let Some(why) = &self.refused {
+            return Err(why.clone());
         }
         let rest = &self.buf[self.at..];
         if rest.len() < 4 {
@@ -54,7 +56,7 @@ impl Reader {
         }
         let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         if len == 0 || len > FRAME_MAX {
-            self.refused = true;
+            self.refused = Some(Refused::Length(len as u64));
             return Err(Refused::Length(len as u64));
         }
         if rest.len() < 4 + len {
@@ -70,6 +72,23 @@ impl Reader {
     pub fn pending(&self) -> usize {
         self.buf.len() - self.at
     }
+}
+
+/// The most a text of a message carries: a longer one is cut at a character's start.
+pub const TEXT_MAX: usize = 4096;
+/// The most items a list of a message carries (a `busy` list says how many more ran).
+pub const LIST_MAX: usize = 200;
+
+/// `v` cut to at most `max` bytes, at a character's start.
+pub fn capped(v: &str, max: usize) -> &str {
+    if v.len() <= max {
+        return v;
+    }
+    let mut end = max;
+    while !v.is_char_boundary(end) {
+        end -= 1;
+    }
+    &v[..end]
 }
 
 /// A payload's writer: big-endian integers, and bytes and text each after a u32 length.
@@ -98,13 +117,14 @@ impl Put {
         self.0.extend_from_slice(v);
         self
     }
+    /// A text, cut to [`TEXT_MAX`] bytes at a character's start (so no message passes the frame's limit).
     pub fn text(&mut self, v: &str) -> &mut Self {
-        self.bytes(v.as_bytes())
+        self.bytes(capped(v, TEXT_MAX).as_bytes())
     }
-    /// A list of texts: a u16 count, then each.
+    /// A list of texts: a u16 count, then each; at most [`LIST_MAX`] of them.
     pub fn texts(&mut self, v: &[String]) -> &mut Self {
-        self.u16(v.len().min(u16::MAX as usize) as u16);
-        for s in v.iter().take(u16::MAX as usize) {
+        self.u16(v.len().min(LIST_MAX) as u16);
+        for s in v.iter().take(LIST_MAX) {
             self.text(s);
         }
         self
@@ -218,6 +238,8 @@ mod tests {
         r.push(&(FRAME_MAX as u32 + 1).to_be_bytes());
         // refused on the length alone, before any payload arrives or is kept
         assert_eq!(r.next_frame(), Err(Refused::Length(FRAME_MAX as u64 + 1)));
+        // asked again, it says the same reason, never a length of 0 that was not sent (review m17)
+        assert_eq!(r.next_frame(), Err(Refused::Length(FRAME_MAX as u64 + 1)));
         let mut r = Reader::new();
         let mut at_max = (FRAME_MAX as u32).to_be_bytes().to_vec();
         at_max.push(0x02);
@@ -243,5 +265,17 @@ mod tests {
         assert!(g.text().is_err());
         let g = Get::new(9, &[1]);
         assert!(g.end().is_err());
+    }
+
+    #[test]
+    fn a_text_is_cut_at_a_characters_start() {
+        assert_eq!(capped("abc", 5), "abc");
+        assert_eq!(capped("aé", 2), "a");
+        let long = "é".repeat(TEXT_MAX);
+        let mut p = Put::default();
+        p.text(&long);
+        assert_eq!(p.0.len(), 4 + TEXT_MAX);
+        let mut g = Get::new(9, &p.0);
+        assert!(g.text().is_ok(), "cut inside a character");
     }
 }
