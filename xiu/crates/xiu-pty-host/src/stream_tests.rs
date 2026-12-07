@@ -109,6 +109,8 @@ struct FakePty {
     running: Mutex<Vec<Proc>>,
     /// The process list cannot be read (`running()` is `None`).
     unreadable: AtomicBool,
+    /// How often the process list was read.
+    looks: AtomicUsize,
 }
 
 impl Pty for FakePty {
@@ -134,6 +136,7 @@ impl Pty for FakePty {
         false
     }
     fn running(&self) -> Option<Vec<Proc>> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
         if self.unreadable.load(Ordering::SeqCst) {
             return None;
         }
@@ -232,6 +235,7 @@ fn rig_with(exit_on_close: bool, held: bool) -> Rig {
         sizes: Mutex::new(Vec::new()),
         running: Mutex::new(Vec::new()),
         unreadable: AtomicBool::new(false),
+        looks: AtomicUsize::new(0),
     });
     let (pty_reader, pty_reads) = ChanReader::new(pty_out_rx);
     let typed = Typed::default();
@@ -803,6 +807,71 @@ fn only_output_moves_the_window() {
         Ok(Host::Agreed { ty: 0x09, .. })
     ));
     assert!(!out.is_gone());
+}
+
+/// Review m11: output is counted before it is written, so a client that acks it the moment it arrives is never
+/// over-acked, and the window then holds nothing.
+#[test]
+fn output_is_counted_before_a_quick_client_can_ack_it() {
+    use crate::stream::Gate;
+    /// A client that acks each output frame's payload as soon as it is written.
+    struct AckAtOnce(Arc<Gate>);
+    impl Write for AckAtOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.ack_for_test((buf.len() - 5) as u32); // a frame: a 4-byte length, a type, the payload
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let gate = Arc::new(Gate::default());
+    let out = Out::new(Box::new(AckAtOnce(gate.clone())));
+    for _ in 0..3 {
+        crate::stream::forward_for_test(&out, &gate, &[b'x'; 1000]);
+    }
+    assert_eq!(
+        gate.unacked(),
+        0,
+        "an ack that came before its output was counted was lost"
+    );
+}
+
+/// Review m14: during a close, what still runs is read at most once every LOOK_EVERY of the host's clock, however
+/// often the loop turns (a busy query still reads it each time).
+#[test]
+fn a_close_reads_what_still_runs_once_a_look() {
+    let mut r = rig(true);
+    r.started();
+    *r.pty.running.lock() = vec![Proc {
+        pid: 50,
+        name: "vim".into(),
+    }];
+    r.send(&Client::Close(CloseMode::InterruptThenClose));
+    wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
+    r.round_trip();
+    let before = r.pty.looks.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        r.round_trip();
+    }
+    thread::sleep(Duration::from_millis(60));
+    r.round_trip();
+    assert_eq!(
+        r.pty.looks.load(Ordering::SeqCst) - before,
+        6,
+        "the close read the list again on a frozen clock"
+    );
+    r.clock.advance(LOOK_EVERY);
+    r.round_trip();
+    assert_eq!(
+        r.pty.looks.load(Ordering::SeqCst) - before,
+        8,
+        "one look more once the clock moved, and the query's"
+    );
+    r.pty.running.lock().clear();
+    r.clock.advance(LOOK_EVERY);
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.end();
 }
 
 /// Design §15: at trace level, typed text, a title, OSC 9, OSC 1337 and a DCS carrying marker strings reach no

@@ -143,6 +143,10 @@ impl Gate {
         }
     }
     #[cfg(test)]
+    pub fn ack_for_test(&self, n: u32) {
+        self.ack(n);
+    }
+    #[cfg(test)]
     pub fn unacked(&self) -> u64 {
         self.state.lock().0.unacked()
     }

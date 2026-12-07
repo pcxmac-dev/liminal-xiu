@@ -923,8 +923,9 @@ mod tests {
         out.raw(&vec![b'a'; 3 * WRITE_CHUNK]);
         out.next_action();
         out.raw(b"later");
+        assert_eq!(out.key(b"k"), Admit::Queued);
         out.interrupt_raw();
-        assert_eq!(bytes(&drain(&mut out)), [INTERRUPT]);
+        assert_eq!(bytes(&drain(&mut out)), [INTERRUPT, b'k']);
         assert_eq!(out.input_bytes(), 0);
     }
 
