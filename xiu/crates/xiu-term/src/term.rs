@@ -288,6 +288,9 @@ pub struct Counts {
     pub clipboard_reads_refused: u64,
     pub scrollback_evicted: u64,
     pub rep_clamped: u64,
+    /// Screen-wide work cut short by the work budget REP shares (0.23.2: DECALN's fill, and the rows of SU, SD, IL
+    /// and DL past the first): counted, never silent.
+    pub work_clamped: u64,
     pub shapes_overflow: u64,
     /// Scans of both screens to collect a full cluster or link table (review M2).
     pub cluster_scans: u64,
@@ -401,8 +404,10 @@ pub struct Core {
     pub(crate) cluster_gate: ScanGate,
     pub(crate) link_gate: ScanGate,
     /// The cells REP may still write (review M3): earned by the bytes read, at most one screen carried from one
-    /// `advance` to the next (question 3 (a)); a new tab starts with one screen.
-    pub(crate) rep_budget: usize,
+    /// `advance` to the next (question 3 (a)); a new tab starts with one screen. Since 0.23.2 the screen-wide
+    /// sequences share it (the 0.23.1 verify's question 1 (a)): ED pays for the cells it erases, DECALN for its
+    /// fill, and SU, SD, IL and DL for the rows they move.
+    pub(crate) work_budget: usize,
     pub(crate) damage: u32,
     /// The generation at which every row of the screen last changed at once (a scroll, a switch of screens).
     pub(crate) screen_damage: u32,
@@ -477,7 +482,7 @@ impl Core {
             row_extras: RowExtras::default(),
             cluster_gate: ScanGate::new(),
             link_gate: ScanGate::new(),
-            rep_budget: cols * rows,
+            work_budget: cols * rows,
             damage: 1,
             screen_damage: 1,
             now: 0,
@@ -560,8 +565,8 @@ impl Core {
     fn budget_input(&mut self, n: usize) {
         self.cluster_gate.feed(n);
         self.link_gate.feed(n);
-        self.rep_budget = self
-            .rep_budget
+        self.work_budget = self
+            .work_budget
             .min(self.rows.saturating_mul(self.cols))
             .saturating_add(n.saturating_mul(REP_CELLS_PER_BYTE));
     }

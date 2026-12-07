@@ -22,9 +22,9 @@
 //!
 //! Left to `unicode-width` (C3 compares against the system's `wcwidth` later): Unicode 16's new wide symbols that glibc
 //! 2.39 (Unicode 15) does not have yet (124: U+2630 to U+2637, U+268A to U+268F, U+1D300 to U+1D376); marks and
-//! signs that join a grapheme, 0 here and 1 or 2 in glibc (68, U+09BE, U+302E and U+16FF0 among them); format
-//! controls glibc gives 0 and `unicode-width` 1 (21: U+2D7F, U+FFF9 to U+FFFB, U+1171E, U+13430 to U+1343F); U+17A4
-//! and U+17D8 (1 in glibc, 2 here).
+//! signs that join a grapheme, 0 here and 1 or 2 in glibc (68, U+09BE, U+302E and U+16FF0 among them); 21 that
+//! glibc gives 0 and `unicode-width` 1: the marks U+2D7F and U+1171E, and the format controls U+FFF9 to U+FFFB and
+//! U+13430 to U+1343F; U+17A4 and U+17D8 (1 in glibc, 2 here).
 //! Inbox ConPTY tabs keep conhost's count.
 
 use unicode_width::UnicodeWidthChar;
@@ -160,12 +160,16 @@ mod tests {
             ('\u{0890}', 1),
             ('\u{0891}', 1),
             ('\u{08E2}', 1),
-            ('\u{3248}', 2),
-            ('\u{324F}', 2),
         ];
         for (c, w) in cases {
             assert_eq!(NARROW.width(c), w, "U+{:04X}", c as u32);
             assert_eq!(WIDE.width(c), w, "U+{:04X} wide", c as u32);
+        }
+        // every code point of U+3248 to U+324F, its middle included (the 0.23.1 verify's not-blocking 1)
+        for cp in 0x3248..=0x324F {
+            let c = char::from_u32(cp).unwrap();
+            assert_eq!(NARROW.width(c), 2, "U+{cp:04X}");
+            assert_eq!(WIDE.width(c), 2, "U+{cp:04X} wide");
         }
         // their neighbours, and what glibc 2.39 lacks of Unicode 16, still follow unicode-width
         assert_eq!(NARROW.width('\u{3163}'), 2);

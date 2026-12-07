@@ -288,7 +288,8 @@ fn m3_rep_budget_banks_at_most_one_screen() {
     let mut t = term(80, 24);
     feed(&mut t, &"\r".repeat(10_000));
     feed(&mut t, "\x1b[Hx\x1b[65535b");
-    // 1 + (80 * 24 + 13 * 16) cells from (0, 0): the screen, then 209 cells over three new rows
+    // 1 + (80 * 24 + 12 * 16) cells from (0, 0) (`ESC [ H x ESC [ 6 5 5 3 5 b` is 12 bytes): the screen, then 193
+    // cells over three new rows
     assert_eq!(t.line_of(0, 0), 3);
     assert_eq!(t.counts().rep_clamped, 1);
     // a new tab starts with one screen banked: the same read alone does the same

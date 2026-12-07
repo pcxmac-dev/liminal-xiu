@@ -133,6 +133,11 @@ fn main() {
         "xiu-term bench: {COLS} x {ROWS}, 64 KiB reads, best of {runs}, {} MiB a measure",
         size >> 20
     );
+    // `cargo bench -p xiu-term -- screen`: the screen-wide sequences alone
+    if std::env::args().any(|a| a == "screen") {
+        screen_wide();
+        return;
+    }
     let ascii = ascii_lines(size);
     let ascii_speed = speed(&ascii, runs, true);
     println!("plain ASCII lines:          {ascii_speed:8.1} MB/s  (target >= 200)");
@@ -199,7 +204,7 @@ fn main() {
             t.advance(chunk);
         }
         println!(
-            "1 MiB of {:<16} {:6.1} ms     (reads of one sequence; question 3 (a))",
+            "1 MiB of {:<20} {:6.1} ms     (reads of one sequence; question 3 (a))",
             if unit.starts_with('x') {
                 "x CSI 65535 b:"
             } else {
@@ -208,6 +213,7 @@ fn main() {
             ms(start)
         );
     }
+    screen_wide();
     // review M2: a cluster table full of live clusters, then marks that each need a new one
     let mut t = term();
     t.advance(
@@ -266,6 +272,40 @@ fn main() {
     );
     std::hint::black_box(t);
 }
+
+/// 0.23.1's verify, question 1 (a): the screen-wide sequences, each 1 MiB in 64 KiB reads (REP's lines above for
+/// scale). They share REP's work budget, and erasing or scrolling a row costs the cells written in it.
+/// `cargo bench -p xiu-term -- screen`: these alone.
+fn screen_wide() {
+    for (label, unit) in SCREEN_WIDE {
+        let stream = repeat_to(unit, 1 << 20);
+        let start = Instant::now();
+        let mut t = term();
+        for chunk in stream.chunks(64 << 10) {
+            t.advance(chunk);
+        }
+        let c = t.counts();
+        println!(
+            "1 MiB of {label:<20} {:6.1} ms     (64 KiB reads; work clamped {}, {} rows evicted; <= 100)",
+            ms(start),
+            c.work_clamped,
+            c.scrollback_evicted
+        );
+    }
+}
+
+/// The screen-wide sequences of 0.23.1's verify (question 1 (a)), each with its bench label.
+const SCREEN_WIDE: [(&str, &str); 9] = [
+    ("ESC # 8 (DECALN):", "#8"),
+    ("CSI H CSI J (ED 0):", "[H[J"),
+    ("CSI 2 J (ED 2):", "[2J"),
+    ("ESC # 8 CSI 2 J:", "#8[2J"),
+    ("CSI 65535 S (SU):", "[65535S"),
+    ("ESC # 8 CSI 65535 S:", "#8[65535S"),
+    ("CSI 65535 T (SD):", "[65535T"),
+    ("CSI H CSI 65535 L:", "[H[65535L"),
+    ("CSI 41 m CSI 2 J:", "[41m[2J"),
+];
 
 fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1e3

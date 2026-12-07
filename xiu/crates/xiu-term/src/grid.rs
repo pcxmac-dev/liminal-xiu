@@ -76,7 +76,12 @@ impl Row {
 
     /// The cells up to the last one that is not exactly [`Cell::BLANK`] (a cheaper test than a plain blank's).
     pub fn exact_len(&self) -> usize {
-        let c = &self.cells;
+        self.exact_len_upto(self.cells.len())
+    }
+
+    /// [`Row::exact_len`] when the cells from `n` on are known to be exactly [`Cell::BLANK`].
+    pub fn exact_len_upto(&self, n: usize) -> usize {
+        let c = &self.cells[..n.min(self.cells.len())];
         let mut end = c.len();
         // eight cells at a time from the end, branch-free inside: most of a scrolled row is blank
         while end >= 8
@@ -112,20 +117,50 @@ impl Row {
 }
 
 /// A screen of rows: a ring with its first row at `start`.
+///
+/// Beside each row the grid keeps how far it may have been written since it was last erased whole (0.23.2, the
+/// 0.23.1 verify's question 1 (a)): every cell of a row from its mark (`occ`) on is exactly the row's fill, the
+/// erased cell it was last erased with ([`Cell::BLANK`], or a blank with the pen's background). Erasing, scrolling
+/// and scanning a row then cost the cells written in it, not the screen's width, so ED, SU, SD, IL and DL over rows
+/// already erased cost almost nothing. The mark only ever falls through the grid's own erasing calls, which know
+/// the cells they blank; anything that takes a row through [`Grid::row_mut`] marks it written to its end, so a path
+/// that forgets the mark is slower, never wrong.
 #[derive(Clone, Debug)]
 pub struct Grid {
     rows: Vec<Row>,
+    /// Per physical row: its cells from here on are exactly its fill.
+    occ: Vec<usize>,
+    /// Per physical row: the erased cell it was last erased with whole.
+    fill: Vec<Cell>,
     start: usize,
     cols: usize,
+    /// The cells the grid's erasing and scanning calls went over, for the tests that pin their cost.
+    #[cfg(test)]
+    pub(crate) work: std::cell::Cell<u64>,
+    /// The rows a region's rotation moved, for the tests that pin its cost.
+    #[cfg(test)]
+    pub(crate) moves: std::cell::Cell<u64>,
 }
 
 impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
         Grid {
             rows: (0..rows).map(|_| Row::new(cols)).collect(),
+            occ: vec![0; rows],
+            fill: vec![Cell::BLANK; rows],
             start: 0,
             cols,
+            #[cfg(test)]
+            work: std::cell::Cell::new(0),
+            #[cfg(test)]
+            moves: std::cell::Cell::new(0),
         }
+    }
+
+    #[inline]
+    fn spend(&self, _cells: usize) {
+        #[cfg(test)]
+        self.work.set(self.work.get() + _cells as u64);
     }
 
     pub fn cols(&self) -> usize {
@@ -155,41 +190,209 @@ impl Grid {
         &self.rows[self.phys(i)]
     }
 
+    /// A row to change anywhere: it is marked written to its end.
     #[inline]
     pub fn row_mut(&mut self, i: usize) -> &mut Row {
         let p = self.phys(i);
+        self.occ[p] = self.rows[p].cells.len();
         &mut self.rows[p]
+    }
+
+    /// A row whose cells the caller changes only before `end` (printing): its mark rises to `end` at most.
+    #[inline]
+    pub fn row_mut_upto(&mut self, i: usize, end: usize) -> &mut Row {
+        let p = self.phys(i);
+        let r = &mut self.rows[p];
+        let end = end.min(r.cells.len());
+        if self.occ[p] < end {
+            self.occ[p] = end;
+        }
+        r
+    }
+
+    /// Sets a row's damage alone: its cells and its mark are left as they are.
+    #[inline]
+    pub fn set_damage(&mut self, i: usize, damage: u32) {
+        let p = self.phys(i);
+        self.rows[p].damage = damage;
+    }
+
+    /// Sets or clears one of a row's flags alone.
+    #[inline]
+    pub fn set_row_flag(&mut self, i: usize, flag: u8, on: bool) {
+        let p = self.phys(i);
+        self.rows[p].set_flag(flag, on);
+    }
+
+    /// How far row `i` may have been written: its cells from here on are exactly its fill.
+    #[inline]
+    pub fn occ(&self, i: usize) -> usize {
+        self.occ[self.phys(i)]
+    }
+
+    /// The erased cell row `i` was last erased with whole: its cells from its mark on are this.
+    #[inline]
+    pub fn fill(&self, i: usize) -> Cell {
+        self.fill[self.phys(i)]
+    }
+
+    /// Cells `from..to` of row `i` are now `blank`: the caller wrote `wrote` of them through [`Grid::row_mut_keep`]
+    /// (the rest were its fill already).
+    pub fn erased(&mut self, i: usize, from: usize, to: usize, wrote: usize, blank: Cell) {
+        let p = self.phys(i);
+        let len = self.rows[p].cells.len();
+        if blank != self.fill[p] {
+            self.occ[p] = self.occ[p].max(to.min(len));
+        } else if to >= len {
+            self.occ[p] = self.occ[p].min(from);
+        }
+        self.occ[p] = self.occ[p].min(len);
+        self.spend(wrote);
+    }
+
+    /// A row for an erase whose cells the caller reports through [`Grid::erased`]: its mark is left as it is.
+    #[inline]
+    pub fn row_mut_keep(&mut self, i: usize) -> &mut Row {
+        let p = self.phys(i);
+        &mut self.rows[p]
+    }
+
+    /// [`Row::exact_len`] of row `i`, scanning only the cells it may have written.
+    pub fn exact_len(&self, i: usize) -> usize {
+        let p = self.phys(i);
+        let r = &self.rows[p];
+        let n = self.occ[p].min(r.cells.len());
+        if self.fill[p] != Cell::BLANK && n < r.cells.len() {
+            return r.cells.len(); // its last cell is its fill, which is not exactly blank
+        }
+        self.spend(n);
+        r.exact_len_upto(n)
+    }
+
+    /// Whether row `i` holds anything a program wrote (ED 2's test of what to keep, design §5.6): its extras, or a
+    /// cell that is not an erased blank (a space with no style, whatever its background). Only the cells it may have
+    /// written are read; the rest are its fill, an erased blank.
+    pub fn holds_output(&self, i: usize) -> bool {
+        let p = self.phys(i);
+        let r = &self.rows[p];
+        let n = self.occ[p].min(r.cells.len());
+        self.spend(n);
+        r.extras != 0 || r.cells[..n].iter().any(|c| !c.is_erased_blank())
+    }
+
+    /// Row `i` erased to `blank` at `cols` columns ([`Row::reset`]), writing only the cells it may have written when
+    /// its fill is `blank` already. The caller has let its extras go.
+    pub fn reset_row(&mut self, i: usize, cols: usize, blank: Cell, damage: u32) {
+        let p = self.phys(i);
+        self.reset_phys(p, cols, blank, damage);
+    }
+
+    fn reset_phys(&mut self, p: usize, cols: usize, blank: Cell, damage: u32) {
+        let r = &mut self.rows[p];
+        let n = self.occ[p].min(r.cells.len());
+        if blank == self.fill[p] && r.cells.len() == cols {
+            r.cells[..n].fill(blank);
+            r.flags = 0;
+            r.damage = damage;
+            r.time = 0;
+            r.extras = 0;
+            self.spend(n);
+        } else {
+            r.reset(cols, blank, damage);
+            self.fill[p] = blank;
+            self.spend(cols);
+        }
+        self.occ[p] = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Row> {
         (0..self.rows.len()).map(move |i| self.row(i))
     }
 
-    /// The whole screen scrolls up one row: the top row becomes the bottom one, handed back for the caller to empty.
-    pub fn rotate_up(&mut self) -> &mut Row {
+    /// The whole screen scrolls up one row: the top row becomes the bottom one, erased to `blank`.
+    pub fn rotate_up_reset(&mut self, cols: usize, blank: Cell, damage: u32) {
         let p = self.start;
         self.start = self.phys(1);
-        &mut self.rows[p]
+        self.reset_phys(p, cols, blank, damage);
     }
 
-    /// Swaps two rows (scrolling a region).
-    pub fn swap(&mut self, a: usize, b: usize) {
-        let (pa, pb) = (self.phys(a), self.phys(b));
-        self.rows.swap(pa, pb);
+    /// The whole screen scrolls down one row: the bottom row becomes the top one, erased to `blank`.
+    pub fn rotate_down_reset(&mut self, cols: usize, blank: Cell, damage: u32) {
+        let n = self.rows.len();
+        self.start = if self.start == 0 {
+            n - 1
+        } else {
+            self.start - 1
+        };
+        let p = self.start;
+        self.reset_phys(p, cols, blank, damage);
+    }
+
+    /// Rows `top..=bottom` move up `n` (`up`) or down `n`, in one pass whatever `n` is (three reversals, no
+    /// allocation); the `n` rows that come in at the other end are the ones that left, not yet erased (the caller
+    /// erases them).
+    pub fn rotate_region(&mut self, top: usize, bottom: usize, n: usize, up: bool) {
+        let len = bottom + 1 - top;
+        let n = n.min(len);
+        if n == 0 || n == len {
+            return;
+        }
+        let k = if up { n } else { len - n };
+        self.reverse(top, top + k);
+        self.reverse(top + k, bottom + 1);
+        self.reverse(top, bottom + 1);
+    }
+
+    /// Reverses the order of rows `from..to`, their marks and fills with them.
+    fn reverse(&mut self, from: usize, to: usize) {
+        let (mut a, mut b) = (from, to);
+        while a + 1 < b {
+            b -= 1;
+            let (pa, pb) = (self.phys(a), self.phys(b));
+            self.rows.swap(pa, pb);
+            self.occ.swap(pa, pb);
+            self.fill.swap(pa, pb);
+            #[cfg(test)]
+            self.moves.set(self.moves.get() + 2);
+            a += 1;
+        }
     }
 
     /// The rows in order, taken out (for a resize or a reflow).
     pub fn take_rows(&mut self) -> Vec<Row> {
         self.rows.rotate_left(self.start);
         self.start = 0;
+        self.occ.clear();
+        self.fill.clear();
         std::mem::take(&mut self.rows)
     }
 
-    /// Puts rows back, in order, at `cols` columns.
+    /// Puts rows back, in order, at `cols` columns. They are marked written to their ends: they come from outside.
     pub fn set_rows(&mut self, rows: Vec<Row>, cols: usize) {
+        self.occ = rows.iter().map(|r| r.cells.len()).collect();
+        self.fill = vec![Cell::BLANK; rows.len()];
         self.rows = rows;
         self.start = 0;
         self.cols = cols;
+    }
+
+    /// Every row's mark holds: its cells from the mark on are exactly its fill, an erased blank (the tests' check,
+    /// after any stream).
+    #[cfg(test)]
+    pub(crate) fn check_marks(&self) -> Result<(), String> {
+        for (p, r) in self.rows.iter().enumerate() {
+            let (o, fill) = (self.occ[p], self.fill[p]);
+            if !fill.is_erased_blank() {
+                return Err(format!("physical row {p}: its fill is not an erased blank"));
+            }
+            if let Some(at) = r.cells.iter().skip(o).position(|c| *c != fill) {
+                return Err(format!(
+                    "physical row {p}: cell {} is written past its mark {o}",
+                    o + at
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

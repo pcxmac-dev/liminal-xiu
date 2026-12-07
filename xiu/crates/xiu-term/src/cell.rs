@@ -132,6 +132,12 @@ impl Cell {
         }
     }
 
+    /// An erased blank: a space with no style and no extra, in the default foreground, whatever its background (what
+    /// ED, EL and ECH leave, `bce`).
+    pub fn is_erased_blank(&self) -> bool {
+        self.ch == ' ' as u32 && self.fg == Color::DEFAULT && self.flags == 0 && self.extra == 0
+    }
+
     /// A blank with nothing a reader or a reflow must keep: a space in the default colours, no style, no extra.
     pub fn is_plain_blank(&self) -> bool {
         self.ch == ' ' as u32

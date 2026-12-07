@@ -48,8 +48,11 @@ fn replies(t: &mut Term, s: &str) -> String {
     String::from_utf8(t.take_replies()).unwrap()
 }
 
-/// Every wide character has its spacer, every spacer its wide character, and the cursor is on the screen.
-fn invariants(t: &Term) {
+/// Every wide character has its spacer, every spacer its wide character, the cursor is on the screen, and every
+/// row's written-cells mark holds on both screens (0.23.2).
+pub(crate) fn invariants(t: &Term) {
+    t.core.primary.check_marks().unwrap();
+    t.core.alt.check_marks().unwrap();
     assert!(
         t.cursor().row < t.rows() && t.cursor().col < t.cols(),
         "cursor {:?}",

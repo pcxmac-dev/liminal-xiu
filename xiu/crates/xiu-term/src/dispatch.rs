@@ -181,8 +181,8 @@ impl Perform for Core {
                 self.erase_cells(r, c, c + n);
                 self.cur.pending = false;
             }
-            ([], 'S') => self.scroll_up(count(&a, 0, rows)),
-            ([], 'T') if a.n <= 1 => self.scroll_down(count(&a, 0, rows)),
+            ([], 'S') => self.scroll_up_by(count(&a, 0, rows), true),
+            ([], 'T') if a.n <= 1 => self.scroll_down_by(count(&a, 0, rows), true),
             ([], 'b') => self.repeat(a.get(0, 1) as usize),
             ([], 'c') if a.raw(0) == 0 => self.reply(DA1),
             ([b'>'], 'c') if a.raw(0) == 0 => self.reply(DA2),

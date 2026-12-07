@@ -7,6 +7,10 @@ use crate::scrollback::{Tables, compact_within};
 use crate::tables::{CLUSTER_MAX, Extra, Link};
 use crate::term::{Charset, Core, Cursor, Modes, Saved, default_tabs};
 
+/// What a row moved by a budgeted scroll costs of the work budget REP shares, beside the cells written in the row
+/// it lets go (0.23.2): about what pushing a blank row into the scrollback costs, in cells.
+pub(crate) const ROW_WORK: usize = 16;
+
 /// DEC Special Graphics for 0x5F to 0x7E (design §5.9), as xterm draws it.
 const GRAPHICS: [char; 32] = [
     ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─',
@@ -17,7 +21,7 @@ impl Core {
     #[inline]
     pub(crate) fn touch(&mut self, row: usize) {
         let g = self.damage;
-        self.grid_mut().row_mut(row).damage = g;
+        self.grid_mut().set_damage(row, g);
         if self.selection.is_some() {
             self.selection_touched(row);
         }
@@ -67,9 +71,9 @@ impl Core {
             let (col, cols, pen) = (self.cur.col, self.cols, self.cur.pen);
             let (damage, now, row) = (self.damage, self.now, self.cur.row);
             let r = if self.alt_on {
-                self.alt.row_mut(row)
+                self.alt.row_mut_upto(row, col + 1)
             } else {
-                self.primary.row_mut(row)
+                self.primary.row_mut_upto(row, col + 1)
             };
             let cell = &mut r.cells[col];
             if cell.flags & (flags::WIDE | flags::SPACER) == 0 {
@@ -127,7 +131,7 @@ impl Core {
                 ..self.blank()
             };
             self.clear_pair_at(row, cols - 1);
-            self.grid_mut().row_mut(row).cells[cols - 1] = lead;
+            self.grid_mut().row_mut_upto(row, cols).cells[cols - 1] = lead;
             self.wrap_line();
         }
         if self.modes.insert {
@@ -140,7 +144,7 @@ impl Core {
         }
         let pen = self.cur.pen;
         let (damage, now) = (self.damage, self.now);
-        let r = self.grid_mut().row_mut(row);
+        let r = self.grid_mut().row_mut_upto(row, col + w);
         r.cells[col] = Cell {
             ch: c as u32,
             fg: pen.fg,
@@ -181,7 +185,7 @@ impl Core {
             return;
         }
         let blank = self.blank();
-        let r = self.grid_mut().row_mut(row);
+        let r = self.grid_mut().row_mut_upto(row, col + 2);
         let cell = r.cells[col];
         if cell.is_spacer() && col > 0 {
             r.cells[col - 1] = blank;
@@ -207,7 +211,7 @@ impl Core {
                     return;
                 }
                 self.clear_pair_at(row, 0);
-                let r = self.grid_mut().row_mut(row);
+                let r = self.grid_mut().row_mut_upto(row, 1);
                 r.cells[0] = Cell {
                     ch,
                     fg: pen.fg,
@@ -241,7 +245,7 @@ impl Core {
         if ch == 0 {
             return;
         }
-        self.grid_mut().row_mut(row).cells[col].ch = ch;
+        self.grid_mut().row_mut_upto(row, col + 1).cells[col].ch = ch;
         self.touch(row);
     }
 
@@ -286,12 +290,12 @@ impl Core {
         let Some(c) = self.last_char else { return };
         let left =
             (self.bottom.saturating_sub(self.cur.row)) * self.cols + (self.cols - self.cur.col);
-        let max = (left + self.rows * self.cols).min(self.rep_budget);
+        let max = (left + self.rows * self.cols).min(self.work_budget);
         if n > max {
             self.counts.rep_clamped += 1;
         }
         let n = n.min(max);
-        self.rep_budget -= n;
+        self.work_budget -= n;
         if self.widths.width(c) != 1
             || self.modes.insert
             || self.cur.g[self.cur.gl] == Charset::Graphics
@@ -323,7 +327,7 @@ impl Core {
             self.clear_pair_at(row, col);
             self.clear_pair_at(row, col + k - 1);
             let now = self.now;
-            let r = self.grid_mut().row_mut(row);
+            let r = self.grid_mut().row_mut_upto(row, col + k);
             r.cells[col..col + k].fill(cell);
             if r.time == 0 {
                 r.time = now;
@@ -346,7 +350,7 @@ impl Core {
 
     pub(crate) fn wrap_line(&mut self) {
         let row = self.cur.row;
-        self.grid_mut().row_mut(row).flags |= WRAPPED;
+        self.grid_mut().set_row_flag(row, WRAPPED, true);
         self.linefeed();
         self.cur.col = 0;
         self.cur.pending = false;
@@ -374,8 +378,8 @@ impl Core {
 
     /// The top row of the primary screen into the scrollback.
     pub(crate) fn push_to_scrollback(&mut self, row: usize) -> usize {
+        let n = self.primary.exact_len(row);
         let r = self.primary.row(row);
-        let n = r.exact_len();
         let sb_row = {
             let t = Tables {
                 clusters: &mut self.clusters,
@@ -389,32 +393,71 @@ impl Core {
         n
     }
 
+    /// How many of `n` rows a budgeted scroll may move (0.23.2, the 0.23.1 verify's question 1 (a)): the first
+    /// always; each further one while the work budget REP shares covers it, [`ROW_WORK`] a row plus the cells
+    /// written in the row it lets go (`leaving`, in the order they go). Spends what it allows; a cut is counted.
+    fn afford_rows(&mut self, n: usize, leaving: impl Iterator<Item = usize>) -> usize {
+        let mut allowed = 0;
+        for (i, row) in leaving.take(n).enumerate() {
+            let cost = ROW_WORK + self.grid().occ(row);
+            if i > 0 && cost > self.work_budget {
+                self.counts.work_clamped += 1;
+                break;
+            }
+            self.work_budget = self.work_budget.saturating_sub(cost);
+            allowed += 1;
+        }
+        allowed
+    }
+
     /// Scrolls the region up `n` rows. Rows leaving the top of the primary screen go into the scrollback when the
     /// region begins at the first row (design §5.6); others are let go.
     pub(crate) fn scroll_up(&mut self, n: usize) {
-        let (top, bottom) = (self.top, self.bottom);
-        let n = n.min(bottom - top + 1);
-        let into_sb = !self.alt_on && top == 0;
+        self.scroll_up_by(n, false);
+    }
+
+    /// SU's scroll: `n` rows at most, as the work budget allows (`budgeted`); LF's is never cut.
+    pub(crate) fn scroll_up_by(&mut self, n: usize, budgeted: bool) {
+        let into_sb = !self.alt_on && self.top == 0;
+        self.region_up(self.top, self.bottom, n, budgeted, into_sb);
+    }
+
+    /// Rows `top..=bottom` up `n`: the rows leaving the top go into the scrollback (`into_sb`) or are let go.
+    fn region_up(&mut self, top: usize, bottom: usize, n: usize, budgeted: bool, into_sb: bool) {
+        let mut n = n.min(bottom - top + 1);
+        if budgeted {
+            n = self.afford_rows(n, top..=bottom);
+        }
         let (cols, damage) = (self.cols, self.damage);
         let blank = self.blank();
-        for _ in 0..n {
-            // the cells written, past which the row is blank already
-            let written = if into_sb {
-                self.push_to_scrollback(0)
-            } else {
-                let idx = self.grid().row(top).extras;
-                self.row_extras.release(idx);
-                cols
-            };
-            if top == 0 && bottom == self.rows - 1 {
-                self.grid_mut()
-                    .rotate_up()
-                    .reset_within(cols, written, blank, damage);
-            } else {
-                for i in top..bottom {
-                    self.grid_mut().swap(i, i + 1);
+        if top == 0 && bottom == self.rows - 1 {
+            for _ in 0..n {
+                if into_sb {
+                    self.push_to_scrollback(0);
+                } else {
+                    let idx = std::mem::take(&mut self.grid_mut().row_mut_keep(0).extras);
+                    self.row_extras.release(idx);
                 }
-                self.grid_mut().row_mut(bottom).reset(cols, blank, damage);
+                self.grid_mut().rotate_up_reset(cols, blank, damage);
+            }
+        } else {
+            for i in top..top + n {
+                if into_sb {
+                    self.push_to_scrollback(i);
+                } else {
+                    let idx = std::mem::take(&mut self.grid_mut().row_mut_keep(i).extras);
+                    self.row_extras.release(idx);
+                }
+            }
+            if into_sb {
+                // their extras moved into the scrollback with them
+                for i in top..top + n {
+                    self.grid_mut().row_mut_keep(i).extras = 0;
+                }
+            }
+            self.grid_mut().rotate_region(top, bottom, n, true);
+            for i in bottom + 1 - n..=bottom {
+                self.grid_mut().reset_row(i, cols, blank, damage);
             }
         }
         if into_sb && bottom == self.rows - 1 {
@@ -432,17 +475,31 @@ impl Core {
     }
 
     pub(crate) fn scroll_down(&mut self, n: usize) {
+        self.scroll_down_by(n, false);
+    }
+
+    /// SD and IL's scroll: `n` rows at most, as the work budget allows (`budgeted`); RI's is never cut.
+    pub(crate) fn scroll_down_by(&mut self, n: usize, budgeted: bool) {
         let (top, bottom) = (self.top, self.bottom);
-        let n = n.min(bottom - top + 1);
+        let mut n = n.min(bottom - top + 1);
+        if budgeted {
+            n = self.afford_rows(n, (top..=bottom).rev());
+        }
         let (cols, damage) = (self.cols, self.damage);
         let blank = self.blank();
-        for _ in 0..n {
-            let idx = self.grid().row(bottom).extras;
+        for i in bottom + 1 - n..=bottom {
+            let idx = std::mem::take(&mut self.grid_mut().row_mut_keep(i).extras);
             self.row_extras.release(idx);
-            for i in (top..bottom).rev() {
-                self.grid_mut().swap(i, i + 1);
+        }
+        if top == 0 && bottom == self.rows - 1 {
+            for _ in 0..n {
+                self.grid_mut().rotate_down_reset(cols, blank, damage);
             }
-            self.grid_mut().row_mut(top).reset(cols, blank, damage);
+        } else {
+            self.grid_mut().rotate_region(top, bottom, n, false);
+            for i in top..top + n {
+                self.grid_mut().reset_row(i, cols, blank, damage);
+            }
         }
         self.touch_rows(top, bottom);
     }
@@ -526,29 +583,47 @@ impl Core {
         if from >= to {
             return;
         }
-        self.clear_pair_at(row, from);
-        self.clear_pair_at(row, to - 1);
         let blank = self.blank();
-        let r = self.grid_mut().row_mut(row);
-        for c in &mut r.cells[from..to] {
-            *c = blank;
+        // the cells from the row's mark on are its fill already: with the same blank they need no writing (0.23.2)
+        let end = if self.grid().fill(row) == blank {
+            to.min(self.grid().occ(row))
+        } else {
+            to
+        };
+        if from < end {
+            self.clear_pair_at(row, from);
+            self.clear_pair_at(row, end - 1);
+            self.grid_mut().row_mut_keep(row).cells[from..end].fill(blank);
         }
         if to_end {
-            r.cells.truncate(cols);
+            self.grid_mut().row_mut_keep(row).cells.truncate(cols);
         }
+        self.grid_mut()
+            .erased(row, from, to, end.saturating_sub(from), blank);
         self.touch(row);
     }
 
     /// A whole row erased is a new row (review m6): its flags (wrap, never-rewrap, Xiu's mark), its first arrival
     /// (§8.4) and its extras (released once) go with its cells.
     fn erase_row(&mut self, row: usize) {
+        self.erase_rows(row, row + 1);
+    }
+
+    /// [`Core::erase_row`] for rows `from..to`, their damage marked once.
+    fn erase_rows(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
         let (cols, damage) = (self.cols, self.damage);
         let blank = self.blank();
-        let r = self.grid_mut().row_mut(row);
-        let idx = std::mem::take(&mut r.extras);
-        r.reset(cols, blank, damage);
-        self.row_extras.release(idx);
-        self.touch(row);
+        for row in from..to {
+            let idx = std::mem::take(&mut self.grid_mut().row_mut_keep(row).extras);
+            self.grid_mut().reset_row(row, cols, blank, damage);
+            if idx != 0 {
+                self.row_extras.release(idx);
+            }
+        }
+        self.touch_rows(from, to - 1);
     }
 
     /// EL 0, 1 and 2.
@@ -557,7 +632,7 @@ impl Core {
         match mode {
             0 => {
                 self.erase_cells(row, col, self.cols);
-                self.grid_mut().row_mut(row).flags &= !WRAPPED;
+                self.grid_mut().set_row_flag(row, WRAPPED, false);
             }
             1 => self.erase_cells(row, 0, col + 1),
             2 => self.erase_row(row),
@@ -566,38 +641,35 @@ impl Core {
         self.cur.pending = false;
     }
 
-    /// ED 0, 1, 2 and 3. ED 2 on the primary screen first moves its rows up to the last that is not blank into the
+    /// ED 0, 1, 2 and 3. ED 2 on the primary screen first moves its rows up to the last that holds output into the
     /// scrollback (so Ctrl+L never loses output); ED 3 empties the scrollback.
+    ///
+    /// A row costs the cells written in it since it was last erased whole (0.23.2, the 0.23.1 verify's question 1
+    /// (a)), never the screen's width: every cell an erase or a keep goes over was paid for by the bytes that wrote
+    /// it, so ED is never cut and spends nothing of the work budget. A row erased with the pen's background and not
+    /// written since holds no output: ED 2 lets it go rather than keeping it.
     pub(crate) fn erase_display(&mut self, mode: u16) {
         let (row, col) = (self.cur.row, self.cur.col);
         match mode {
             0 => {
                 self.erase_line(0);
-                for r in row + 1..self.rows {
-                    self.erase_row(r);
-                }
+                self.erase_rows(row + 1, self.rows);
             }
             1 => {
-                for r in 0..row {
-                    self.erase_row(r);
-                }
+                self.erase_rows(0, row);
                 self.erase_cells(row, 0, col + 1);
             }
             2 => {
                 if !self.alt_on
-                    && let Some(last) = (0..self.rows)
-                        .rev()
-                        .find(|&r| !self.primary.row(r).is_blank())
+                    && let Some(last) = (0..self.rows).rev().find(|&r| self.primary.holds_output(r))
                 {
                     for r in 0..=last {
                         self.push_to_scrollback(r);
                         // its extras moved into the scrollback with it
-                        self.primary.row_mut(r).extras = 0;
+                        self.primary.row_mut_keep(r).extras = 0;
                     }
                 }
-                for r in 0..self.rows {
-                    self.erase_row(r);
-                }
+                self.erase_rows(0, self.rows);
             }
             3 => {
                 self.sb.clear(&mut self.row_extras);
@@ -663,7 +735,7 @@ impl Core {
         }
         let top = self.top;
         self.top = self.cur.row;
-        self.scroll_down(n);
+        self.scroll_down_by(n, true);
         self.top = top;
         self.cur.col = 0;
         self.cur.pending = false;
@@ -675,33 +747,28 @@ impl Core {
         }
         // rows deleted inside the region never go into the scrollback
         let (top, bottom) = (self.cur.row, self.bottom);
-        let n = n.min(bottom - top + 1);
-        let (cols, damage) = (self.cols, self.damage);
-        let blank = self.blank();
-        for _ in 0..n {
-            let idx = self.grid().row(top).extras;
-            self.row_extras.release(idx);
-            for i in top..bottom {
-                self.grid_mut().swap(i, i + 1);
-            }
-            self.grid_mut().row_mut(bottom).reset(cols, blank, damage);
-        }
-        self.touch_rows(top, bottom);
+        self.region_up(top, bottom, n, true, false);
         self.cur.col = 0;
         self.cur.pending = false;
     }
 
-    /// DECALN: the screen filled with E, the region reset, the cursor home.
+    /// DECALN: the screen filled with E, the region reset, the cursor home. The fill costs a screen of cells, taken
+    /// from the work budget REP shares (0.23.2): when it does not cover them the fill is left out and counted, as a
+    /// clamped REP is, so a stream of `ESC # 8` costs what plain text does; the region and the cursor still reset.
     pub(crate) fn alignment(&mut self) {
-        for r in 0..self.rows {
-            let cells = &mut self.grid_mut().row_mut(r).cells;
-            for c in cells.iter_mut() {
-                *c = Cell {
-                    ch: 'E' as u32,
-                    ..Cell::BLANK
-                };
+        let cost = self.rows * self.cols;
+        if cost > self.work_budget {
+            self.counts.work_clamped += 1;
+        } else {
+            self.work_budget -= cost;
+            let e = Cell {
+                ch: 'E' as u32,
+                ..Cell::BLANK
+            };
+            for r in 0..self.rows {
+                self.grid_mut().row_mut(r).cells.fill(e);
+                self.touch(r);
             }
-            self.touch(r);
         }
         self.top = 0;
         self.bottom = self.rows - 1;
@@ -744,7 +811,7 @@ impl Core {
             }
         } else {
             for r in 0..self.rows {
-                let idx = std::mem::take(&mut self.alt.row_mut(r).extras);
+                let idx = std::mem::take(&mut self.alt.row_mut_keep(r).extras);
                 self.row_extras.release(idx);
             }
             if clear {
@@ -760,9 +827,8 @@ impl Core {
         let (cols, damage) = (self.cols, self.damage);
         let blank = self.blank();
         for r in 0..self.rows {
-            let row = self.alt.row_mut(r);
-            let idx = std::mem::take(&mut row.extras);
-            row.reset(cols, blank, damage);
+            let idx = std::mem::take(&mut self.alt.row_mut_keep(r).extras);
+            self.alt.reset_row(r, cols, blank, damage);
             self.row_extras.release(idx);
         }
     }
@@ -793,13 +859,11 @@ impl Core {
         }
         let (cols, damage) = (self.cols, self.damage);
         for r in 0..self.rows {
-            let row = self.primary.row_mut(r);
-            let idx = std::mem::take(&mut row.extras);
-            row.reset(cols, Cell::BLANK, damage);
+            let idx = std::mem::take(&mut self.primary.row_mut_keep(r).extras);
+            self.primary.reset_row(r, cols, Cell::BLANK, damage);
             self.row_extras.release(idx);
-            let row = self.alt.row_mut(r);
-            let idx = std::mem::take(&mut row.extras);
-            row.reset(cols, Cell::BLANK, damage);
+            let idx = std::mem::take(&mut self.alt.row_mut_keep(r).extras);
+            self.alt.reset_row(r, cols, Cell::BLANK, damage);
             self.row_extras.release(idx);
         }
         self.cur = Cursor::default();
