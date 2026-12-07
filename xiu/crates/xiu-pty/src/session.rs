@@ -239,6 +239,11 @@ impl Session {
         self.queue(|o| o.paste(text, bracketed))
     }
 
+    /// Raw bytes from a pty host's stream ([`Outbox::raw`]): queued, or [`Admit::Wait`] until there is room.
+    pub fn input(&self, bytes: &[u8]) -> Admit {
+        self.queue(|o| o.raw(bytes))
+    }
+
     /// A reply from outside the reader (the reader's own go in through [`Feed`]); dropped and counted when full.
     pub fn reply(&self, bytes: Vec<u8>) -> bool {
         self.queue(|o| o.reply(bytes))

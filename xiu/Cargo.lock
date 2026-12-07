@@ -3004,11 +3004,13 @@ dependencies = [
 name = "xiu-pty-host"
 version = "0.23.1"
 dependencies = [
+ "libc",
  "log",
  "parking_lot",
  "windows-sys 0.61.2",
  "xiu-core",
  "xiu-pty",
+ "xiu-stream",
 ]
 
 [[package]]

@@ -2,9 +2,9 @@
 //! pseudo-terminal where the window cannot open one itself (inside WSL now, for a browser later) and speaks Xiu's
 //! stream over its standard input and output, which must be pipes, so a terminal never receives raw frames.
 //!
-//! 0.23.0 brings its hidden C1 modes (§16.2): `--record SCRIPT --out FILE [--conpty inbox|DLL]` and
-//! `--pipe-check [--distro NAME] [--out FILE]`. The stream itself comes with 0.23.2; until then the program refuses
-//! a terminal and ends.
+//! 0.23.0 brought its hidden C1 modes (§16.2): `--record SCRIPT --out FILE [--conpty inbox|DLL]` and
+//! `--pipe-check [--distro NAME] [--out FILE]`. 0.23.2 brings the stream ([`stream`]): with no argument it speaks
+//! `xiu-stream` on its standard input and output, holding one tab's pty, and refuses a terminal.
 
 mod args;
 // the recorder's parts are Windows' in 0.23.0 (ConPTY); they build and are tested everywhere
@@ -12,6 +12,7 @@ mod args;
 mod digest;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod form;
+mod framelog;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pipecheck;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -20,6 +21,11 @@ mod queries;
 mod record;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod script;
+mod signals;
+mod start;
+mod stream;
+#[cfg(test)]
+mod stream_tests;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winlist;
 
@@ -29,7 +35,8 @@ use args::Mode;
 const EXIT_USAGE: i32 = 64;
 /// Its standard input or output is not a pipe.
 const EXIT_NOT_PIPES: i32 = 65;
-/// A mode this build does not have yet (the stream before 0.23.2; the recorder off Windows).
+/// A mode this build does not have (the recorder off Windows).
+#[cfg_attr(windows, allow(dead_code))]
 const EXIT_NOT_YET: i32 = 69;
 
 fn main() {
@@ -71,8 +78,9 @@ fn usage(why: &str) -> i32 {
     EXIT_USAGE
 }
 
-/// The stream's mode: nothing but pipes on both standard handles; the stream itself arrives in 0.23.2. It writes
-/// nothing to its standard error when started by Xiu (an undrained pipe could stall it).
+/// The stream's mode: nothing but pipes on both standard handles, then one tab's stream until its shell ends or
+/// its client goes ([`stream::serve`]). It writes nothing to its standard error once it runs (an undrained pipe could
+/// stall it): its records go out as `log` frames.
 fn stream() -> i32 {
     if !std_handles_are_pipes() {
         eprintln!(
@@ -81,7 +89,30 @@ fn stream() -> i32 {
         );
         return EXIT_NOT_PIPES;
     }
-    EXIT_NOT_YET
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let out = stream::Out::new(Box::new(std::io::stdout()));
+    framelog::FrameLog::install(out.clone());
+    signals::install();
+    let began = std::time::Instant::now();
+    let end = stream::serve(
+        Box::new(std::io::stdin()),
+        out,
+        stream::Ctx {
+            starter: Box::new(start::System {
+                version: version.clone(),
+            }),
+            clock: std::sync::Arc::new(xiu_pty::rules::SystemClock::new()),
+            shutdown: &signals::STOP,
+            version: version.clone(),
+        },
+    );
+    log::info!(
+        "pty.host: {version}, pid {}, ran {} ms, how it ended: {end:?}",
+        std::process::id(),
+        began.elapsed().as_millis()
+    );
+    signals::done();
+    0
 }
 
 #[cfg(windows)]
@@ -136,7 +167,7 @@ fn record(
 #[cfg(not(windows))]
 fn record(_: &std::path::Path, _: &std::path::Path, _: Option<&std::path::Path>) -> i32 {
     log::error!(
-        "--record records ConPTY, which is Windows'; the Unix pty's recordings come with 0.23.2 (C2, C3)"
+        "--record records ConPTY, which is Windows'; the Unix pty's recordings come with C3 (0.23.5)"
     );
     EXIT_NOT_YET
 }

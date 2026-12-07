@@ -1,0 +1,134 @@
+//! The pty host's own profiles, on its own system (design §4.4: "it resolves the profile itself, on its own system,
+//! from its own list"); the client names a profile, never a program or a command line.
+//!
+//! - **Linux** (WSL Ubuntu included): `login`, the account's login shell (§10.1) in a Unix pty, with Xiu's own
+//!   environment (§4.3), in the passwd entry's home or the hello's folder ("New tab here").
+//! - **Windows** (for a browser's terminal later, §13): the profiles of `xiu_pty::resolve` through Windows' own ConPTY,
+//!   each by its full path, with the account's current environment.
+
+use crate::stream::{Started, Starter};
+use xiu_pty::Size;
+
+/// A folder from a hello, used only when it is absolute and is a folder here; otherwise the profile's own.
+fn usable_folder(folder: Option<&str>) -> Option<std::path::PathBuf> {
+    let f = std::path::PathBuf::from(folder?);
+    (f.is_absolute() && f.is_dir()).then_some(f)
+}
+
+/// What still runs besides the idle shell, for `busy`.
+fn busy_of(pty: std::sync::Arc<dyn xiu_pty::Pty>) -> Box<dyn Fn() -> Option<Vec<String>> + Send> {
+    let pid = pty.pid();
+    Box::new(move || xiu_pty::running::besides_shell(pty.running().as_deref(), pid))
+}
+
+#[cfg(target_os = "linux")]
+pub struct System {
+    pub version: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Starter for System {
+    fn profile(&self, name: &str) -> Option<String> {
+        xiu_pty::shell::linux_profile(name).map(String::from)
+    }
+
+    fn start(&self, name: &str, size: Size, folder: Option<&str>) -> Result<Started, String> {
+        use std::os::unix::ffi::OsStrExt;
+        self.profile(name).ok_or("an unknown profile")?;
+        let sh = xiu_pty::shell::login_shell(&xiu_pty::shell::SystemAccount, None);
+        let source: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect();
+        let add = xiu_pty::env::Additions {
+            version: self.version.clone(),
+            socket: None,
+            tab: None,
+        };
+        let start = xiu_pty::linux::Start {
+            program: sh.program.clone(),
+            arg0: sh.arg0,
+            args: Vec::new(),
+            cwd: Some(usable_folder(folder).unwrap_or_else(|| sh.home.clone().into())),
+            env: xiu_pty::env::unix_vars(&source, &add),
+            size,
+        };
+        let spawned = xiu_pty::linux::spawn(&start).map_err(|e| e.to_string())?;
+        Ok(Started {
+            busy: busy_of(spawned.pty().clone()),
+            spawned,
+            program: sh.program,
+            arg_count: 0,
+        })
+    }
+}
+
+#[cfg(windows)]
+pub struct System {
+    pub version: String,
+}
+
+#[cfg(windows)]
+fn display_name(p: xiu_pty::resolve::Profile) -> &'static str {
+    use xiu_pty::resolve::Profile;
+    match p {
+        Profile::WindowsPowerShell => "Windows PowerShell",
+        Profile::Cmd => "Command Prompt",
+        Profile::Pwsh => "PowerShell 7",
+        Profile::Wsl => "WSL",
+        Profile::Ssh => "ssh",
+    }
+}
+
+#[cfg(windows)]
+impl Starter for System {
+    fn profile(&self, name: &str) -> Option<String> {
+        xiu_pty::resolve::Profile::named(name).map(|p| display_name(p).to_string())
+    }
+
+    fn start(&self, name: &str, size: Size, folder: Option<&str>) -> Result<Started, String> {
+        use xiu_pty::windows::{self as conpty, Api, Flags, Start, SystemProbe};
+        let profile = xiu_pty::resolve::Profile::named(name).ok_or("an unknown profile")?;
+        let program =
+            xiu_pty::resolve::program(profile, &SystemProbe).map_err(|e| format!("{name}: {e}"))?;
+        let source =
+            conpty::account_environment().map_err(|e| format!("the account's environment: {e}"))?;
+        let add = xiu_pty::env::Additions {
+            version: self.version.clone(),
+            socket: None,
+            tab: None,
+        };
+        let vars = xiu_pty::env::child_vars(&source, &add);
+        let home = xiu_pty::env::lookup(&vars, "USERPROFILE").map(std::path::PathBuf::from);
+        let start = Start {
+            program: program.clone(),
+            args: Vec::new(),
+            cwd: usable_folder(folder).or(home),
+            env: xiu_pty::env::windows_block(&vars),
+            size,
+            flags: Flags::tab(),
+        };
+        let spawned = conpty::spawn(&Api::inbox(), &start).map_err(|e| format!("{name}: {e}"))?;
+        Ok(Started {
+            busy: busy_of(spawned.pty().clone()),
+            spawned,
+            program,
+            arg_count: 0,
+        })
+    }
+}
+
+/// Elsewhere (no pty layer yet): no profile at all.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub struct System {
+    pub version: String,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Starter for System {
+    fn profile(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn start(&self, _: &str, _: Size, _: Option<&str>) -> Result<Started, String> {
+        Err("no pty on this system".into())
+    }
+}

@@ -76,6 +76,37 @@ pub struct Spawned {
 }
 
 impl Spawned {
+    /// A child's ends and its pty, as a pty layer makes them (or a stand-in, in another crate's tests).
+    pub fn new(
+        reader: Box<dyn std::io::Read + Send>,
+        writer: Box<dyn std::io::Write + Send>,
+        pty: std::sync::Arc<dyn Pty>,
+    ) -> Spawned {
+        Spawned {
+            reader,
+            writer,
+            pty,
+        }
+    }
+
+    /// Its parts, to wrap one (a pty host puts its reader behind the stream's window) and make it again with
+    /// [`Spawned::new`].
+    #[allow(clippy::type_complexity)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Box<dyn std::io::Read + Send>,
+        Box<dyn std::io::Write + Send>,
+        std::sync::Arc<dyn Pty>,
+    ) {
+        (self.reader, self.writer, self.pty)
+    }
+
+    /// The pty, for what the session does not carry (a Unix pty's foreground group).
+    pub fn pty(&self) -> &std::sync::Arc<dyn Pty> {
+        &self.pty
+    }
+
     /// The child's process id.
     pub fn pid(&self) -> u32 {
         self.pty.pid()
@@ -116,6 +147,10 @@ mod log_pin {
             include_str!("../../xiu-pty-host/src/form.rs"),
         ),
         (
+            "host framelog.rs",
+            include_str!("../../xiu-pty-host/src/framelog.rs"),
+        ),
+        (
             "host main.rs",
             include_str!("../../xiu-pty-host/src/main.rs"),
         ),
@@ -134,6 +169,18 @@ mod log_pin {
         (
             "host script.rs",
             include_str!("../../xiu-pty-host/src/script.rs"),
+        ),
+        (
+            "host signals.rs",
+            include_str!("../../xiu-pty-host/src/signals.rs"),
+        ),
+        (
+            "host start.rs",
+            include_str!("../../xiu-pty-host/src/start.rs"),
+        ),
+        (
+            "host stream.rs",
+            include_str!("../../xiu-pty-host/src/stream.rs"),
         ),
         (
             "host winlist.rs",

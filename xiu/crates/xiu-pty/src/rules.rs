@@ -136,6 +136,20 @@ impl Outbox {
         Admit::Queued
     }
 
+    /// Raw bytes for the pty (a pty host's input from its stream: keys, pastes and replies the client already put in
+    /// order): queued when they fit or when the queue is empty, else they wait for room; never dropped, so the host
+    /// stops reading its stream instead. Ctrl+C's rule 5 leaves them as they are (the client applies it).
+    pub fn raw(&mut self, bytes: &[u8]) -> Admit {
+        if self.stopped {
+            return Admit::Dropped;
+        }
+        if self.input_bytes != 0 && self.input_bytes + bytes.len() > INPUT_CAP {
+            return Admit::Wait;
+        }
+        self.push_input(bytes.to_vec(), None);
+        Admit::Queued
+    }
+
     /// A paste: refused over the cap; queued when it fits, or when the queue is empty (so a paste at the cap is never
     /// kept waiting by its own brackets); else it waits for room.
     pub fn paste(&mut self, text: &[u8], bracketed: bool) -> Admit {
@@ -449,6 +463,20 @@ mod tests {
             all, want,
             "the reply comes after the whole paste, before the next item"
         );
+    }
+
+    #[test]
+    fn raw_input_waits_for_room_and_is_never_dropped() {
+        let mut out = Outbox::new();
+        assert_eq!(out.raw(&vec![b'a'; INPUT_CAP]), Admit::Queued);
+        assert_eq!(out.raw(b"b"), Admit::Wait);
+        drain(&mut out);
+        assert_eq!(out.raw(b"b"), Admit::Queued);
+        // larger than the queue, into an empty one: taken whole
+        let mut out = Outbox::new();
+        assert_eq!(out.raw(&vec![b'c'; INPUT_CAP + 1]), Admit::Queued);
+        out.stop();
+        assert_eq!(out.raw(b"d"), Admit::Dropped);
     }
 
     #[test]
