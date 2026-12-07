@@ -862,11 +862,13 @@ fn a_close_reads_what_still_runs_once_a_look() {
         "the close read the list again on a frozen clock"
     );
     r.clock.advance(LOOK_EVERY);
+    // the answer goes before its turn's look: a second query orders the test after that look
+    r.round_trip();
     r.round_trip();
     assert_eq!(
         r.pty.looks.load(Ordering::SeqCst) - before,
-        8,
-        "one look more once the clock moved, and the query's"
+        9,
+        "one look more once the clock moved, and the two queries'"
     );
     r.pty.running.lock().clear();
     r.clock.advance(LOOK_EVERY);
