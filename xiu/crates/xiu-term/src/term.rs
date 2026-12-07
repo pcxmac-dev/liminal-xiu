@@ -18,7 +18,8 @@ pub const REPLIES_MAX: usize = 64 << 10;
 /// The window's event queue's cap, in events and in bytes (review M8).
 pub const EVENTS_MAX: usize = 256;
 pub const EVENTS_BYTES_MAX: usize = 1 << 20;
-/// REP's work budget (review M3): the cells it may write for each byte read, beside one screen per read.
+/// REP's work budget (review M3): the cells it may write for each byte read. What a read leaves unspent is carried
+/// to the next, at most one screen of it (the verify's question 3 (a)), so small reads earn no more than large ones.
 pub const REP_CELLS_PER_BYTE: usize = 16;
 /// The title stack's depth (CSI 22 and 23 t).
 pub const TITLE_STACK_MAX: usize = 10;
@@ -399,7 +400,8 @@ pub struct Core {
     pub(crate) row_extras: RowExtras,
     pub(crate) cluster_gate: ScanGate,
     pub(crate) link_gate: ScanGate,
-    /// The cells REP may still write in this `advance` (review M3).
+    /// The cells REP may still write (review M3): earned by the bytes read, at most one screen carried from one
+    /// `advance` to the next (question 3 (a)); a new tab starts with one screen.
     pub(crate) rep_budget: usize,
     pub(crate) damage: u32,
     /// The generation at which every row of the screen last changed at once (a scroll, a switch of screens).
@@ -475,7 +477,7 @@ impl Core {
             row_extras: RowExtras::default(),
             cluster_gate: ScanGate::new(),
             link_gate: ScanGate::new(),
-            rep_budget: 0,
+            rep_budget: cols * rows,
             damage: 1,
             screen_damage: 1,
             now: 0,
@@ -552,14 +554,15 @@ impl Core {
         }
     }
 
-    /// What `n` bytes of input pay for: credit towards a scan of a full table (review M2), and REP's cells for this
-    /// read, [`REP_CELLS_PER_BYTE`] a byte plus one screen (review M3).
+    /// What `n` bytes of input pay for: credit towards a scan of a full table (review M2), and REP's cells,
+    /// [`REP_CELLS_PER_BYTE`] a byte (review M3) on top of what the reads before left, at most one screen of it
+    /// (question 3 (a)): a stream of `x CSI 65535 b` in reads of one sequence each earns what it does in one read.
     fn budget_input(&mut self, n: usize) {
         self.cluster_gate.feed(n);
         self.link_gate.feed(n);
         self.rep_budget = self
-            .rows
-            .saturating_mul(self.cols)
+            .rep_budget
+            .min(self.rows.saturating_mul(self.cols))
             .saturating_add(n.saturating_mul(REP_CELLS_PER_BYTE));
     }
 

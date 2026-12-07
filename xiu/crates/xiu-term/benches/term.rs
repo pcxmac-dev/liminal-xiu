@@ -190,6 +190,24 @@ fn main() {
         "1 MiB of CSI H x CSI 65535 b: {:6.1} ms     (64 KiB reads; review M3: <= 100)",
         ms(start)
     );
+    // question 3 (a): the budget carried across reads, so reads of one sequence each cost what one read does
+    for unit in ["x\x1b[65535b", "\x1b[Hx\x1b[65535b"] {
+        let rep = repeat_to(unit, 1 << 20);
+        let start = Instant::now();
+        let mut t = term();
+        for chunk in rep.chunks(unit.len()) {
+            t.advance(chunk);
+        }
+        println!(
+            "1 MiB of {:<16} {:6.1} ms     (reads of one sequence; question 3 (a))",
+            if unit.starts_with('x') {
+                "x CSI 65535 b:"
+            } else {
+                "CSI H x CSI 65535 b:"
+            },
+            ms(start)
+        );
+    }
     // review M2: a cluster table full of live clusters, then marks that each need a new one
     let mut t = term();
     t.advance(

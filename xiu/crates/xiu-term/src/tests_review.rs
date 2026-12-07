@@ -242,7 +242,7 @@ fn m3_rep_has_a_work_budget_per_read() {
         "the budget is spent: the last REP wrote nothing"
     );
     assert!(t.counts().rep_clamped >= 200);
-    // a new read brings a new budget: the same REP writes in full
+    // a new read earns 16 cells a byte: the same REP writes in full
     feed(&mut t, "\x1b[2J\x1b[Hy\x1b[5b");
     assert_eq!(line(&t, 0), "yyyyyy");
     // a program's REP to fill lines is never clamped: 24 lines of 79 repeats in one read
@@ -251,6 +251,50 @@ fn m3_rep_has_a_work_budget_per_read() {
     feed(&mut t, &fill);
     assert_eq!(t.counts().rep_clamped, 0);
     assert!((0..24).all(|r| line(&t, r) == "-".repeat(80)));
+}
+
+/// Question 3 (a): what a read leaves of the budget is carried to the next, so small reads earn what one large read
+/// does: 200 sequences of `x CSI 65535 b`, read one sequence, one byte or three bytes at a time, write at most the
+/// first screen plus 16 cells a byte (and each `x`), and REP keeps writing at that rate.
+#[test]
+fn m3_rep_budget_is_carried_across_small_reads() {
+    let unit = "x\x1b[65535b";
+    let reads = 200;
+    let stream = unit.repeat(reads);
+    for size in [unit.len(), 1, 3] {
+        let mut t = term(80, 24);
+        for chunk in stream.as_bytes().chunks(size) {
+            t.advance(chunk);
+        }
+        let scrolled = t.line_of(0, 0) as usize;
+        let earned = 80 * 24 + reads * (16 * unit.len() + 1);
+        assert!(
+            scrolled * 80 <= earned,
+            "reads of {size}: {scrolled} rows scrolled, {earned} cells earned"
+        );
+        assert!(
+            scrolled * 80 + 2 * 80 * 24 >= earned,
+            "reads of {size}: REP still writes 16 cells a byte ({scrolled} rows scrolled)"
+        );
+        assert!(t.counts().rep_clamped >= reads as u64 - 1);
+    }
+}
+
+/// Question 3 (a): at most one screen is carried. 10,000 bytes that write nothing earn 160,000 cells, but the next
+/// read's REP from the top-left corner gets one screen plus its own 16 cells a byte: it fills the screen and three
+/// more rows, not the two screens §5.2's clamp alone would let it.
+#[test]
+fn m3_rep_budget_banks_at_most_one_screen() {
+    let mut t = term(80, 24);
+    feed(&mut t, &"\r".repeat(10_000));
+    feed(&mut t, "\x1b[Hx\x1b[65535b");
+    // 1 + (80 * 24 + 13 * 16) cells from (0, 0): the screen, then 209 cells over three new rows
+    assert_eq!(t.line_of(0, 0), 3);
+    assert_eq!(t.counts().rep_clamped, 1);
+    // a new tab starts with one screen banked: the same read alone does the same
+    let mut t = term(80, 24);
+    feed(&mut t, "\x1b[Hx\x1b[65535b");
+    assert_eq!(t.line_of(0, 0), 3);
 }
 
 // ---- M4: the scrollback's cap counts link addresses ----

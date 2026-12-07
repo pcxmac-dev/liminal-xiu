@@ -279,8 +279,9 @@ impl Core {
     }
 
     /// REP: the last printed character again, clamped to the cells left before the region's end plus at most one
-    /// screen of scrolled rows (design §5.2), and to the read's work budget (review M3): 16 cells a byte read plus
-    /// one screen, so a stream of `CSI 65535 b` costs what plain text does. Either clamp is counted.
+    /// screen of scrolled rows (design §5.2), and to the work budget (review M3): 16 cells a byte read, with at most
+    /// one screen carried between reads (question 3 (a)), so a stream of `CSI 65535 b` costs what plain text does
+    /// however it is cut into reads. Either clamp is counted.
     pub(crate) fn repeat(&mut self, n: usize) {
         let Some(c) = self.last_char else { return };
         let left =
