@@ -420,8 +420,16 @@ fn write_loop(s: &Shared, pty: &dyn Pty) {
                 .is_ok(),
         };
         if !ok {
-            (s.notify)(Event::WriteFailed);
-            s.outbox.lock().stop();
+            // a write the close itself broke (a Unix pty's wake) is no failure to tell
+            let closing = {
+                let mut outbox = s.outbox.lock();
+                let closing = outbox.is_stopped();
+                outbox.stop();
+                closing
+            };
+            if !closing {
+                (s.notify)(Event::WriteFailed);
+            }
             break;
         }
     }
@@ -430,7 +438,7 @@ fn write_loop(s: &Shared, pty: &dyn Pty) {
 }
 
 fn close_when_open(s: &Shared, pty: &dyn Pty) {
-    {
+    if pty.close_gated() {
         let mut gate = s.gate.lock();
         while !gate.open(s.clock.now()) {
             // a real wait, at most 50 ms at a time, so a clock that is not the system's is read again

@@ -2993,8 +2993,10 @@ dependencies = [
 name = "xiu-pty"
 version = "0.23.1"
 dependencies = [
+ "libc",
  "log",
  "parking_lot",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 

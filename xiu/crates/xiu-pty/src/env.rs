@@ -127,6 +127,53 @@ pub fn windows_block(vars: &[(Wide, Wide)]) -> Vec<u16> {
     block
 }
 
+/// A Unix variable's name or value: its bytes, kept exactly (a value need not be UTF-8).
+pub type Bytes = Vec<u8>;
+
+/// Whether any of the locale's variables names a locale (set and not empty).
+fn has_locale(vars: &[(Bytes, Bytes)]) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .any(|n| vars.iter().any(|(k, v)| k == n.as_bytes() && !v.is_empty()))
+}
+
+/// The child's variables on Linux (design §4.3): Xiu's own environment (`source`; a login shell reads its profile
+/// files again anyway) without [`REMOVED`], then Xiu's own values, each name once (case matters on Unix: a later one
+/// replaces an earlier of the same name), then `LANG=C.UTF-8` only when none of `LC_ALL`, `LC_CTYPE` and `LANG` names
+/// a locale, since Xiu speaks UTF-8 only. Names that are empty or hold `=` or a NUL, and values holding a NUL, are
+/// dropped (no `execve` can carry them). The order of `source` is kept.
+pub fn unix_vars(source: &[(Bytes, Bytes)], add: &Additions) -> Vec<(Bytes, Bytes)> {
+    let mut vars: Vec<(Bytes, Bytes)> = Vec::new();
+    fn put(vars: &mut Vec<(Bytes, Bytes)>, name: &[u8], value: &[u8]) {
+        if name.is_empty() || name.contains(&b'=') || name.contains(&0) || value.contains(&0) {
+            return;
+        }
+        match vars.iter_mut().find(|(n, _)| n == name) {
+            Some(slot) => slot.1 = value.to_vec(),
+            None => vars.push((name.to_vec(), value.to_vec())),
+        }
+    }
+    for (name, value) in source {
+        if !is_removed(&String::from_utf8_lossy(name)) {
+            put(&mut vars, name, value);
+        }
+    }
+    put(&mut vars, b"TERM", b"xterm-256color");
+    put(&mut vars, b"COLORTERM", b"truecolor");
+    put(&mut vars, b"TERM_PROGRAM", b"liminal-xiu");
+    put(&mut vars, b"TERM_PROGRAM_VERSION", add.version.as_bytes());
+    if let Some(socket) = &add.socket {
+        put(&mut vars, b"XIU_SOCKET", socket.as_bytes());
+    }
+    if let Some(tab) = &add.tab {
+        put(&mut vars, b"XIU_TAB", tab.as_bytes());
+    }
+    if !has_locale(&vars) {
+        put(&mut vars, b"LANG", b"C.UTF-8");
+    }
+    vars
+}
+
 /// Reads a block as `CreateEnvironmentBlock` returns it (the same form) back into pairs, unit for unit. Strings
 /// without `=` past their first unit are skipped.
 pub fn parse_windows_block(block: &[u16]) -> Vec<(Wide, Wide)> {
@@ -187,6 +234,65 @@ mod tests {
             socket: None,
             tab: None,
         }
+    }
+
+    fn unix(list: &[(&str, &str)]) -> Vec<(Bytes, Bytes)> {
+        list.iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    fn get<'a>(vars: &'a [(Bytes, Bytes)], name: &str) -> Option<&'a [u8]> {
+        vars.iter()
+            .find(|(k, _)| k == name.as_bytes())
+            .map(|(_, v)| v.as_slice())
+    }
+
+    #[test]
+    fn linux_children_get_xius_own_environment_without_other_terminals_marks() {
+        let mut src = unix(&[
+            ("PATH", "/usr/bin"),
+            ("TERM", "dumb"),
+            ("TMUX", "/tmp/t"),
+            ("KITTY_WINDOW_ID", "3"),
+            ("XIU_SOCKET", "/run/outer"),
+            ("COLUMNS", "80"),
+            ("LC_ALL", "de_DE.UTF-8"),
+        ]);
+        src.push((b"RAW".to_vec(), vec![0xff, 0xfe]));
+        let vars = unix_vars(&src, &add());
+        assert_eq!(get(&vars, "PATH"), Some(&b"/usr/bin"[..]));
+        assert_eq!(get(&vars, "TERM"), Some(&b"xterm-256color"[..]));
+        assert_eq!(get(&vars, "COLORTERM"), Some(&b"truecolor"[..]));
+        assert_eq!(get(&vars, "TERM_PROGRAM"), Some(&b"liminal-xiu"[..]));
+        for gone in ["TMUX", "KITTY_WINDOW_ID", "XIU_SOCKET", "COLUMNS"] {
+            assert_eq!(get(&vars, gone), None, "{gone}");
+        }
+        // a value that is not UTF-8 reaches the child unchanged
+        assert_eq!(get(&vars, "RAW"), Some(&[0xff, 0xfe][..]));
+        // a locale is set: no LANG added
+        assert_eq!(get(&vars, "LANG"), None);
+        assert_eq!(vars.iter().filter(|(k, _)| k == b"TERM").count(), 1);
+    }
+
+    #[test]
+    fn lang_is_c_utf8_only_when_no_locale_is_named() {
+        let vars = unix_vars(&unix(&[("PATH", "/bin")]), &add());
+        assert_eq!(get(&vars, "LANG"), Some(&b"C.UTF-8"[..]));
+        for set in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            let vars = unix_vars(&unix(&[(set, "en_US.UTF-8")]), &add());
+            assert_eq!(get(&vars, "LANG").is_some(), set == "LANG", "{set}");
+        }
+        // an empty one names no locale
+        let vars = unix_vars(&unix(&[("LC_ALL", "")]), &add());
+        assert_eq!(get(&vars, "LANG"), Some(&b"C.UTF-8"[..]));
+        // names Unix cannot carry are dropped; case matters
+        let vars = unix_vars(&unix(&[("A=B", "x"), ("", "y"), ("term", "z")]), &add());
+        assert_eq!(get(&vars, "term"), Some(&b"z"[..]));
+        assert!(
+            vars.iter()
+                .all(|(k, _)| !k.is_empty() && !k.contains(&b'='))
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "xiu-pty"
-description = "Liminal Xiu's pseudo-terminals: ConPTY on Windows (0.23.0), a tab's threads and their rules"
+description = "Liminal Xiu's pseudo-terminals: ConPTY on Windows (0.23.0), the Unix pty (0.23.2), a tab's threads, its life and its close"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,6 +31,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
+
+# the Unix pty (design §4.2, §20 pick 1): rustix 1.1 (already in the lock through wgpu and winit; naming 1.1 keeps a
+# third copy out) with pty, termios, process and event; libc for the passwd entry, the wait and the pre-exec steps
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["pty", "termios", "process", "event", "fs"] }
 
 [features]
 # the C1 recorder's close without rule 6's gate (liminal-xiu-pty's hidden mode only; never a tab's)

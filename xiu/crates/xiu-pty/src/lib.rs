@@ -1,4 +1,5 @@
-//! Liminal Xiu's pseudo-terminals (O7·T10, design §3 and §4). 0.23.0 brings the Windows half, the ConPTY spike:
+//! Liminal Xiu's pseudo-terminals (O7·T10, design §3 and §4). 0.23.0 brought the Windows half, the ConPTY spike;
+//! 0.23.2 the Unix half and the rest:
 //!
 //! - [`Pty`]: what a tab holds of its pty: resize, the child's identity, what still runs, the wait for its exit, a
 //!   graceful close and a forced end that only you can order. A fake stands in for it in the tests;
@@ -8,20 +9,31 @@
 //!   profile's program by its full path (§4.1, step 1), [`status`]: how a child's end is said, [`running`]: "what
 //!   still runs" read from a process list, [`size`]: the console's size and its clamp;
 //! - `windows` (Windows only): ConPTY (inbox, or Microsoft's `conpty.dll` loaded by its full path), the pipes, the
-//!   job object per tab, the environment from the account, the program's folder and `SetDefaultDllDirectories`.
+//!   job object per tab, the environment from the account, the program's folder and `SetDefaultDllDirectories`;
+//! - `linux` (Linux only, WSL included; 0.23.2): the Unix pty on rustix 1.1 (`IUTF8`, the size with its pixels,
+//!   the reader's and writer's wake), [`preexec`]: the child's steps between fork and exec, [`procs`]: what still
+//!   runs, from `/proc`, [`shell`]: the account's login shell (§10.1), and `env::unix_vars` (§4.3);
+//! - [`lifecycle`]: a session's states (§4.6) and [`close`]: a tab's close and its questions (§14), both on the
+//!   caller's clock.
 //!
-//! The Unix pty (rustix 1.1) and the sessions' states come with 0.23.2. Nothing here logs what a program writes,
-//! what you type, a title or a program's arguments (§15).
+//! Nothing here logs what a program writes, what you type, a title or a program's arguments (§15).
 
+pub mod close;
 pub mod cmdline;
 pub mod env;
+pub mod lifecycle;
+pub mod preexec;
+pub mod procs;
 pub mod resolve;
 pub mod rules;
 pub mod running;
 pub mod session;
+pub mod shell;
 pub mod size;
 pub mod status;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
 pub mod windows;
 
@@ -45,8 +57,14 @@ pub trait Pty: Send + Sync {
     /// The processes of this tab (the job's on Windows), or `None` when they cannot be told: no job, or the job
     /// could not be read. Unknown is never "nothing runs" (§14 asks before closing such a tab).
     fn running(&self) -> Option<Vec<Proc>>;
-    /// Ends every process of the tab (`TerminateJobObject`). Only ever at your order, never by Xiu itself (§14).
+    /// Ends every process of the tab (`TerminateJobObject`, or SIGKILL to the session's processes). Only ever at your
+    /// order, never by Xiu itself (§14).
     fn end_forcibly(&self) -> std::io::Result<()>;
+    /// Whether the close waits for rule 6's gate (output, or [`rules::CLOSE_AFTER`]): ConPTY's, whose console host
+    /// must not be closed while its child starts. A Unix pty's close is the hang-up at once.
+    fn close_gated(&self) -> bool {
+        true
+    }
 }
 
 /// A child started in a pty: its output to read, its input to write, and the pty itself, which only the session's
@@ -70,12 +88,18 @@ impl Spawned {
 #[cfg(test)]
 mod log_pin {
     const SOURCES: &[(&str, &str)] = &[
+        ("close.rs", include_str!("close.rs")),
         ("cmdline.rs", include_str!("cmdline.rs")),
         ("env.rs", include_str!("env.rs")),
+        ("lifecycle.rs", include_str!("lifecycle.rs")),
+        ("linux.rs", include_str!("linux.rs")),
+        ("preexec.rs", include_str!("preexec.rs")),
+        ("procs.rs", include_str!("procs.rs")),
         ("resolve.rs", include_str!("resolve.rs")),
         ("rules.rs", include_str!("rules.rs")),
         ("running.rs", include_str!("running.rs")),
         ("session.rs", include_str!("session.rs")),
+        ("shell.rs", include_str!("shell.rs")),
         ("size.rs", include_str!("size.rs")),
         ("status.rs", include_str!("status.rs")),
         ("windows.rs", include_str!("windows.rs")),
