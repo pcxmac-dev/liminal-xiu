@@ -77,10 +77,11 @@ jobs:
           wasm-bindgen --version
       - run: cargo clippy -p xiu-core -p xiu-scheme -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
-      # the emulator builds for wasm32 too (0.23.1, design §3.1 and §16.1), though the page does not use it yet
-      - run: cargo clippy -p xiu-term --target wasm32-unknown-unknown --locked -- -D warnings
+      # the emulator (0.23.1) and the stream (0.23.2) build for wasm32 too (design §3.1 and §16.1), though the page does
+      # not use them yet
+      - run: cargo clippy -p xiu-term -p xiu-stream --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
-      - run: cargo build -p xiu-term --target wasm32-unknown-unknown --locked
+      - run: cargo build -p xiu-term -p xiu-stream --target wasm32-unknown-unknown --locked
         working-directory: xiu
       - run: python xiu/build_web.py
       # each check its own command under set -e (a `test` inside an && list that is not the last command fails nothing)

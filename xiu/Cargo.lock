@@ -3034,6 +3034,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-stream"
+version = "0.23.1"
+
+[[package]]
 name = "xiu-term"
 version = "0.23.1"
 dependencies = [

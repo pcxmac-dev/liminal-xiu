@@ -1,0 +1,12 @@
+[package]
+name = "xiu-stream"
+description = "Liminal Xiu's stream between a window (or a page) and its pty host: frames, messages, flow control; no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Built natively and for wasm32-unknown-unknown (design §3.1): nothing here may need a thread, a file or a clock. It
+# has no dependency at all: the times its deadlines read are the caller's.
+[dependencies]

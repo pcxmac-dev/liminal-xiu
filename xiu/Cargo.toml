@@ -10,6 +10,8 @@ members = [
     "crates/xiu-pty-host",
     # the emulator (0.23.1, design §19 step 1): no I/O and no threads, natively and for wasm32
     "crates/xiu-term",
+    # the stream between a window and its pty host (0.23.2, design §19 step 2): no I/O, natively and for wasm32
+    "crates/xiu-stream",
 ]
 
 [workspace.package]
@@ -25,6 +27,7 @@ xiu-core = { path = "crates/xiu-core" }
 xiu-render = { path = "crates/xiu-render" }
 xiu-scheme = { path = "crates/xiu-scheme" }
 xiu-pty = { path = "crates/xiu-pty" }
+xiu-stream = { path = "crates/xiu-stream" }
 # The background schemes compiled in (0.22.5): plugin-xiu-demos at a commit of its own, 0.3.0 since 0.22.8 (`ball` first,
 # the default, then `mystify`; xiu-app's src/schemes.rs adds them to the registry). It implements crates/xiu-scheme as
 # liminal-xiu has it: the [patch] below.
