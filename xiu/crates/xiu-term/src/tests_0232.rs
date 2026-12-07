@@ -76,6 +76,16 @@ fn rows_erased_with_a_background_cost_nothing_the_second_time_and_are_not_kept()
     // written text is kept, its row's background cells around it are not counted as output
     feed(&mut t, "\x1b[5;10Hkept\x1b[2J");
     assert_eq!(t.scrollback_lines().last().map(|l| l.trim()), Some("kept"));
+    // cells a program wrote, then erased with a background, are erased blanks: the row holds no output any more
+    feed(&mut t, "\x1b[0m\x1b[2J");
+    let kept = t.scrollback().len();
+    feed(&mut t, "\x1b[3;1Habc\x1b[44m\x1b[1K\x1b[0m\x1b[2J");
+    assert_eq!(
+        t.scrollback().len(),
+        kept,
+        "a row of erased blanks with a background was kept"
+    );
+    feed(&mut t, "\x1b[41m\x1b[2J");
     // and the screen holds the background everywhere
     assert!((0..67).all(|r| {
         t.row_cells(r)
@@ -167,6 +177,10 @@ fn a_flood_of_su_and_sd_moves_what_its_bytes_pay_for_and_lf_is_never_cut() {
     let paid = (80 * 24 + flood.len() * 16) as u64 / 16 + 1000;
     assert!(pushed <= paid, "{pushed} rows pushed, {paid} paid for");
     assert!(t.counts().work_clamped > 0);
+    // SD's flood is cut the same way (its rows leave at the bottom and go nowhere, so only the count shows it)
+    let mut t = term(80, 24);
+    feed(&mut t, &"\x1b[65535T".repeat(1000));
+    assert!(t.counts().work_clamped > 0, "SD's flood was never cut");
     let mut t = term(80, 24);
     let lfs = "\n".repeat(10_000);
     feed(&mut t, &lfs);
