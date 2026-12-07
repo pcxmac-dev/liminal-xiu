@@ -26,6 +26,10 @@ pub struct Row {
     /// it); kept in the row's padding so printing touches one cache line. Meaningless outside a grid, and not part
     /// of a row's equality.
     pub(crate) occ: u32,
+    /// The grid erased the row to another blank and has not written its cells yet (0.23.2, review M3): every cell is
+    /// that blank as far as anyone reading through the grid can tell; the cells are written at the row's next read
+    /// or write, or at the end of the read that erased it. Kept in the padding too.
+    pub(crate) stale: bool,
 }
 
 impl PartialEq for Row {
@@ -47,6 +51,7 @@ impl Row {
             time: 0,
             extras: 0,
             occ: 0,
+            stale: false,
         }
     }
 
@@ -140,11 +145,24 @@ impl Row {
 /// already erased cost almost nothing. The mark only ever falls through the grid's own erasing calls, which know
 /// the cells they blank; anything that takes a row through [`Grid::row_mut`] marks it written to its end, so a path
 /// that forgets the mark is slower, never wrong.
+///
+/// Erasing a whole row to another blank than its fill (a background that changed between erases, review M3) is
+/// deferred: the row is marked stale with the blank it wants, and its cells are written once, at its next read or
+/// write through the grid or at the end of the read ([`Grid::settle`]). A burst of erases between two reads then costs
+/// one write a row, not one an erase. Between reads (where the window copies the screen) no row is stale.
 #[derive(Clone, Debug)]
 pub struct Grid {
     rows: Vec<Row>,
     /// Per physical row: the erased cell it was last erased with whole.
     fill: Vec<Cell>,
+    /// Per physical row: the blank a stale row wants.
+    want: Vec<Cell>,
+    /// Whether any row may be stale.
+    any_stale: bool,
+    /// Every row is new: its cells [`Cell::BLANK`], nothing written, no flags, time or extras (a new grid, or RIS
+    /// done). RIS then has nothing to reset (review M3); printing's own path is not taken until a general write
+    /// clears it, so printing never pays for it.
+    pristine: bool,
     start: usize,
     cols: usize,
     /// The cells the grid's erasing and scanning calls went over, for the tests that pin their cost.
@@ -153,6 +171,9 @@ pub struct Grid {
     /// The rows a region's rotation moved, for the tests that pin its cost.
     #[cfg(test)]
     pub(crate) moves: std::cell::Cell<u64>,
+    /// The rows RIS reset, for the test that pins its cost.
+    #[cfg(test)]
+    pub(crate) resets: std::cell::Cell<u64>,
 }
 
 impl Grid {
@@ -160,12 +181,17 @@ impl Grid {
         Grid {
             rows: (0..rows).map(|_| Row::new(cols)).collect(),
             fill: vec![Cell::BLANK; rows],
+            want: vec![Cell::BLANK; rows],
+            any_stale: false,
+            pristine: true,
             start: 0,
             cols,
             #[cfg(test)]
             work: std::cell::Cell::new(0),
             #[cfg(test)]
             moves: std::cell::Cell::new(0),
+            #[cfg(test)]
+            resets: std::cell::Cell::new(0),
         }
     }
 
@@ -197,16 +223,98 @@ impl Grid {
         }
     }
 
+    /// A row's cells as they are: outside a read no row is stale; inside one, the grid's own calls read a stale row
+    /// through [`Grid::cell`], [`Grid::exact_len`] and the rest, or settle it first.
     #[inline]
     pub fn row(&self, i: usize) -> &Row {
+        let r = &self.rows[self.phys(i)];
+        debug_assert!(!r.stale, "a stale row read whole");
+        r
+    }
+
+    /// Cell `col` of row `i` as anyone reading the screen sees it (a stale row's wanted blank).
+    #[inline]
+    pub fn cell(&self, i: usize, col: usize) -> Cell {
+        let p = self.phys(i);
+        let r = &self.rows[p];
+        if r.stale { self.want[p] } else { r.cells[col] }
+    }
+
+    /// Writes a stale row's cells: the blank it wants, over the cells it may have written (its fill is that blank
+    /// already) or over all of them.
+    #[inline]
+    fn settle_phys(&mut self, p: usize) {
+        let r = &mut self.rows[p];
+        if !r.stale {
+            return;
+        }
+        let blank = self.want[p];
+        if blank == self.fill[p] {
+            let n = (r.occ as usize).min(r.cells.len());
+            r.cells[..n].fill(blank);
+            #[cfg(test)]
+            self.work.set(self.work.get() + n as u64);
+        } else {
+            r.cells.fill(blank);
+            self.fill[p] = blank;
+            #[cfg(test)]
+            self.work.set(self.work.get() + r.cells.len() as u64);
+        }
+        r.occ = 0;
+        r.stale = false;
+    }
+
+    /// Every stale row written (the end of a read: the window copies the screen next).
+    pub fn settle(&mut self) {
+        if !self.any_stale {
+            return;
+        }
+        for p in 0..self.rows.len() {
+            self.settle_phys(p);
+        }
+        self.any_stale = false;
+    }
+
+    /// Row `i` written, when stale.
+    pub fn settle_row(&mut self, i: usize) {
+        let p = self.phys(i);
+        self.settle_phys(p);
+    }
+
+    /// Row `i` as held, stale or not: only its metadata, and its cells up to what [`Grid::exact_len`] found, may be
+    /// read (pushing a blank stale row into the scrollback reads none of its cells).
+    pub fn row_held(&self, i: usize) -> &Row {
         &self.rows[self.phys(i)]
+    }
+
+    /// Row `i`'s flags.
+    pub fn row_flags(&self, i: usize) -> u8 {
+        self.rows[self.phys(i)].flags
+    }
+
+    /// Whether row `i` is stale (its cells not yet its blank).
+    pub fn is_stale(&self, i: usize) -> bool {
+        self.rows[self.phys(i)].stale
     }
 
     /// A row to change anywhere: it is marked written to its end.
     #[inline]
     pub fn row_mut(&mut self, i: usize) -> &mut Row {
+        self.pristine = false;
+        let p = self.phys(i);
+        self.settle_phys(p);
+        let r = &mut self.rows[p];
+        r.occ = r.cells.len() as u32;
+        r
+    }
+
+    /// A row whose every cell the caller writes (DECALN): a stale row is not written first.
+    #[inline]
+    pub fn row_mut_whole(&mut self, i: usize) -> &mut Row {
+        self.pristine = false;
         let p = self.phys(i);
         let r = &mut self.rows[p];
+        r.stale = false;
         r.occ = r.cells.len() as u32;
         r
     }
@@ -214,7 +322,9 @@ impl Grid {
     /// A row whose cells the caller changes only before `end` (printing): its mark rises to `end` at most.
     #[inline]
     pub fn row_mut_upto(&mut self, i: usize, end: usize) -> &mut Row {
+        self.pristine = false;
         let p = self.phys(i);
+        self.settle_phys(p);
         let r = &mut self.rows[p];
         let end = end.min(r.cells.len()) as u32;
         if r.occ < end {
@@ -224,13 +334,44 @@ impl Grid {
     }
 
     /// Printing's row: the caller writes cell `col` alone, so its mark rises to `col + 1` at most (`col` is inside
-    /// the row: the caller indexes it).
+    /// the row: the caller indexes it). Only while the grid has no stale row ([`Grid::is_settled`]): printing's own
+    /// path tests that with its other conditions, and takes the general one otherwise.
     #[inline]
     pub fn row_mut_at(&mut self, i: usize, col: usize) -> &mut Row {
         let p = self.phys(i);
+        debug_assert!(
+            self.is_ready(),
+            "printing's path over a grid with stale rows, or pristine"
+        );
         let r = &mut self.rows[p];
         r.occ = r.occ.max(col as u32 + 1);
         r
+    }
+
+    /// Printing's own path may write here ([`Grid::row_mut_at`]): no row is stale (every row's cells are as they are
+    /// read), and the grid is not pristine (the first write after RIS goes the general way, which says so).
+    #[inline]
+    pub fn is_ready(&self) -> bool {
+        !self.any_stale & !self.pristine
+    }
+
+    /// Takes row `i`'s extras' index (its metadata alone: a stale row stays stale).
+    #[inline]
+    pub fn take_extras(&mut self, i: usize) -> u32 {
+        let p = self.phys(i);
+        std::mem::take(&mut self.rows[p].extras)
+    }
+
+    /// Cuts row `i` to `cols` cells when it holds more (a never-rewrap row's hidden tail).
+    pub fn truncate_row(&mut self, i: usize, cols: usize) {
+        self.pristine = false;
+        let p = self.phys(i);
+        if self.rows[p].cells.len() > cols {
+            self.settle_phys(p);
+            self.rows[p].cells.truncate(cols);
+            let r = &mut self.rows[p];
+            r.occ = r.occ.min(cols as u32);
+        }
     }
 
     /// Sets a row's damage alone: its cells and its mark are left as they are.
@@ -243,49 +384,116 @@ impl Grid {
     /// Sets or clears one of a row's flags alone.
     #[inline]
     pub fn set_row_flag(&mut self, i: usize, flag: u8, on: bool) {
+        self.pristine = false;
         let p = self.phys(i);
         self.rows[p].set_flag(flag, on);
     }
 
-    /// How far row `i` may have been written: its cells from here on are exactly its fill.
+    /// How far row `i` may have been written: its cells from here on are exactly its fill (a stale row: none).
     #[inline]
     pub fn occ(&self, i: usize) -> usize {
-        self.rows[self.phys(i)].occ as usize
+        let r = &self.rows[self.phys(i)];
+        if r.stale { 0 } else { r.occ as usize }
     }
 
-    /// The erased cell row `i` was last erased with whole: its cells from its mark on are this.
+    /// The erased cell row `i` was last erased with whole: its cells from its mark on are this (a stale row: the
+    /// blank it wants).
     #[inline]
     pub fn fill(&self, i: usize) -> Cell {
-        self.fill[self.phys(i)]
+        let p = self.phys(i);
+        if self.rows[p].stale {
+            self.want[p]
+        } else {
+            self.fill[p]
+        }
+    }
+
+    /// What pushing row `i` into the scrollback goes over: the cells [`Grid::exact_len`] finds.
+    pub fn push_cost(&self, i: usize) -> usize {
+        let p = self.phys(i);
+        let r = &self.rows[p];
+        let fill = if r.stale { self.want[p] } else { self.fill[p] };
+        if fill != Cell::BLANK {
+            r.cells.len()
+        } else if r.stale {
+            0
+        } else {
+            r.occ as usize
+        }
     }
 
     /// Cells `from..to` of row `i` are now `blank`: the caller wrote `wrote` of them through [`Grid::row_mut_keep`]
     /// (the rest were its fill already).
     pub fn erased(&mut self, i: usize, from: usize, to: usize, wrote: usize, blank: Cell) {
+        self.pristine = false;
         let p = self.phys(i);
+        self.spend(wrote);
+        if self.rows[p].stale {
+            if blank == self.want[p] {
+                return; // a stale row erased to the blank it wants already: nothing changes
+            }
+            self.settle_phys(p);
+        }
         let r = &mut self.rows[p];
         let len = r.cells.len();
         let mut occ = r.occ as usize;
         if blank != self.fill[p] {
+            // a guard: every caller has raised the mark over the cells it wrote already (review m19)
             occ = occ.max(to.min(len));
         } else if to >= len {
             occ = occ.min(from);
         }
         r.occ = occ.min(len) as u32;
-        self.spend(wrote);
     }
 
-    /// A row for an erase whose cells the caller reports through [`Grid::erased`]: its mark is left as it is.
+    /// A row for an erase whose cells the caller reports through [`Grid::erased`]: its mark is left as it is (a
+    /// stale row is written first).
     #[inline]
     pub fn row_mut_keep(&mut self, i: usize) -> &mut Row {
+        self.pristine = false;
         let p = self.phys(i);
+        self.settle_phys(p);
         &mut self.rows[p]
+    }
+
+    /// Every cell of row `i` erased to `blank`, its flags, time and extras kept (an erase from its first column to
+    /// its last): deferred when the blank is not its fill (the row goes stale), else only its written cells.
+    pub fn blank_cells(&mut self, i: usize, blank: Cell) {
+        let p = self.phys(i);
+        self.defer_phys(p, blank);
+    }
+
+    fn defer_phys(&mut self, p: usize, blank: Cell) {
+        if blank != Cell::BLANK {
+            self.pristine = false;
+        }
+        let r = &mut self.rows[p];
+        if blank == self.fill[p] {
+            // back to its fill: only the cells it may have written (a stale row's are the same ones)
+            let n = (r.occ as usize).min(r.cells.len());
+            r.cells[..n].fill(blank);
+            r.occ = 0;
+            r.stale = false;
+            #[cfg(test)]
+            self.work.set(self.work.get() + n as u64);
+        } else {
+            r.stale = true;
+            self.want[p] = blank;
+            self.any_stale = true;
+        }
     }
 
     /// [`Row::exact_len`] of row `i`, scanning only the cells it may have written.
     pub fn exact_len(&self, i: usize) -> usize {
         let p = self.phys(i);
         let r = &self.rows[p];
+        if r.stale {
+            return if self.want[p] == Cell::BLANK {
+                0
+            } else {
+                r.cells.len()
+            };
+        }
         let n = (r.occ as usize).min(r.cells.len());
         if self.fill[p] != Cell::BLANK && n < r.cells.len() {
             return r.cells.len(); // its last cell is its fill, which is not exactly blank
@@ -300,6 +508,9 @@ impl Grid {
     pub fn holds_output(&self, i: usize) -> bool {
         let p = self.phys(i);
         let r = &self.rows[p];
+        if r.stale {
+            return r.extras != 0; // its cells are all an erased blank
+        }
         let n = (r.occ as usize).min(r.cells.len());
         self.spend(n);
         r.extras != 0 || r.cells[..n].iter().any(|c| !c.is_erased_blank())
@@ -314,24 +525,56 @@ impl Grid {
 
     fn reset_phys(&mut self, p: usize, cols: usize, blank: Cell, damage: u32) {
         let r = &mut self.rows[p];
-        let n = (r.occ as usize).min(r.cells.len());
-        if blank == self.fill[p] && r.cells.len() == cols {
-            r.cells[..n].fill(blank);
+        if r.cells.len() == cols {
             r.flags = 0;
             r.damage = damage;
             r.time = 0;
             r.extras = 0;
-            self.spend(n);
+            self.defer_phys(p, blank);
         } else {
+            self.pristine = false;
+            let r = &mut self.rows[p];
             r.reset(cols, blank, damage);
+            r.occ = 0;
+            r.stale = false;
             self.fill[p] = blank;
             self.spend(cols);
         }
-        self.rows[p].occ = 0;
     }
 
+    /// Every row reset to [`Cell::BLANK`] at `cols` columns (RIS), each row's extras' index handed to `release`. A
+    /// row that is new already (nothing written since it was erased to [`Cell::BLANK`], no flags, time or extras) is
+    /// passed by one test: RIS over an empty screen costs little (review M3). Its damage stays; the caller marks the
+    /// whole screen.
+    pub fn reset_all(&mut self, cols: usize, damage: u32, mut release: impl FnMut(u32)) {
+        if self.pristine && self.cols == cols {
+            return;
+        }
+        for p in 0..self.rows.len() {
+            let r = &self.rows[p];
+            let new = r.occ == 0
+                && !r.stale
+                && r.flags == 0
+                && r.time == 0
+                && r.extras == 0
+                && r.cells.len() == cols
+                && self.fill[p] == Cell::BLANK;
+            if !new {
+                #[cfg(test)]
+                self.resets.set(self.resets.get() + 1);
+                let idx = std::mem::take(&mut self.rows[p].extras);
+                self.reset_phys(p, cols, Cell::BLANK, damage);
+                release(idx);
+            }
+        }
+        // a row reset to a blank over a background is stale until the read's end: new in what it holds
+        self.pristine = true;
+    }
+
+    /// Every row as it is held: a stale row's cells are those it had (the tables' scans read them, and keep what
+    /// they point to a little longer).
     pub fn iter(&self) -> impl Iterator<Item = &Row> {
-        (0..self.rows.len()).map(move |i| self.row(i))
+        (0..self.rows.len()).map(move |i| &self.rows[self.phys(i)])
     }
 
     /// The whole screen scrolls up one row: the top row becomes the bottom one, erased to `blank`.
@@ -376,6 +619,7 @@ impl Grid {
             let (pa, pb) = (self.phys(a), self.phys(b));
             self.rows.swap(pa, pb);
             self.fill.swap(pa, pb);
+            self.want.swap(pa, pb);
             #[cfg(test)]
             self.moves.set(self.moves.get() + 2);
             a += 1;
@@ -384,9 +628,11 @@ impl Grid {
 
     /// The rows in order, taken out (for a resize or a reflow).
     pub fn take_rows(&mut self) -> Vec<Row> {
+        self.settle();
         self.rows.rotate_left(self.start);
         self.start = 0;
         self.fill.clear();
+        self.want.clear();
         std::mem::take(&mut self.rows)
     }
 
@@ -394,8 +640,12 @@ impl Grid {
     pub fn set_rows(&mut self, mut rows: Vec<Row>, cols: usize) {
         for r in &mut rows {
             r.occ = r.cells.len() as u32;
+            r.stale = false;
         }
         self.fill = vec![Cell::BLANK; rows.len()];
+        self.want = vec![Cell::BLANK; rows.len()];
+        self.any_stale = false;
+        self.pristine = false;
         self.rows = rows;
         self.start = 0;
         self.cols = cols;
@@ -409,6 +659,22 @@ impl Grid {
             let (o, fill) = (r.occ as usize, self.fill[p]);
             if !fill.is_erased_blank() {
                 return Err(format!("physical row {p}: its fill is not an erased blank"));
+            }
+            if r.stale && !(self.any_stale && self.want[p].is_erased_blank()) {
+                return Err(format!(
+                    "physical row {p}: stale, unseen or wanting a cell that is not a blank"
+                ));
+            }
+            let blank = if r.stale { self.want[p] } else { Cell::BLANK };
+            let new = blank == Cell::BLANK
+                && (r.stale || r.cells.iter().all(|c| *c == Cell::BLANK))
+                && r.flags == 0
+                && r.time == 0
+                && r.extras == 0;
+            if self.pristine && !new {
+                return Err(format!(
+                    "physical row {p}: the grid is pristine, the row is not new"
+                ));
             }
             if let Some(at) = r.cells.iter().skip(o).position(|c| *c != fill) {
                 return Err(format!(

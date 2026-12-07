@@ -176,6 +176,7 @@ impl Core {
                         time: sb.time,
                         extras: sb.extras,
                         occ: 0,
+                        stale: false,
                     };
                     all.insert(0, r);
                     row += 1;
@@ -330,6 +331,7 @@ impl Core {
                     time: line.time,
                     extras: line.extras,
                     occ: 0,
+                    stale: false,
                 });
                 continue;
             }
@@ -378,6 +380,7 @@ impl Core {
                     time: line.time,
                     extras: 0,
                     occ: 0,
+                    stale: false,
                 });
                 if !more {
                     break;

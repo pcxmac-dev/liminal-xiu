@@ -961,7 +961,7 @@ impl Core {
     }
 
     fn osc_palette_reset(&mut self, rest: &[u8]) {
-        let theme = crate::term::palette(&self.cfg.theme);
+        let theme = *self.theme_palette;
         if rest.is_empty() {
             *self.palette = theme;
         } else {

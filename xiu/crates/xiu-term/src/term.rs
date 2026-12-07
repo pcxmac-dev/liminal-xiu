@@ -382,6 +382,8 @@ pub struct Core {
     pub(crate) title: String,
     pub(crate) title_stack: Vec<String>,
     pub(crate) palette: Box<[[u8; 3]; 256]>,
+    /// The theme's palette, kept so RIS copies it only when a program changed the palette (review M3's RIS).
+    pub(crate) theme_palette: Box<[[u8; 3]; 256]>,
     pub(crate) fg: [u8; 3],
     pub(crate) bg: [u8; 3],
     pub(crate) cursor_color: [u8; 3],
@@ -464,6 +466,7 @@ impl Core {
             title: String::new(),
             title_stack: Vec::new(),
             palette: Box::new(palette(&theme)),
+            theme_palette: Box::new(palette(&theme)),
             fg: theme.fg,
             bg: theme.bg,
             cursor_color: theme.cursor,
@@ -571,6 +574,13 @@ impl Core {
             .saturating_add(n.saturating_mul(REP_CELLS_PER_BYTE));
     }
 
+    /// The end of a read: rows erased to another blank during it are written now, once each (review M3), so the
+    /// window's copy, and everything outside the read, sees every row as it is.
+    pub(crate) fn settle(&mut self) {
+        self.primary.settle();
+        self.alt.settle();
+    }
+
     /// The absolute line of a primary screen row (the scrollback's numbering, design §8.2).
     pub(crate) fn abs_row(&self, row: usize) -> u64 {
         self.sb.first_abs() + self.sb.len() as u64 + row as u64
@@ -579,6 +589,12 @@ impl Core {
 
 pub(crate) fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|c| c % 8 == 0 && c > 0).collect()
+}
+
+/// [`default_tabs`] in place, keeping the vector's room (RIS, many a second: review M3).
+pub(crate) fn reset_tabs(tabs: &mut Vec<bool>, cols: usize) {
+    tabs.clear();
+    tabs.extend((0..cols).map(|c| c % 8 == 0 && c > 0));
 }
 
 impl Term {
@@ -598,6 +614,7 @@ impl Term {
         let gone = c.sb.apply_budget(&mut c.row_extras);
         c.counts.scrollback_evicted += gone as u64;
         self.reader.advance(&mut self.parser, &mut self.core, bytes);
+        self.core.settle();
     }
 
     /// The bench's comparison only (design §17, the OSC reader's cost): the bytes straight into `vte`, no reader in
@@ -607,6 +624,7 @@ impl Term {
         self.core.damage = self.core.damage.wrapping_add(1).max(1);
         self.core.budget_input(bytes.len());
         self.parser.advance(&mut self.core, bytes);
+        self.core.settle();
     }
 
     /// Feeds output that arrived at `now` (the owner's clock; rows keep it, design §8.4).

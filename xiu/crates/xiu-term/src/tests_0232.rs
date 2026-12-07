@@ -252,3 +252,208 @@ fn the_written_cells_mark_holds_after_generated_streams() {
         }
     }
 }
+
+// ---- the 0.23.2 review's M3: the background changed between erases, RIS, and the budgets' undo checks ----
+
+/// Review M3: erases that change the background cost one write a row a read, not one an erase: a burst of ED 2,
+/// ED 0, ED 1 and 1049 with the background alternating, all in one read, writes about a screen in all.
+#[test]
+fn erases_with_the_background_alternating_cost_one_write_a_row_a_read() {
+    let screen = 240 * 67;
+    for unit in [
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[2J",
+        "\x1b[H\x1b[41m\x1b[J\x1b[42m\x1b[J",
+        "\x1b[999;999H\x1b[41m\x1b[1J\x1b[42m\x1b[1J",
+        "\x1b[48;2;1;2;3m\x1b[2J\x1b[48;2;1;2;4m\x1b[2J",
+        "\x1b[41m\x1b[?1049h\x1b[42m\x1b[?1049l",
+    ] {
+        let mut t = term(240, 67);
+        feed(&mut t, &unit.repeat(5));
+        work(&t);
+        feed(&mut t, &unit.repeat(200));
+        let w = work(&t);
+        assert!(
+            w <= 2 * screen as u64,
+            "{unit:?} x 200 in one read went over {w} cells (a screen is {screen})"
+        );
+        crate::tests::invariants(&t);
+    }
+    // the screen holds the last background everywhere, as an erase each time would have left it
+    let mut t = term(240, 67);
+    feed(&mut t, &"\x1b[41m\x1b[2J\x1b[42m\x1b[2J".repeat(50));
+    assert!((0..67).all(|r| {
+        t.row_cells(r)
+            .iter()
+            .all(|c| c.bg == crate::cell::Color::indexed(2) && c.ch == ' ' as u32)
+    }));
+}
+
+/// Review M3: SU, SD and IL over rows erased with another background cost their rows, not the screen's width each:
+/// on the alternate screen (nothing goes into the scrollback) a flood in one read writes about a screen.
+#[test]
+fn scrolls_with_the_background_alternating_cost_their_rows() {
+    for unit in [
+        "\x1b[41m\x1b[67S\x1b[42m\x1b[67S",
+        "\x1b[41m\x1b[67T\x1b[42m\x1b[67T",
+        "\x1b[H\x1b[41m\x1b[67L\x1b[42m\x1b[67L",
+        "\x1b[H\x1b[41m\x1b[67M\x1b[42m\x1b[67M",
+    ] {
+        let mut t = term(240, 67);
+        feed(&mut t, "\x1b[?1049h");
+        work(&t);
+        feed(&mut t, &unit.repeat(100));
+        let w = work(&t);
+        assert!(w <= 2 * 240 * 67, "{unit:?} x 100 went over {w} cells");
+        crate::tests::invariants(&t);
+    }
+}
+
+/// Review M3: rows with a background pushed into the scrollback keep every cell, and the budget charges them so:
+/// SU of coloured rows in a flood is cut, while a screen's worth of them in its own read never is.
+#[test]
+fn a_scroll_into_the_scrollback_is_charged_the_cells_it_keeps() {
+    let mut t = term(240, 67);
+    let flood = "\x1b[41m\x1b[67S\x1b[42m\x1b[67S".repeat(200);
+    feed(&mut t, &flood);
+    let pushed = t.scrollback().len() as u64 + t.counts().scrollback_evicted;
+    // a screen banked plus 16 cells a byte, 256 cells a coloured row (the first of each SU always goes); the first
+    // SU lets the screen's 67 empty rows go at 16 each
+    let paid = (240 * 67 + flood.len() * 16) as u64 / (16 + 240) + 400 + 67;
+    assert!(
+        pushed <= paid,
+        "{pushed} coloured rows pushed, {paid} paid for"
+    );
+    assert!(t.counts().work_clamped > 0);
+    let kept = t.scrollback().get(t.scrollback().len() - 1).unwrap();
+    assert_eq!(kept.cells(), 240, "a coloured row keeps its cells");
+}
+
+/// Review R3: a row erased with a background is kept whole when it scrolls into the scrollback, though nothing was
+/// written in it (its fill is its last cell): the scan of its written cells alone would keep none.
+#[test]
+fn a_row_with_a_background_scrolls_into_the_scrollback_whole() {
+    let mut t = term(40, 5);
+    feed(&mut t, "\x1b[44m\x1b[2J\x1b[0m");
+    feed(&mut t, "\x1b[5;1H\n");
+    let row = t.scrollback().get(t.scrollback().len() - 1).unwrap();
+    assert_eq!(row.cells(), 40, "the background's cells were dropped");
+    assert!(
+        row.runs
+            .iter()
+            .all(|r| r.bg == crate::cell::Color::indexed(4))
+    );
+}
+
+/// Review R6, R7 and R8: a budgeted row costs the cells written in the row it lets go, besides its 16; SU, IL and
+/// DL over a screen of text in a short read of their own are cut, where 16 a row would let every row go.
+#[test]
+fn a_scroll_over_written_rows_is_charged_their_cells_su_il_and_dl_alike() {
+    for seq in ["\x1b[67S", "\x1b[H\x1b[67L", "\x1b[H\x1b[67M", "\x1b[67T"] {
+        let mut t = term(240, 67);
+        let text: String = (0..67)
+            .map(|r| format!("\x1b[{};1H{}", r + 1, "w".repeat(240)))
+            .collect();
+        feed(&mut t, &text);
+        // a few reads of nothing, so only the screen banked is left: about a screen, 67 rows of 256 are past it
+        for _ in 0..3 {
+            feed(&mut t, "\x1b[0m");
+        }
+        let before = t.counts().work_clamped;
+        feed(&mut t, seq);
+        assert_eq!(
+            t.counts().work_clamped,
+            before + 1,
+            "{seq:?} over 67 written rows was not cut"
+        );
+    }
+}
+
+/// Review M3's RIS: RIS over screens already new resets no row; after a character, the one row it wrote.
+#[test]
+fn ris_resets_only_the_rows_that_changed() {
+    let mut t = term(240, 67);
+    let resets = |t: &Term| t.core.primary.resets.replace(0) + t.core.alt.resets.replace(0);
+    feed(&mut t, "\x1bc");
+    resets(&t);
+    feed(&mut t, &"\x1bc".repeat(100));
+    assert_eq!(resets(&t), 0, "RIS over new screens reset rows");
+    feed(&mut t, "\x1b[5;5Hx\x1bc");
+    assert_eq!(resets(&t), 1);
+    assert_eq!(t.row_cells(4)[4].ch, ' ' as u32);
+    // a background, a flag or a time each make a row changed
+    feed(&mut t, "\x1b[44m\x1b[2K\x1bc");
+    assert!(resets(&t) >= 1);
+    assert!(
+        t.row_cells(0)
+            .iter()
+            .all(|c| *c == crate::cell::Cell::BLANK)
+    );
+    crate::tests::invariants(&t);
+}
+
+/// The deferred erases are invisible: a stream fed in one read leaves both screens and the scrollback exactly as
+/// the same stream fed a byte at a time (each byte its own read, so nothing is ever deferred past it).
+#[test]
+fn a_stream_in_one_read_matches_it_a_byte_at_a_time() {
+    let mut rng = Rng(0x0232_0003);
+    let parts = [
+        "\x1b[41m",
+        "\x1b[42m",
+        "\x1b[0m",
+        "\x1b[48;2;9;8;7m",
+        "\x1b[2J",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[3X",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1bc",
+        "\x1b[H",
+        "\x1b[3;7H",
+        "\x1b[9;1H",
+        "ab",
+        "修x",
+        "e\u{301}",
+        "\r\n",
+        "\n",
+        "\x1b[2;4r",
+        "\x1b[r",
+        "\x1b[5@",
+        "\x1b[2P",
+        "\x1b[4h",
+        "\x1b[4l",
+        "\x1b[?7l",
+        "\x1b[?7h",
+    ];
+    for _ in 0..40 {
+        let s: String = (0..300).map(|_| *rng.pick(&parts)).collect();
+        let mut one = term(30, 9);
+        one.advance(s.as_bytes());
+        let mut each = term(30, 9);
+        for b in s.as_bytes() {
+            each.advance(std::slice::from_ref(b));
+        }
+        crate::tests::invariants(&one);
+        for (a, b) in [
+            (&one.core.primary, &each.core.primary),
+            (&one.core.alt, &each.core.alt),
+        ] {
+            for r in 0..9 {
+                let (x, y) = (a.row(r), b.row(r));
+                assert_eq!(
+                    (&x.cells, x.flags, x.extras),
+                    (&y.cells, y.flags, y.extras),
+                    "row {r} after {s:?}"
+                );
+            }
+        }
+        assert_eq!(one.scrollback_lines(), each.scrollback_lines(), "{s:?}");
+        assert_eq!(
+            one.scrollback().iter().collect::<Vec<_>>(),
+            each.scrollback().iter().collect::<Vec<_>>()
+        );
+    }
+}

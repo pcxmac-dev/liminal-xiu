@@ -294,17 +294,57 @@ fn screen_wide() {
     }
 }
 
-/// The screen-wide sequences of 0.23.1's verify (question 1 (a)), each with its bench label.
-const SCREEN_WIDE: [(&str, &str); 9] = [
-    ("ESC # 8 (DECALN):", "#8"),
-    ("CSI H CSI J (ED 0):", "[H[J"),
-    ("CSI 2 J (ED 2):", "[2J"),
-    ("ESC # 8 CSI 2 J:", "#8[2J"),
-    ("CSI 65535 S (SU):", "[65535S"),
-    ("ESC # 8 CSI 65535 S:", "#8[65535S"),
-    ("CSI 65535 T (SD):", "[65535T"),
-    ("CSI H CSI 65535 L:", "[H[65535L"),
-    ("CSI 41 m CSI 2 J:", "[41m[2J"),
+/// The screen-wide sequences of 0.23.1's verify (question 1 (a)), each with its bench label; and the 0.23.2 review's
+/// (M3): the background changed between erases, RIS, DECSTR and insert mode.
+const SCREEN_WIDE: [(&str, &str); 24] = [
+    ("ESC # 8 (DECALN):", "\x1b#8"),
+    ("CSI H CSI J (ED 0):", "\x1b[H\x1b[J"),
+    ("CSI 2 J (ED 2):", "\x1b[2J"),
+    ("ESC # 8 CSI 2 J:", "\x1b#8\x1b[2J"),
+    ("CSI 65535 S (SU):", "\x1b[65535S"),
+    ("ESC # 8 CSI 65535 S:", "\x1b#8\x1b[65535S"),
+    ("CSI 65535 T (SD):", "\x1b[65535T"),
+    ("CSI H CSI 65535 L:", "\x1b[H\x1b[65535L"),
+    ("CSI 41 m CSI 2 J:", "\x1b[41m\x1b[2J"),
+    ("ED 2, bg alternating:", "\x1b[41m\x1b[2J\x1b[42m\x1b[2J"),
+    (
+        "ED 0, bg alternating:",
+        "\x1b[H\x1b[41m\x1b[J\x1b[42m\x1b[J",
+    ),
+    (
+        "ED 1, bg alternating:",
+        "\x1b[999;999H\x1b[41m\x1b[1J\x1b[42m\x1b[1J",
+    ),
+    (
+        "ED 2, truecolor alt.:",
+        "\x1b[48;2;1;2;3m\x1b[2J\x1b[48;2;1;2;4m\x1b[2J",
+    ),
+    (
+        "1049, bg alternating:",
+        "\x1b[41m\x1b[?1049h\x1b[42m\x1b[?1049l",
+    ),
+    (
+        "SU, bg alternating:",
+        "\x1b[41m\x1b[65535S\x1b[42m\x1b[65535S",
+    ),
+    (
+        "SD, bg alternating:",
+        "\x1b[41m\x1b[65535T\x1b[42m\x1b[65535T",
+    ),
+    (
+        "IL, bg alternating:",
+        "\x1b[H\x1b[41m\x1b[65535L\x1b[42m\x1b[65535L",
+    ),
+    ("EL 2, bg alternating:", "\x1b[41m\x1b[2K\x1b[42m\x1b[2K"),
+    ("ESC c (RIS):", "\x1bc"),
+    ("x ESC c (print, RIS):", "x\x1bc"),
+    ("1049 x, RIS:", "\x1b[?1049hx\x1bc"),
+    ("CSI ! p (DECSTR):", "\x1b[!p"),
+    (
+        "IRM on, printing:",
+        "\x1b[4h\x1b[Hxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    ),
+    ("DECALN, ED 2 with bg:", "\x1b#8\x1b[41m\x1b[2J\x1b[0m"),
 ];
 
 fn ms(start: Instant) -> f64 {
