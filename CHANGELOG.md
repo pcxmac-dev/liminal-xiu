@@ -5,7 +5,8 @@
 Xiu as a real terminal, step 2: the ptys, the stream and the pty host (O7·T10, design §19 step 2), and the 0.23.1
 verify's follow-ups. Nothing changes in the window or the page yet: a tab runs a shell at 0.23.5. Check C2 (the Unix
 pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its plan is in the planning logs
-(`2026-12-07/T10-0.23.2/c2-plan.md`).
+(`2026-12-07/T10-0.23.2/c2-plan.md`), its cases in `xiu-pty-host/tests/c2_stream.rs` (ignored, and refused without
+`XIU_C2=asked`).
 
 - **xiu-pty's Unix half** (Linux, WSL Ubuntu included; §4.2), on rustix 1.1 and libc:
   - the pty: `posix_openpt` with `O_NOCTTY | O_CLOEXEC`, the follower the same, `IUTF8` on, the start size with its
