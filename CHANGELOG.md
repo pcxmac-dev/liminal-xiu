@@ -8,6 +8,32 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
 (`2026-12-07/T10-0.23.2/c2-plan.md`), its cases in `xiu-pty-host/tests/c2_stream.rs` (ignored, and refused without
 `XIU_C2=asked`).
 
+- **The review's fix round** (2026-12-07; the review's blocker, four majors and the minors, each with a test that
+  fails with its change undone; the questions' recommended answers taken):
+  - **The input credit** (B1, question 1 (a), on the wire before step W installs the host): a new host type,
+    `input taken` (0x10, past objects' 0x09 to 0x0F), says how many input bytes the host handed to the pty or dropped;
+    the client keeps at most 256 KiB unconfirmed (`xiu_stream::InputWindow`), so a paste waits in the window, where
+    rule 3 shows it and rule 5 drops its rest; the host refuses a client past its credit. The host's loop no longer
+    parks while input waits: a close, an ack, a resize, `busy?` and the stream's end are always heard.
+  - **The host's own Ctrl+C** (M1): "interrupt then close", SIGTERM and the console's close drop the input not yet
+    written (the host's and the pty queue's), finish a bracketed paste they cut, and send 0x03 next, never behind the
+    input and never lost to a full queue.
+  - **A job that outlives Ctrl+C** (M2, question 2 (a)): at 10 s the host says it unasked (`busy`) and waits; the
+    window asks again: close now, or cancel (a third close mode, 2), which leaves the job running; "interrupt then
+    close" again gives it more time. A shutdown still never asks.
+  - **Erases to another background** (M3, question 3 (a)): see the screen-wide bullet below; RIS resets only the rows
+    that changed.
+  - **What still runs** (M4, m7): a process whose name is not UTF-8 (a 15-byte cut inside a character, or `prctl`) is
+    listed, its name read lossily; only a process that is gone drops out, any other error makes the list unknown;
+    a foreground job the session's list misses is added.
+  - **Minors:** the lock's windows-sys picks restored (m4); no message passes the frame's 1 MiB limit (input and
+    output as 64 KiB frames, texts capped at 4 KiB, lists at 200 with `busy` ending "and N more"; m5); a hello's
+    version and profile are 1 to 64 printable characters (m6); the console's close waits 3 s after Ctrl+C and 1 s for
+    the exit status (m9); a pty read takes at most the window's room (m11); a refused reader repeats its first reason
+    (m17); the hello's deadline is taken before the host's hello, and a stop before the client's hello starts nothing
+    (m2, m3); a close reads what still runs every 200 ms (m14); a missing start folder is named (m8); a descriptor
+    limit sysconf cannot tell scans to the cap (m12); C2's close case checks Ctrl+C ended the job (m16); the bench's
+    rows carry no raw ESC (m18).
 - **xiu-pty's Unix half** (Linux, WSL Ubuntu included; §4.2), on rustix 1.1 and libc:
   - the pty: `posix_openpt` with `O_NOCTTY | O_CLOEXEC`, the follower the same, `IUTF8` on, the start size with its
     pixels (`TIOCSWINSZ`), clamped to 1,000 × 500 as on Windows;
@@ -25,38 +51,49 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
   executable; a login shell (`-bash`) outside a desktop session, a plain one inside; the passwd home as the start
   folder. **The child's environment on Linux** (§4.3): Xiu's own without other terminals' marks or an outer Xiu's
   address, Xiu's values, `LANG=C.UTF-8` only when no locale is named; bytes kept exact.
-- **What still runs** on Linux: the shell's session from `/proc/*/stat` (names only) and the pty's foreground group.
+- **What still runs** on Linux: the shell's session from `/proc/*/stat` (names only, read lossily) and the pty's
+  foreground group.
 - **A session's life** (§4.6) and **a tab's close** (§14), as states and questions on the caller's clock: Ended
   needs both the child's end and the output's; ConPTY's left-behind programs named and asked about; an idle tab
   closes at once, a busy or opaque one asks (Interrupt and close by default, Close now, Cancel); End forcibly only in
   a second question after Close now did not work; a shutdown never asks; OSC 133 changes only the words.
 - **xiu-stream** (new; no dependency; native and wasm32, CI's wasm32 steps build and lint it): §4.4's frames (a u32
   length, big-endian, at most 1 MiB; a type byte; the payload) and messages both ways; output in frames of 64 KiB;
-  the host's 2 MiB window and the client's acks; the protocol's check and the deadlines (5 s for the client's hello,
+  the host's 2 MiB window and the client's acks; the client's 256 KiB input credit and the host's `input taken`;
+  no frame past the limit; the protocol's check and the deadlines (5 s for the client's hello,
   30 s for the host's). Objects' reservations (their design §15, 2.1 to 2.3): a capability list in both hellos, empty
   in 0.23, unknown names ignored; 0x09 to 0x0F and 0x88 to 0x8F reserved, pinned, and refused in words unless both
   hellos agreed them; only output moves the window.
-- **The pty host's stream mode** (`liminal-xiu-pty` with no argument): its hello at once; the client's within 5 s;
-  the profile resolved by the host from its own list (Linux: `login`; Windows: the ConPTY profiles by full path);
-  `started` with the clamped size, or `ended` with the reason and nothing started; output carried exactly as read
-  behind the 2 MiB window; input, sizes, busy and the two closes; on the end of its input the hang-up, 5 s for the
-  exit status, `ended`, exit; SIGTERM or the console's shutdown interrupts then closes. Its records go out as `log`
-  frames, nothing on standard error. A trace-level test sends marker strings as typed text, a title, OSC 9, OSC 1337
-  and a DCS and finds none in any record (§15).
+- **The pty host's stream mode** (`liminal-xiu-pty` with no argument): its hello at once; the client's within 5 s; the
+  profile resolved by the host from its own list (Linux: `login`; Windows: the ConPTY profiles by full path); `started`
+  with the clamped size, or `ended` with the reason and nothing started; output carried exactly as read behind the 2 MiB
+  window; input within its credit, sizes, busy and three closes (interrupt then close, close now, cancel; a job still
+  running 10 s after Ctrl+C is said unasked); on the end of its input the hang-up, 5 s for the exit status, `ended`,
+  exit; SIGTERM or the console's shutdown interrupts then closes (the console's after 3 s). Its records go out as `log`
+  frames, nothing on standard error. A trace-level test sends marker strings as typed text, a title, OSC 9, OSC 1337 and
+  a DCS and finds none in any record (§15).
 - **The 0.23.1 verify's follow-ups:**
   - **Screen-wide sequences cost the cells written** (its question 1 (a)): the grid keeps, beside each row, how far it
-    may have been written since it was last erased whole and the cell it was erased with. ED 0, 1 and 2, EL, ECH,
-    SU, SD, IL and DL then cost the cells written, never the screen's width; a region's rows move once per sequence;
-    DECALN's fill and the rows of SU, SD, IL and DL share REP's work budget (each cut counted, `work_clamped`); ED is
-    never cut. A row erased with the pen's background and not written since holds no output, so ED 2 lets it go
-    rather than keeping it. 1 MiB at 240 × 67 in 64 KiB reads (`cargo bench -p xiu-term -- screen`), before and
-    after (the final A/B, two rounds): DECALN 2,140 and 9 ms, ED 0 from home 1,580 and 56, ED 2 4,281 and 82, DECALN
-    with ED 2 4,249 and 75, SU 1,224 and 35, DECALN with SU 2,499 and 19, SD 1,911 and 9, IL from home 1,385 and 10;
-    ED 2 with a background colour 42 ms; every row under its 100 ms target. Tests pin each cost with the grid's own
-    counters (test builds only), and every generated stream now checks each row's mark. The mark lives in the row's
-    padding (a row stays 48 bytes) and printing raises it without a branch, so text pays little for it: in the A/B
-    against 0.23.1, plain ASCII lines went from about 187 to 211 MB/s (the scroll erases only what was written) and
-    printing alone (CR only) from about 360 to 330 MB/s (the mark's cost).
+    may have been written since it was last erased whole and the cell it was erased with. ED 0, 1 and 2, EL, ECH, SU,
+    SD, IL and DL then cost the cells written; a whole row erased to another blank than its own (the background changed
+    between erases) waits for the row's next write or the end of the read, so a burst of them costs one write a row a
+    read (the review's M3; nothing outside a read ever sees such a row); a region's rows move once per sequence;
+    DECALN's fill and the rows of SU, SD, IL and DL share REP's work budget, each charged what it really costs (the
+    cells written in a row it lets go, all the cells a coloured row keeps in the scrollback; each cut counted,
+    `work_clamped`); ED is never cut. A row erased with the pen's background and not written since holds no output, so
+    ED 2 lets it go rather than keeping it. 1 MiB at 240 × 67 in 64 KiB reads (`cargo bench -p xiu-term -- screen`),
+    before and after (the final A/B, two rounds): DECALN 2,140 and 9 ms, ED 0 from home 1,580 and 56, ED 2 4,281 and 82,
+    DECALN with ED 2 4,249 and 75, SU 1,224 and 35, DECALN with SU 2,499 and 19, SD 1,911 and 9, IL from home 1,385 and
+    10; ED 2 with a background colour 42 ms. The review's rows with the background changing between erases, at the
+    review and after its fix (one run each, back to back, the PC at about 80 % load): ED 2 1,842 and 51, ED 0 3,114 and
+    47, ED 1 1,800 and 32, ED 2 truecolor 2,546 and 28, 1049 341 and 35, SU 282 and 41; RIS 404 and 47, RIS after a
+    character 64, 1049 with a character and RIS 81. Every screen-wide row is under its 100 ms target. Tests pin each
+    cost with the grid's own counters (test builds only), and every generated stream now checks each row's mark. The
+    mark lives in the row's padding (a row stays 48 bytes) and printing raises it without a branch, so text pays little
+    for it: in the A/B against 0.23.1, plain ASCII lines went from about 187 to 211 MB/s (the scroll erases only what
+    was written) and printing alone (CR only) from about 360 to 330 MB/s (the mark's cost). The review's fix adds one
+    condition to printing's own path (no row waiting to be written); plain ASCII lines against the review's commit,
+    alternated: 203 and 199, 195 and 203 MB/s, within the PC's noise.
   - The Q8 test covers all of U+3248 to U+324F; the m3 test's comment counts 12 bytes (193 cells); `width.rs` names
     U+2D7F and U+1171E as marks; the bench's REP lines are aligned; the 0.23.1 section's ASCII range and M3 bullet
     below are corrected.
