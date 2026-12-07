@@ -1,6 +1,7 @@
 //! The review of step 1's findings (planning logs, 2026-12-05, xiu-0.23.1 review.md), each as a test that fails with
 //! its fix undone: B1, M1 to M6 and M8 here (M7 and m13 in `links.rs`), and the minors fixed with them (m1, m2, m3,
-//! m6, m11, m14, m16, n4, n6). Most began as the review's probes P1 to P15. None starts anything.
+//! m6, m11, m14, m16, n4, n6). Most began as the review's probes P1 to P15. At the end, the verify's seven gaps
+//! (M2, M5, M8, m3, objects' 1.3 and 1.4 twice). None starts anything.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -620,4 +621,110 @@ fn n6_ctrl_alt_backspace_sends_esc_first() {
         },
     );
     assert_eq!(encode_key(&k, &m).unwrap(), b"\x1b\x08");
+}
+
+// ---- The verify's gaps (2026-12-05 verify.md, Blocking 2): seven parts of the fixes and of objects' reservations
+// that no test failed without. Each test began in the verify's verify_gaps.rs and fails with its part undone. ----
+
+/// M2: a scan that freed an eighth of the table has paid for itself, so the next full table, in the same read, is
+/// scanned again at once and no mark is dropped.
+#[test]
+fn m2_a_paying_scan_lets_the_next_full_table_scan_at_once() {
+    let mut t = term(80, 24);
+    // one read: the same cell's cluster built 6,000 times over, so dead clusters fill the table several times
+    let cell = format!("\re{}", "\u{301}".repeat(15));
+    feed(&mut t, &cell.repeat(6000));
+    assert!(
+        t.counts().cluster_scans >= 2,
+        "the table filled more than once"
+    );
+    assert_eq!(
+        t.counts().marks_dropped,
+        0,
+        "no mark dropped while dead clusters could go"
+    );
+}
+
+/// M5: the row a whole-screen scroll brings in is news to a selection lying on its line.
+#[test]
+fn m5_the_row_a_scroll_brings_in_clears_a_selection_on_it() {
+    let mut t = term(10, 4);
+    feed(&mut t, "a\r\nb\r\nc\r\nd");
+    let next = t.line_of(3, 0) + 1;
+    t.select_start(Point { line: next, col: 0 }, SelKind::Chars);
+    feed(&mut t, "\r\n");
+    assert!(
+        t.selection().is_none(),
+        "checked at the scroll, before any print"
+    );
+}
+
+/// M8: the window taking the events gives their bytes back, so a write after a large one still waits.
+#[test]
+fn m8_taken_events_give_their_bytes_back() {
+    let mut t = term(20, 2);
+    let body = "QUJD".repeat((1 << 20) / 4 - 8);
+    feed(&mut t, &format!("\x1b]52;c;{body}\x07"));
+    assert_eq!(t.take_events().len(), 1);
+    feed(&mut t, &format!("\x1b]52;c;{body}\x07"));
+    assert_eq!(t.take_events().len(), 1, "the second write waits too");
+    assert_eq!(t.counts().events_dropped, 0);
+}
+
+/// m3: under 1049 the primary's saved cursor follows the rewrap, so leaving puts the cursor where its text went.
+#[test]
+fn m3_1049s_saved_cursor_follows_the_rewrap() {
+    let mut t = term(10, 4);
+    feed(&mut t, "0123456789abcde");
+    feed(&mut t, "\x1b[?1049h");
+    t.resize(20, 4);
+    feed(&mut t, "\x1b[?1049lX");
+    assert_eq!(line(&t, 0), "0123456789abcdeX");
+}
+
+/// Objects' 1.3: leaving the alternate screen under 47, which keeps its cells, still lets its rows' extras go.
+#[test]
+fn r13_leaving_47_releases_the_alternate_rows_extras() {
+    let mut t = term(10, 3);
+    feed(&mut t, "\x1b[?47hx");
+    t.set_row_extra(0, RowExtra { data: vec![1] });
+    assert_eq!(t.row_extras().live(), 1);
+    feed(&mut t, "\x1b[?47l");
+    assert_eq!(t.row_extras().live(), 0);
+    assert_eq!(t.row_extras().released, 1);
+}
+
+/// Objects' 1.4: a never-rewrap row that wrapped is never joined to the row after it: narrower and wider again,
+/// that row's text stays.
+#[test]
+fn r14_a_wrapped_never_rewrap_row_takes_no_row_into_its_line() {
+    let mut t = term(6, 4);
+    feed(&mut t, "abcdefgh");
+    t.set_never_rewrap(0, true);
+    t.resize(3, 4);
+    t.resize(6, 4);
+    let all = everything(&t);
+    assert!(all.contains("gh"), "{all:?}");
+}
+
+/// Objects' 1.4: the same with the flagged row in the scrollback.
+#[test]
+fn r14_a_wrapped_never_rewrap_row_in_the_scrollback_takes_no_row_into_its_line() {
+    let mut t = term(6, 2);
+    feed(&mut t, "abcdefgh");
+    t.set_never_rewrap(0, true);
+    feed(&mut t, "\r\n\r\n");
+    assert!(
+        t.scrollback()
+            .iter()
+            .next()
+            .is_some_and(|r| r.never_rewrap())
+    );
+    t.resize(3, 2);
+    t.resize(6, 2);
+    let lines = t.scrollback_lines();
+    assert!(
+        lines.iter().any(|l| l == "gh"),
+        "gh is a line of its own: {lines:?}"
+    );
 }
