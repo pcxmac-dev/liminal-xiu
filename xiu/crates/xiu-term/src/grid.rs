@@ -11,7 +11,7 @@ pub const NEVER_REWRAP: u8 = 1 << 1;
 pub const XIU_WROTE: u8 = 1 << 2;
 
 /// One row of a screen.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Row {
     /// At least the screen's width; more only on a never-rewrap row clipped by a narrower screen.
     pub cells: Vec<Cell>,
@@ -22,6 +22,20 @@ pub struct Row {
     pub time: u64,
     /// Its index into the tab's rows' extras (objects' design §15, 1.3); 0 for none.
     pub extras: u32,
+    /// The [`Grid`]'s written-cells mark while the row is in one (its cells from here on are the grid's fill for
+    /// it); kept in the row's padding so printing touches one cache line. Meaningless outside a grid, and not part
+    /// of a row's equality.
+    pub(crate) occ: u32,
+}
+
+impl PartialEq for Row {
+    fn eq(&self, other: &Row) -> bool {
+        self.cells == other.cells
+            && self.flags == other.flags
+            && self.damage == other.damage
+            && self.time == other.time
+            && self.extras == other.extras
+    }
 }
 
 impl Row {
@@ -32,6 +46,7 @@ impl Row {
             damage: 0,
             time: 0,
             extras: 0,
+            occ: 0,
         }
     }
 
@@ -118,7 +133,7 @@ impl Row {
 
 /// A screen of rows: a ring with its first row at `start`.
 ///
-/// Beside each row the grid keeps how far it may have been written since it was last erased whole (0.23.2, the
+/// With each row the grid keeps how far it may have been written since it was last erased whole (0.23.2, the
 /// 0.23.1 verify's question 1 (a)): every cell of a row from its mark (`occ`) on is exactly the row's fill, the
 /// erased cell it was last erased with ([`Cell::BLANK`], or a blank with the pen's background). Erasing, scrolling
 /// and scanning a row then cost the cells written in it, not the screen's width, so ED, SU, SD, IL and DL over rows
@@ -128,8 +143,6 @@ impl Row {
 #[derive(Clone, Debug)]
 pub struct Grid {
     rows: Vec<Row>,
-    /// Per physical row: its cells from here on are exactly its fill.
-    occ: Vec<usize>,
     /// Per physical row: the erased cell it was last erased with whole.
     fill: Vec<Cell>,
     start: usize,
@@ -146,7 +159,6 @@ impl Grid {
     pub fn new(cols: usize, rows: usize) -> Grid {
         Grid {
             rows: (0..rows).map(|_| Row::new(cols)).collect(),
-            occ: vec![0; rows],
             fill: vec![Cell::BLANK; rows],
             start: 0,
             cols,
@@ -194,8 +206,9 @@ impl Grid {
     #[inline]
     pub fn row_mut(&mut self, i: usize) -> &mut Row {
         let p = self.phys(i);
-        self.occ[p] = self.rows[p].cells.len();
-        &mut self.rows[p]
+        let r = &mut self.rows[p];
+        r.occ = r.cells.len() as u32;
+        r
     }
 
     /// A row whose cells the caller changes only before `end` (printing): its mark rises to `end` at most.
@@ -203,10 +216,20 @@ impl Grid {
     pub fn row_mut_upto(&mut self, i: usize, end: usize) -> &mut Row {
         let p = self.phys(i);
         let r = &mut self.rows[p];
-        let end = end.min(r.cells.len());
-        if self.occ[p] < end {
-            self.occ[p] = end;
+        let end = end.min(r.cells.len()) as u32;
+        if r.occ < end {
+            r.occ = end;
         }
+        r
+    }
+
+    /// Printing's row: the caller writes cell `col` alone, so its mark rises to `col + 1` at most (`col` is inside
+    /// the row: the caller indexes it).
+    #[inline]
+    pub fn row_mut_at(&mut self, i: usize, col: usize) -> &mut Row {
+        let p = self.phys(i);
+        let r = &mut self.rows[p];
+        r.occ = r.occ.max(col as u32 + 1);
         r
     }
 
@@ -227,7 +250,7 @@ impl Grid {
     /// How far row `i` may have been written: its cells from here on are exactly its fill.
     #[inline]
     pub fn occ(&self, i: usize) -> usize {
-        self.occ[self.phys(i)]
+        self.rows[self.phys(i)].occ as usize
     }
 
     /// The erased cell row `i` was last erased with whole: its cells from its mark on are this.
@@ -240,13 +263,15 @@ impl Grid {
     /// (the rest were its fill already).
     pub fn erased(&mut self, i: usize, from: usize, to: usize, wrote: usize, blank: Cell) {
         let p = self.phys(i);
-        let len = self.rows[p].cells.len();
+        let r = &mut self.rows[p];
+        let len = r.cells.len();
+        let mut occ = r.occ as usize;
         if blank != self.fill[p] {
-            self.occ[p] = self.occ[p].max(to.min(len));
+            occ = occ.max(to.min(len));
         } else if to >= len {
-            self.occ[p] = self.occ[p].min(from);
+            occ = occ.min(from);
         }
-        self.occ[p] = self.occ[p].min(len);
+        r.occ = occ.min(len) as u32;
         self.spend(wrote);
     }
 
@@ -261,7 +286,7 @@ impl Grid {
     pub fn exact_len(&self, i: usize) -> usize {
         let p = self.phys(i);
         let r = &self.rows[p];
-        let n = self.occ[p].min(r.cells.len());
+        let n = (r.occ as usize).min(r.cells.len());
         if self.fill[p] != Cell::BLANK && n < r.cells.len() {
             return r.cells.len(); // its last cell is its fill, which is not exactly blank
         }
@@ -275,7 +300,7 @@ impl Grid {
     pub fn holds_output(&self, i: usize) -> bool {
         let p = self.phys(i);
         let r = &self.rows[p];
-        let n = self.occ[p].min(r.cells.len());
+        let n = (r.occ as usize).min(r.cells.len());
         self.spend(n);
         r.extras != 0 || r.cells[..n].iter().any(|c| !c.is_erased_blank())
     }
@@ -289,7 +314,7 @@ impl Grid {
 
     fn reset_phys(&mut self, p: usize, cols: usize, blank: Cell, damage: u32) {
         let r = &mut self.rows[p];
-        let n = self.occ[p].min(r.cells.len());
+        let n = (r.occ as usize).min(r.cells.len());
         if blank == self.fill[p] && r.cells.len() == cols {
             r.cells[..n].fill(blank);
             r.flags = 0;
@@ -302,7 +327,7 @@ impl Grid {
             self.fill[p] = blank;
             self.spend(cols);
         }
-        self.occ[p] = 0;
+        self.rows[p].occ = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Row> {
@@ -350,7 +375,6 @@ impl Grid {
             b -= 1;
             let (pa, pb) = (self.phys(a), self.phys(b));
             self.rows.swap(pa, pb);
-            self.occ.swap(pa, pb);
             self.fill.swap(pa, pb);
             #[cfg(test)]
             self.moves.set(self.moves.get() + 2);
@@ -362,14 +386,15 @@ impl Grid {
     pub fn take_rows(&mut self) -> Vec<Row> {
         self.rows.rotate_left(self.start);
         self.start = 0;
-        self.occ.clear();
         self.fill.clear();
         std::mem::take(&mut self.rows)
     }
 
     /// Puts rows back, in order, at `cols` columns. They are marked written to their ends: they come from outside.
-    pub fn set_rows(&mut self, rows: Vec<Row>, cols: usize) {
-        self.occ = rows.iter().map(|r| r.cells.len()).collect();
+    pub fn set_rows(&mut self, mut rows: Vec<Row>, cols: usize) {
+        for r in &mut rows {
+            r.occ = r.cells.len() as u32;
+        }
         self.fill = vec![Cell::BLANK; rows.len()];
         self.rows = rows;
         self.start = 0;
@@ -381,7 +406,7 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn check_marks(&self) -> Result<(), String> {
         for (p, r) in self.rows.iter().enumerate() {
-            let (o, fill) = (self.occ[p], self.fill[p]);
+            let (o, fill) = (r.occ as usize, self.fill[p]);
             if !fill.is_erased_blank() {
                 return Err(format!("physical row {p}: its fill is not an erased blank"));
             }
@@ -400,6 +425,13 @@ impl Grid {
 mod tests {
     use super::*;
     use crate::cell::Color;
+
+    /// The written-cells mark lives in the row's padding (0.23.2): a row stays 48 bytes on 64-bit systems.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_row_is_48_bytes_with_its_mark() {
+        assert_eq!(std::mem::size_of::<Row>(), 48);
+    }
 
     /// The scroll's scan (eight cells at a time from the end) finds the last cell that is not exactly blank, whichever
     /// field differs and wherever it is, a width not a multiple of eight included.

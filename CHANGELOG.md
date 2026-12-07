@@ -53,7 +53,10 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
     after: DECALN 2,140 and 9 ms, ED 0 from home 1,580 and 49, ED 2 4,281 and 71, DECALN with ED 2 4,249 and 69, SU
     1,224 and 38, DECALN with SU 2,499 and 18, SD 1,911 and 9, IL from home 1,385 and 8; ED 2 with a background
     colour 39 ms. Tests pin each cost with the grid's own counters (test builds only), and every generated stream
-    now checks each row's mark.
+    now checks each row's mark. The mark lives in the row's padding (a row stays 48 bytes) and printing raises it
+    without a branch, so text pays little for it: in the A/B against 0.23.1, plain ASCII lines went from about 187
+    to 211 MB/s (the scroll erases only what was written) and printing alone (CR only) from about 360 to 330 MB/s
+    (the mark's cost).
   - The Q8 test covers all of U+3248 to U+324F; the m3 test's comment counts 12 bytes (193 cells); `width.rs` names
     U+2D7F and U+1171E as marks; the bench's REP lines are aligned; the 0.23.1 section's ASCII range and M3 bullet
     below are corrected.

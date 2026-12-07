@@ -175,6 +175,7 @@ impl Core {
                         damage: self.damage,
                         time: sb.time,
                         extras: sb.extras,
+                        occ: 0,
                     };
                     all.insert(0, r);
                     row += 1;
@@ -328,6 +329,7 @@ impl Core {
                     damage,
                     time: line.time,
                     extras: line.extras,
+                    occ: 0,
                 });
                 continue;
             }
@@ -375,6 +377,7 @@ impl Core {
                     damage,
                     time: line.time,
                     extras: 0,
+                    occ: 0,
                 });
                 if !more {
                     break;

@@ -71,9 +71,9 @@ impl Core {
             let (col, cols, pen) = (self.cur.col, self.cols, self.cur.pen);
             let (damage, now, row) = (self.damage, self.now, self.cur.row);
             let r = if self.alt_on {
-                self.alt.row_mut_upto(row, col + 1)
+                self.alt.row_mut_at(row, col)
             } else {
-                self.primary.row_mut_upto(row, col + 1)
+                self.primary.row_mut_at(row, col)
             };
             let cell = &mut r.cells[col];
             if cell.flags & (flags::WIDE | flags::SPACER) == 0 {
