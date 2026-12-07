@@ -1,10 +1,36 @@
 # Changelog
 
-## 0.23.1 (2026-12-05)
+## 0.23.1 (2026-12-07)
 
 Xiu as a real terminal, step 1: the emulator (O7·T10, design §19 step 1; C1 and its addendum's findings). Nothing
 changes in the window or the page yet: the emulator's screen is laid out natively and in the page at 0.23.4, and a
-tab runs a shell in it at 0.23.5.
+tab runs a shell in it at 0.23.5. Built 2026-12-05, reviewed and verified; the fix round of 2026-12-07 (below) answers
+the verify and rebases the step onto the C1 addendum and the corner's symbols.
+
+- **The fix round** (2026-12-07; the verify's DO NOT LAND of 2026-12-05 and your answers to its questions):
+  - **Rebased** onto main (the C1 addendum, the CI review's font test fix, the corner's symbols): the CHANGELOG the
+    one conflict, the sections below in landing order; the code's patch-id unchanged (`fd7f76aa`).
+  - **Seven tests the verify wrote, moved in** (its Blocking 2): M2's paid scan, M5's rows a scroll brings in, M8's
+    bytes given back by `take_events`, m3's 1049 saved cursor, objects' 1.3 on leaving 47, and 1.4's no-join on the
+    screen and in the scrollback; each fails with its part undone.
+  - **REP's budget carried across reads** (question 3 (a)): what a read leaves is carried to the next, at most one
+    screen of it, and a new tab starts with one screen, so a program that puts one `x CSI 65535 b` into each read
+    earns 16 cells a byte as one large read does (2.9 s a MiB before, 38 ms now; 12 ms from home).
+  - **vt100 as a second emulator in tests** (question 4 (a), design §16.1): vt100 0.18.1 (MIT), a dev-dependency
+    only, never shipped. `tests/vt100_differential.rs` feeds both 300 generated streams of 120 operations (text and
+    wide characters, the controls, cursor moves, erases, insertions and deletions, scrolls and regions, DECSC and
+    DECRC, 1049, SGR), comparing every row and the cursor after each one, then again in random reads; where vt100
+    differs from xterm on purpose the generator steers clear and says why. `XIU_VT100_SEEDS` asks for more (5,000
+    passed).
+  - **glibc's own width cases on Linux tabs** (question 8 (a), review m5), measured against glibc 2.39's `wcwidth`
+    for every code point: U+00AD 1, U+3164 2, U+FFA0 1, the prepended concatenation marks U+0605, U+070F, U+0890,
+    U+0891 and U+08E2 1, and U+3248 to U+324F 2. The other 215 differences (Unicode 16's new wide symbols, marks that
+    join a grapheme, some format controls) stay `unicode-width`'s, listed in `width.rs` for C3. Inbox ConPTY tabs
+    keep conhost's count.
+  - **The designs** (question 7 (a)): B1's clause in the shrink rule (design-4.5's inbox rule and design §5.8), and
+    the C1 addendum's proposed edits to design-4.5 and the objects design.
+  - **Plain ASCII stays short of §17's 200 MB/s** (question 2 (b)): landed at about 189 (183 to 187 in this round's
+    runs, on a loaded machine); the bench runs again with review m10's counting allocator before any arena.
 
 - **xiu-term** (new; no I/O and no threads; native and wasm32-unknown-unknown): a tab's emulator, bytes in, a screen
   out (design §5).
@@ -89,7 +115,10 @@ tab runs a shell in it at 0.23.5.
   `--ignored` when `XIU_C1_RECORDINGS` names their folders (18 resizes: every line kept, conhost's repaint changes no
   row); the recordings are not in the repository. 34 mutations of this step's rules (each reservation, the reader's
   carry, CAN and caps, the inbox rules, REP's clamp, ED 2 and 3, the cleaning of titles and pastes, NumLock, the
-  reply cap, the scroll's scan) and 31 of the review's fixes each make a test fail.
+  reply cap, the scroll's scan) and 31 of the review's fixes each make a test fail. After the fix round: 113 unit
+  tests (the verify's seven, two for REP's carried budget, two for glibc's widths) and the vt100 differential test;
+  the round's 24 undo checks: 23 make a test fail, and one survives as expected (a never-rewrap row's hidden tail
+  measured, equivalent in effect).
 - **The bench** (`cargo bench -p xiu-term`, design §17; release, 240 × 67, 64 KiB reads, best of five over 32 MiB):
 
   | Measure | Target | 0.23.1 |
@@ -107,11 +136,14 @@ tab runs a shell in it at 0.23.5.
   M3); a MiB of marks with the cluster table full of live clusters 15 ms, and of OSC 8 with the link table full 5 ms,
   one scan each (10 s and 0.6 s before M2); reflow with a full scrollback 26 ms narrower and 25 ms wider. Plain lines
   lose most of their time where a row goes into the scrollback: its text allocated (and the evicted one freed) and
-  the push (about 100 ns a line).
+  the push (about 100 ns a line). The fix round's runs (2026-12-07, the machine loaded at 20 to 44 %): ASCII 182 to
+  187 MB/s, SGR 105 to 112, dense 203 to 241, CJK and emoji 71 to 74 (the same with glibc's table and without it,
+  within the noise), REP in reads of one sequence 38 ms a MiB (12 ms from home).
 - **CI**: xiu-term is checked and built for wasm32-unknown-unknown in the xiu-web job.
-- **Licences** (D21): vte 0.15.0 (Apache-2.0 OR MIT; MIT taken), new to the lock; LICENSE.md counts 315 entries.
+- **Licences** (D21): vte 0.15.0 (Apache-2.0 OR MIT; MIT taken), new to the lock; for tests only, never shipped,
+  vt100 0.18.1 (MIT) and itoa 1.0.19 (MIT OR Apache-2.0; MIT taken). LICENSE.md counts 317 entries.
 
-## Unreleased: 0.23.0+symbols (the corner's symbols; the landing version is decided at merge)
+## The corner's symbols (2026-12-06, landed as 0.23.0+symbols, before 0.23.1)
 
 The user, 2026-12-06: "change the dots on the corner of the terminal to symbols about the same size, same effect, same
 deal, first one (left to right) is circle, triangle, square then X"; colours "RGBY" in that order; the square and the
@@ -142,7 +174,7 @@ Desktop/planning/logs/2026-12-06/xiu-corner-symbols/.
   clear outside, the alpha across its edge, fill and rim), the colours, the X's crossing, the snapshot flags and the
   window's and the page's arms; twelve of them were seen failing with their fix undone.
 
-## Unreleased: step 0's C1 addendum (before 0.23.1)
+## Step 0's C1 addendum (2026-12-05, before 0.23.1)
 
 Step 0's review and verify asked for a short C1 addendum, and you allowed it on C1's rules (objects' design §19,
 question 11). Its recordings and answers are in Desktop/planning/logs/2026-12-05/xiu-0.23.1/c1-addendum.md.
