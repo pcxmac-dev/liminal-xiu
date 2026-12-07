@@ -67,15 +67,21 @@ dependencies (`log`, `bitflags`, `cursor-icon`, `serde`) come only with features
 lock through it. vte is compiled into Xiu once the window and the page lay out its screen (0.23.4); its notice
 then goes into the notices file below with the rest.
 
+Tests only, never compiled into Xiu (a dev-dependency of xiu-term since the 0.23.1 fix round; the verify's question 4
+(a), D21): **vt100** 0.18.1 (MIT), a second emulator that the differential test compares xiu-term against, and its one
+dependency new to the lock, **itoa** 1.0.19 (MIT OR Apache-2.0; Liminal takes MIT). Its other dependencies, vte 0.15.0
+and unicode-width 0.2.3, are xiu-term's own. Neither is in a build, a wheel or the `.wasm`, so neither needs a notice.
+
 **Microsoft's ConPTY package** (`Microsoft.Windows.Console.ConPTY` 1.25.261109001 from nuget.org, `conpty.dll` and
 `OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
 outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
 asked first and would carry its MIT notice.
 
-The lock file holds 315 `[[package]]` entries (counted 2026-12-05 at 0.23.1, two more than at 0.23.0: xiu-term and vte):
-8 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty, xiu-pty-host and xiu-term in this repository, xiu-demos
-from plugin-xiu-demos) and 307 third-party crates. Their licence families, as each crate declares them (recounted
-2026-12-05 from `cargo metadata --locked`; vte the one new): MIT OR Apache-2.0 in its spellings (187), MIT (64),
+The lock file holds 317 `[[package]]` entries (counted 2026-12-07 at 0.23.1, four more than at 0.23.0: xiu-term and vte,
+and the tests' vt100 and itoa): 8 are ours (xiu-core, xiu-scheme, xiu-render, xiu-app, xiu-pty, xiu-pty-host and
+xiu-term in this repository, xiu-demos from plugin-xiu-demos) and 309 third-party crates. Their licence families, as
+each crate declares them (recounted 2026-12-05 from `cargo metadata --locked`, vte the one new; vt100 and itoa added
+2026-12-07 from their manifests): MIT OR Apache-2.0 in its spellings (188), MIT (65),
 Apache-2.0 (11), Unlicense OR MIT (6), choices including Zlib (17), Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 (4), Zlib (3), BSD-3-Clause (2), BSD-2-Clause (1), ISC (1), BSL-1.0 (2: clipboard-win and error-code, Windows),
 Apache-2.0 AND MIT (1), (MIT OR Apache-2.0) AND Unicode-3.0 (1: unicode-ident, Unicode data), choices offering BSD or

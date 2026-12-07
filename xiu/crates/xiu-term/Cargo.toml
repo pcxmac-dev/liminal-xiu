@@ -15,6 +15,11 @@ vte = { version = "0.15", default-features = false, features = ["std"] }
 memchr = "2.8"
 unicode-width.workspace = true
 
+# tests only, never shipped (D21): a second emulator to compare against (design §16.1; the verify's question 4 (a)).
+# vt100 is MIT; it brings itoa (MIT OR Apache-2.0, MIT taken) and shares our vte and unicode-width
+[dev-dependencies]
+vt100 = { version = "0.18", default-features = false, features = ["std"] }
+
 # design §17's emulator measures, in-process on generated buffers (`cargo bench -p xiu-term`); starts nothing
 [[bench]]
 name = "term"
