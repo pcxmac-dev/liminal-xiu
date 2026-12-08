@@ -27,6 +27,14 @@ Desktop/planning/logs/2026-12-07/xiu-symbol-controls/.
 - **Snapshot**: `--as-browser` draws the triangle and the X grey, and `--no-full-screen` (with it) the square too;
   `--controls`, `--hover`, `--press`, `--maximised`, `--square` and `--cross` are gone. `--help` says what each
   symbol does.
+- **Review fixes** (review.md and fix.md beside the logs): a finger held 500 ms or longer (`controls::HOLD_MS`,
+  touch.js's long press, which is a right click) on the triangle, the square or the X does nothing when it lifts, so
+  a long press can no longer close or minimise the window (the circle is not timed; a pen's barrel button still taps
+  natively); the second press of a strip's double click that lands on the X's target maximises or restores instead of
+  arming the X; the page no longer follows `fullscreenchange` or feeds full screen to the pointer (nothing drawn or
+  hit depends on it since the restore glyph went); the painter's symbols are made in one place
+  (`toggle::symbols`) and their colours tested there; `--help` says the square is grey where a page may not go full
+  screen, and that a long press does nothing.
 - **Tests**: what a click and a tap on each symbol do natively and in a browser (with and without full screen), the
   colours following what each can do and never a click, the cursor per symbol and host, the old buttons' corner now
   the strip's, the zones and the smallest window; the window's and the page's arms pinned by their source; the

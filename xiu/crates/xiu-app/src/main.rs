@@ -122,10 +122,9 @@ mod web_input_source {
         assert!(SOURCE.contains("text: &text,") && SOURCE.contains("value: &area.value(),"));
         assert!(SOURCE.contains("\"blur\",\r\n") || SOURCE.contains("\"blur\",\n"));
         assert!(SOURCE.contains("set_timeout_with_callback_and_timeout_and_arguments_0"));
-        // full screen's change, by its standard name and WebKit's
-        assert!(
-            SOURCE.contains("for name in [\"fullscreenchange\", \"webkitfullscreenchange\"] {")
-        );
+        // full screen's change is not followed (2026-12-07, the review's m4): nothing drawn or
+        // hit in a page depends on it since the restore glyph went
+        assert!(!SOURCE.contains("fullscreenchange") && !SOURCE.contains("fn follow_full_screen"));
         assert!(
             SOURCE.contains(".dyn_ref::<InputEvent>()\n")
                 || SOURCE.contains(".dyn_ref::<InputEvent>()\r\n")
@@ -275,11 +274,9 @@ let b = \"//\"; "
             "const EXIT_FULL_SCREEN: [&str; 2] = [\"exitFullscreen\", \"webkitExitFullscreen\"];",
             // a refusal is followed and logged, never an uncaught rejection
             "if let Ok(promise) = returned.dyn_into::<Promise>() { wasm_bindgen_futures::spawn_local(async move { if let Err(e) = JsFuture::from(promise).await { log::warn!(\"{refused}: {e:?}\"); } }); }",
-            "web_input::follow_full_screen(&window);",
             "self.pointer.set_maximise(allowed);",
             ".and_then(|d| member(&d, &FULL_SCREEN_ENABLED)) .is_some_and(|v| v.as_bool() == Some(true))",
             "Some(other) => log::debug!(\"{other:?}: not in a browser\"),",
-            "let restore = self.pointer.set_restore(full_screen());",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
         ] {
             assert!(w.contains(pinned), "web.rs: {pinned}");
@@ -301,6 +298,9 @@ let b = \"//\"; "
             "ToggleSquare",
             "ToggleCross",
             "pointer.controls()",
+            // full screen is not followed: nothing drawn or hit depends on it (the review's m4)
+            "follow_full_screen",
+            "set_restore(",
         ] {
             assert!(!w.contains(never), "web.rs: {never}");
         }

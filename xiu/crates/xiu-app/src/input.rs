@@ -92,7 +92,8 @@ pub fn is_overlay_shortcut(
 
 /// What a pointer event (the mouse moving, leaving, its main button, a finger) does to the symbols,
 /// the window's controls, its top strip and its border (`xiu_core::controls`), `now` milliseconds
-/// into the window's clock (for a double click); none for an event that is not the pointer's.
+/// into the window's clock (for a double click, and to tell a finger's tap from its long press,
+/// [`xiu_core::controls::HOLD_MS`]); none for an event that is not the pointer's.
 /// Positions are in physical pixels, natively and in a browser. Where the window is on the screen
 /// is the pointer's too: two presses on the strip are compared on the screen
 /// ([`Pointer::window_at`]).
@@ -112,8 +113,8 @@ pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome
         WindowEvent::Touch(t) => {
             let (x, y) = (t.location.x, t.location.y);
             match t.phase {
-                TouchPhase::Started => p.touch_started(t.id, x, y),
-                TouchPhase::Ended => p.touch_ended(t.id, x, y),
+                TouchPhase::Started => p.touch_started(t.id, x, y, now),
+                TouchPhase::Ended => p.touch_ended(t.id, x, y, now),
                 TouchPhase::Cancelled => p.touch_cancelled(t.id),
                 TouchPhase::Moved => Outcome::default(),
             }
@@ -124,7 +125,7 @@ pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome
 }
 
 /// winit's cursor for the pointer's look: the hand over a symbol that acts, the OS's sizing arrows
-/// on the border, the arrow elsewhere (a grey symbol too).
+/// on the border, the arrow elsewhere (a symbol that cannot act too).
 pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
     match cursor {
         Cursor::Default => CursorIcon::Default,
@@ -688,5 +689,62 @@ mod tests {
         assert_eq!(w.rows(px(15.0), 20), 0);
         assert_eq!(w.rows(px(15.0), 20), 1);
         assert_eq!(w.rows(px(10.0), 20), 1);
+    }
+
+    /// The review's m2 (2026-12-07): a touch the system cancels (a gesture, a palm) on the X, or
+    /// on any symbol, does nothing, and a later lift of that finger does nothing either.
+    #[test]
+    fn a_cancelled_touch_on_a_symbol_does_nothing_and_its_later_lift_neither() {
+        use xiu_core::controls::{Symbol, symbol};
+        for scale in [1.0, 2.0] {
+            for sym in Symbol::ALL {
+                let mut t = native(scale);
+                let c = symbol(sym, scale);
+                pointer(&mut t, &touch(TouchPhase::Started, 5, c.x, c.y), 0.0);
+                assert!(t.held(), "{scale} {sym:?}");
+                let cancelled = pointer(&mut t, &touch(TouchPhase::Cancelled, 5, c.x, c.y), 50.0);
+                assert_eq!(cancelled.unwrap().action, None, "{scale} {sym:?}");
+                assert!(!t.held(), "{scale} {sym:?}");
+                let lifted = pointer(&mut t, &touch(TouchPhase::Ended, 5, c.x, c.y), 80.0);
+                assert_eq!(lifted.unwrap().action, None, "{scale} {sym:?}");
+            }
+        }
+    }
+
+    /// The review's M1 (2026-12-07), through winit's own `Touch` events: a finger held on the
+    /// triangle, the square or the X for 500 ms or longer (a long press, a right click) does
+    /// nothing; at 499 ms it is a tap. The circle is not timed. Natively and in a browser.
+    #[test]
+    fn through_winit_s_touch_events_a_long_press_on_a_window_control_does_nothing() {
+        use xiu_core::controls::{Symbol, symbol};
+        for host in [Host::Native, Host::Browser] {
+            let tap = |sym: Symbol, held: f64| {
+                let mut layout = Layout::new(host);
+                layout.size = (1280, 720);
+                let mut t = Pointer::new(layout, DoubleClick::default());
+                let c = symbol(sym, 1.0);
+                pointer(&mut t, &touch(TouchPhase::Started, 8, c.x, c.y), 1000.0);
+                pointer(&mut t, &touch(TouchPhase::Moved, 8, c.x + 1.0, c.y), 1100.0);
+                let up = touch(TouchPhase::Ended, 8, c.x + 1.0, c.y);
+                pointer(&mut t, &up, 1000.0 + held).unwrap().action
+            };
+            let acts = |sym: Symbol| match (host, sym) {
+                (_, Symbol::Circle) => Some(Action::ToggleOverlay),
+                (Host::Native, Symbol::Triangle) => Some(Action::Minimise),
+                (_, Symbol::Square) => Some(Action::MaximiseRestore),
+                (Host::Native, Symbol::Cross) => Some(Action::Close),
+                _ => None,
+            };
+            for sym in Symbol::ALL {
+                assert_eq!(tap(sym, 499.0), acts(sym), "{host:?} {sym:?}: 499 ms");
+                let long = if sym == Symbol::Circle {
+                    acts(sym)
+                } else {
+                    None
+                };
+                assert_eq!(tap(sym, 500.0), long, "{host:?} {sym:?}: 500 ms");
+                assert_eq!(tap(sym, 3000.0), long, "{host:?} {sym:?}: 3 s");
+            }
+        }
     }
 }

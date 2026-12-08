@@ -28,7 +28,8 @@
 //! the document's full screen it keeps the focus. Each member is the standard one, or WebKit's
 //! prefixed one where a browser has only that (Safari before 16.4), as winit's own full screen
 //! does; a request the browser refuses is logged (its promise is followed, never left an uncaught
-//! rejection). Every change of full screen (the square, Esc, the browser's own) draws a frame.
+//! rejection). A change of full screen (the square, Esc, the browser's own) that resizes the
+//! canvas draws a frame, as any resize does; nothing else drawn depends on it.
 //! Where a page may not go full screen (`document.fullscreenEnabled` is false: an iframe without
 //! `allow="fullscreen"`, a browser with no full screen for a page), the square is drawn grey and
 //! does nothing, as the triangle and the X.
@@ -184,12 +185,9 @@ impl WebXiu {
             log::warn!("no textarea for typing could be made: keys go to the canvas");
             let _ = canvas.focus();
         }
-        // in or out of full screen, by the square, Esc or the browser: a frame is drawn for the
-        // page as it is now
-        web_input::follow_full_screen(&window);
         let allowed = full_screen_allowed();
         if !allowed {
-            log::info!("this page may not go full screen: maximise is disabled");
+            log::info!("this page may not go full screen: the square is grey");
         }
         self.pointer.set_maximise(allowed);
         let scale = window.scale_factor();
@@ -276,11 +274,11 @@ impl WebXiu {
             return;
         }
         renderer.resize((size.width, size.height));
-        // the symbols follow the canvas's size and the page in or out of full screen (also left by
-        // Esc, or by the browser)
-        let mut moved = self.pointer.set_size((size.width, size.height));
-        let restore = self.pointer.set_restore(full_screen());
-        moved.cursor = restore.cursor.or(moved.cursor);
+        // the symbols follow the canvas's size; nothing drawn or hit depends on full screen (a
+        // page has no resizing border, and the square looks the same in it or not), so the page's
+        // full screen is not followed: a change of it that resizes the canvas draws a frame, as
+        // any resize does
+        let moved = self.pointer.set_size((size.width, size.height));
         show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);

@@ -97,8 +97,10 @@ The red circle hides the shell's text and the grey one shows it (click or tap it
 Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed reaches the shell. The
 other three are the window's controls: the green triangle minimises the window, the blue square
 maximises it or restores it, and the yellow X closes it. In a browser the square switches full
-screen on and off, and the triangle and the X are grey and do nothing. The window is moved by its
-top strip (a double click there maximises or restores it) and resized from its edges.
+screen on and off (grey, doing nothing, where the page may not go full screen), and the triangle and
+the X are grey and do nothing. A finger held on the triangle, the square or the X for half a second
+or longer is a long press and does nothing. The window is moved by its top strip (a double click
+there maximises or restores it) and resized from its edges.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -281,6 +283,13 @@ mod tests {
              it, and the yellow X closes it"
         ));
         assert!(flat.contains("the triangle and the X are grey and do nothing"));
+        // the square grey where a page may not go full screen, and a long press (the review's m5
+        // and M1, 2026-12-07)
+        assert!(flat.contains("(grey, doing nothing, where the page may not go full screen)"));
+        assert!(flat.contains(
+            "A finger held on the triangle, the square or the X for half a second or longer is a \
+             long press and does nothing."
+        ));
         for gone in [
             "--controls",
             "--hover",

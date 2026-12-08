@@ -26,7 +26,7 @@
 //! polygon of [`segments`] sides, the X two strokes), each drawn as rings offset from its edge:
 //! the radial [`profile`] the circle always had, measured from each edge inwards.
 
-use xiu_core::controls::Symbol;
+use xiu_core::controls::{self, Chrome, Symbol};
 use xiu_core::overlay::{self, Circle};
 
 use crate::backdrop::{VERTEX_FLOATS, linear};
@@ -284,6 +284,25 @@ pub fn triangles(
         }
     }
     out
+}
+
+/// The four symbols' triangles, left to right, as the painter draws them over the scheme: each in
+/// its own box at `scale`, coloured as `chrome` says it is ([`Chrome::lit`]: the circle red while
+/// the shell's text is shown, the triangle, the square and the X while each can act) and grey
+/// otherwise.
+pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<f32> {
+    let mut shapes = Vec::new();
+    for symbol in Symbol::ALL {
+        shapes.extend(triangles(
+            controls::symbol(symbol, scale),
+            symbol,
+            chrome.lit(symbol),
+            scale,
+            size,
+            srgb,
+        ));
+    }
+    shapes
 }
 
 #[cfg(test)]
@@ -656,6 +675,53 @@ mod tests {
             assert_eq!(plain.len(), srgb.len());
             assert!(srgb[3] < plain[3], "{sym:?}");
             assert_eq!(srgb[5], plain[5], "alpha is not converted");
+        }
+    }
+
+    /// The review's m3 (2026-12-07): the painter's shapes colour each symbol as the user's rule
+    /// says, written out here rather than read from `Chrome::lit`: natively the triangle green,
+    /// the square blue and the X yellow always; in a browser the triangle and the X grey, the
+    /// square blue only where the page may go full screen; the circle red only while the text is
+    /// shown. The colour at each symbol's centre is its fill's.
+    #[test]
+    fn the_painter_colours_each_symbol_as_what_it_can_do_where_xiu_runs() {
+        use xiu_core::controls::Host;
+        let size = (480, 96);
+        for s in [1.0, 2.0] {
+            for overlay in [true, false] {
+                let red = if overlay { ON_FILL } else { OFF_FILL };
+                for (host, full_screen, want) in [
+                    (
+                        Host::Native,
+                        true,
+                        [red, GREEN_FILL, BLUE_FILL, YELLOW_FILL],
+                    ),
+                    (Host::Browser, true, [red, OFF_FILL, BLUE_FILL, OFF_FILL]),
+                    (Host::Browser, false, [red, OFF_FILL, OFF_FILL, OFF_FILL]),
+                ] {
+                    let chrome = Chrome::new(overlay, host, full_screen);
+                    let pts = points(&symbols(chrome, s, size, false), size);
+                    for (sym, want) in Symbol::ALL.into_iter().zip(want) {
+                        let c = symbol(sym, s);
+                        let (rgb, alpha) = sample(&pts, c.x, c.y).expect("drawn");
+                        let got = rgb.map(|v| v.round() as u8);
+                        assert_eq!(
+                            (got[0], got[1], got[2]),
+                            want,
+                            "{s} {overlay} {host:?} {full_screen} {sym:?}"
+                        );
+                        assert!((alpha - 1.0).abs() < 1e-6);
+                    }
+                    // and the same shapes, in the same order, as each symbol drawn alone
+                    let alone: Vec<f32> = Symbol::ALL
+                        .into_iter()
+                        .flat_map(|sym| {
+                            triangles(symbol(sym, s), sym, chrome.lit(sym), s, size, false)
+                        })
+                        .collect();
+                    assert_eq!(symbols(chrome, s, size, false), alone);
+                }
+            }
         }
     }
 }

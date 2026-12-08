@@ -11,7 +11,7 @@ use glyphon::{
     RasterizedCustomGlyph, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
     Viewport, fontdb,
 };
-use xiu_core::controls::{self, Chrome, Symbol};
+use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
@@ -251,7 +251,7 @@ pub struct Painter {
     /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
     /// schemes ([`Painter::set_schemes`]).
     host: Host,
-    /// Xiu's own shapes over the scheme: the four symbols and the controls.
+    /// Xiu's own shapes over the scheme: the four symbols ([`toggle::symbols`]).
     backdrop: Backdrop,
     /// Told before every frame whether the shell's text is shown (0.22.6): none until the app
     /// hands them over with its schemes ([`Painter::set_schemes`]).
@@ -448,18 +448,7 @@ impl Painter {
         );
         // the four symbols (the overlay's circle, the triangle, the square, the X), drawn over
         // the scheme in the same pass
-        let srgb = self.backdrop.srgb();
-        let mut shapes = Vec::new();
-        for symbol in Symbol::ALL {
-            shapes.extend(toggle::triangles(
-                controls::symbol(symbol, self.scale),
-                symbol,
-                chrome.lit(symbol),
-                self.scale,
-                size,
-                srgb,
-            ));
-        }
+        let shapes = toggle::symbols(chrome, self.scale, size, self.backdrop.srgb());
         self.backdrop.prepare(device, queue, &shapes);
         let mut cache = std::mem::take(&mut self.prepared);
         let changed = cache.frame(view, size, self.scale, || {

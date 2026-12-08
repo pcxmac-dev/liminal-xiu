@@ -78,7 +78,7 @@ or tap it (an invisible square 30 px across centred on it, clamped to the corner
 triangle's begins, takes the click), or press
 Ctrl+Shift+` (the key left of 1, whatever the layout puts there; never while an input method has that key, so on a
 Japanese keyboard, where it is 半角/全角, the circle); while the text is shown, `overlay off` hides it too. The pointer
-turns to a hand over the square, and the text starts below it (35 px down at scale 1), so nothing is ever drawn under
+turns to a hand over that target, and the text starts below it (35 px down at scale 1), so nothing is ever drawn under
 the circle or where a click on it lands. The animation behind stays.
 While the text is hidden nothing typed reaches the shell (keys, text, pastes, an input method's composition, the
 wheel): natively the input method is off, and in a browser Xiu's textarea is read-only, so it holds no text and a
@@ -107,7 +107,12 @@ maximised or not, the pointer is a hand over a symbol that acts and the arrow ov
 shortcut for the three. In a browser the square switches the page to full screen and back, and the triangle and the X
 are grey and do nothing, as a page can neither minimise nor close its window; so is the square where the page may not
 go full screen (`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full screen for a
-page). Until 2026-12-07 the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner,
+page). A finger lifted from the triangle, the square or the X acts only as a tap: held there 500 ms or longer (a
+long press, which is a right click by the touch rule of 2026-11-10, and a right click does nothing on a symbol) it does
+nothing; the circle is not timed. A pen comes natively as a finger (winit sends Windows' pen input as touch, without
+its barrel button), so a pen pressed with its barrel button still taps. The second press of a double click on the top
+strip that lands on the X's target (it meets the strip at 89 px) is the strip's: it maximises or restores and never
+closes. Until 2026-12-07 the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner,
 and the square and the X only lit or greyed; the buttons are gone and nothing is drawn in that corner. The window has
 no OS title bar or frame: it is moved by dragging its top strip (32 px, outside the symbols' targets, which end at
 89 px; a double click there maximises or restores it, as Windows does: two presses close together on the screen) and

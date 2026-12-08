@@ -120,7 +120,7 @@ impl Symbol {
         }
     }
 
-    /// Its name, as the logs say it.
+    /// Its name in English, for tests and messages.
     pub fn name(self) -> &'static str {
         match self {
             Symbol::Circle => "circle",
@@ -176,6 +176,15 @@ pub const DOUBLE_CLICK_MS: f64 = 500.0;
 /// must land in at scale 1 (Windows' SM_CXDOUBLECLK across and SM_CYDOUBLECLK down, both 4 by
 /// default).
 pub const DOUBLE_CLICK_PX: f64 = 4.0;
+
+/// A finger held this long (milliseconds) or longer on the triangle, the square or the X is a
+/// long press, not a tap: its lift does nothing. The user's touch rule (2026-11-10) is that a long
+/// press is a right click, and a right click on a symbol does nothing; libs' `touch.js` holds for
+/// the same 500 ms. The circle is not timed ("circle remains the same", 2026-12-07): a finger
+/// lifted on it toggles the text however long it was held, as before. A pen natively comes as a
+/// finger (winit 0.30 sends Windows' pen input as `Touch`, without its barrel button), so a pen
+/// pressed with its barrel button still taps.
+pub const HOLD_MS: f64 = 500.0;
 
 /// Where Xiu runs: its own window, or a browser's page (which cannot be minimised or closed by
 /// the page, or moved and resized by it).
@@ -394,7 +403,9 @@ pub enum Action {
 /// The pointer's look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cursor {
-    /// The arrow: on the shell's text, the top strip, and a grey symbol (it does nothing).
+    /// The arrow: on the shell's text, the top strip, and a symbol that cannot act here (the
+    /// triangle and the X in a browser, the square where a page may not go full screen). The
+    /// circle, grey while the text is hidden, still acts and shows the hand.
     Default,
     /// The hand: on a symbol that acts.
     Hand,
@@ -448,7 +459,8 @@ impl DoubleClick {
 /// held press began on, the finger that touched one, and the last press on the top strip (for a
 /// double click). A click acts when the button is pressed and released on the same symbol (a press
 /// that slides off and is released elsewhere does nothing, as with any button); a tap likewise,
-/// one finger at a time; a grey symbol takes neither. A press on the top strip moves the window and
+/// one finger at a time (a long press on the triangle, the square or the X does nothing:
+/// [`HOLD_MS`]); a symbol that cannot act takes neither. A press on the top strip moves the window and
 /// one on the border resizes it, at once (the OS takes the pointer). A press elsewhere is not the
 /// symbols': the window gives the shell its focus as before.
 #[derive(Clone, Debug)]
@@ -460,8 +472,8 @@ pub struct Pointer {
     at: Option<(f64, f64)>,
     /// A press of the main button began on this symbol.
     armed: Option<Symbol>,
-    /// The finger whose touch began on a symbol, and that symbol.
-    finger: Option<(u64, Symbol)>,
+    /// The finger whose touch began on a symbol, that symbol, and when (milliseconds).
+    finger: Option<(u64, Symbol, f64)>,
     /// The last press on the top strip: when (milliseconds) and where on the screen (the press
     /// plus [`Pointer::origin`] then).
     last_drag: Option<(f64, f64, f64)>,
@@ -587,10 +599,25 @@ impl Pointer {
         self.outcome(before, None)
     }
 
+    /// Whether a press at (`x`, `y`) at `now` is the second of a double click on the top strip:
+    /// close enough in time and, on the screen, in place to the last press there.
+    fn completes_double(&self, x: f64, y: f64, now: f64) -> bool {
+        let s = scale_of(self.layout.scale);
+        let (half_x, half_y) = (self.double.px * s / 2.0, self.double.py * s / 2.0);
+        let (sx, sy) = (x + self.origin.0, y + self.origin.1);
+        self.last_drag.is_some_and(|(t0, x0, y0)| {
+            (0.0..=self.double.ms).contains(&(now - t0))
+                && (sx - x0).abs() <= half_x
+                && (sy - y0).abs() <= half_y
+        })
+    }
+
     /// The main button was pressed where the mouse is, `now` milliseconds into the window's
     /// clock: on a symbol that acts it is armed; on the top strip the window is moved, or
     /// maximised or restored when it is the second press of a double click there; on the border
-    /// it is resized.
+    /// it is resized. The second press of a strip's double click that lands on a symbol's target
+    /// (the X's meets the strip at 89 px with no gap) is still the strip's: it maximises or
+    /// restores, and never arms the symbol.
     pub fn pressed(&mut self, now: f64) -> Outcome {
         let before = self.state();
         self.armed = None;
@@ -600,21 +627,16 @@ impl Pointer {
         let mut action = None;
         let mut strip_press = None;
         match self.layout.zone(x, y) {
+            Zone::Symbol(_) if self.completes_double(x, y, now) => {
+                action = Some(Action::MaximiseRestore);
+            }
             Zone::Symbol(sym) if self.layout.usable(sym) => self.armed = Some(sym),
             Zone::Drag => {
-                let s = scale_of(self.layout.scale);
-                let (half_x, half_y) = (self.double.px * s / 2.0, self.double.py * s / 2.0);
-                let (sx, sy) = (x + self.origin.0, y + self.origin.1);
-                let double = self.last_drag.is_some_and(|(t0, x0, y0)| {
-                    (0.0..=self.double.ms).contains(&(now - t0))
-                        && (sx - x0).abs() <= half_x
-                        && (sy - y0).abs() <= half_y
-                });
-                if double {
+                if self.completes_double(x, y, now) {
                     action = Some(Action::MaximiseRestore);
                 } else {
                     action = Some(Action::Drag);
-                    strip_press = Some((now, sx, sy));
+                    strip_press = Some((now, x + self.origin.0, y + self.origin.1));
                 }
             }
             Zone::Resize(edge) => action = Some(Action::Resize(edge)),
@@ -637,30 +659,34 @@ impl Pointer {
         self.outcome(before, action)
     }
 
-    /// A finger touched the surface at (`x`, `y`): one that lands on a symbol that acts is
-    /// followed, unless another finger is followed already. A finger does not move or resize the
-    /// window.
-    pub fn touch_started(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
+    /// A finger touched the surface at (`x`, `y`), `now` milliseconds into the window's clock: one
+    /// that lands on a symbol that acts is followed, unless another finger is followed already. A
+    /// finger does not move or resize the window.
+    pub fn touch_started(&mut self, finger: u64, x: f64, y: f64, now: f64) -> Outcome {
         let before = self.state();
         if self.finger.is_none()
             && let Some(sym) = self.usable_at(x, y)
         {
-            self.finger = Some((finger, sym));
+            self.finger = Some((finger, sym, now));
         }
         self.outcome(before, None)
     }
 
-    /// A finger was lifted at (`x`, `y`): the followed one lifted on its symbol acts.
-    pub fn touch_ended(&mut self, finger: u64, x: f64, y: f64) -> Outcome {
+    /// A finger was lifted at (`x`, `y`), `now` milliseconds into the window's clock: the followed
+    /// one lifted on its symbol acts, if it was a tap. On the triangle, the square and the X a
+    /// finger held [`HOLD_MS`] or longer is a long press (a right click, which does nothing there)
+    /// and does nothing; so does a lift the clock puts before its touch. The circle is not timed.
+    pub fn touch_ended(&mut self, finger: u64, x: f64, y: f64, now: f64) -> Outcome {
         let before = self.state();
-        let Some((id, sym)) = self.finger else {
+        let Some((id, sym, began)) = self.finger else {
             return self.outcome(before, None);
         };
         if id != finger {
             return self.outcome(before, None);
         }
         self.finger = None;
-        let action = (self.layout.zone(x, y) == Zone::Symbol(sym)).then(|| sym.action());
+        let tap = sym == Symbol::Circle || (0.0..HOLD_MS).contains(&(now - began));
+        let action = (tap && self.layout.zone(x, y) == Zone::Symbol(sym)).then(|| sym.action());
         self.outcome(before, action)
     }
 
@@ -668,7 +694,7 @@ impl Pointer {
     /// longer followed, and nothing acts.
     pub fn touch_cancelled(&mut self, finger: u64) -> Outcome {
         let before = self.state();
-        if self.finger.is_some_and(|(id, _)| id == finger) {
+        if self.finger.is_some_and(|(id, ..)| id == finger) {
             self.finger = None;
         }
         self.outcome(before, None)
@@ -712,8 +738,8 @@ mod tests {
     }
 
     fn tap(p: &mut Pointer, finger: u64, (x, y): (f64, f64)) -> Option<Action> {
-        p.touch_started(finger, x, y);
-        p.touch_ended(finger, x, y).action
+        p.touch_started(finger, x, y, 0.0);
+        p.touch_ended(finger, x, y, 100.0).action
     }
 
     fn centre(sym: Symbol, s: f64) -> (f64, f64) {
@@ -907,9 +933,13 @@ mod tests {
                     let up = p.released();
                     assert_eq!(up.action, want, "{s} {sym:?} {full_screen}");
                     assert!(!up.redraw, "{s} {sym:?}: its colour stays");
-                    p.touch_started(3, at.0, at.1);
+                    p.touch_started(3, at.0, at.1, 0.0);
                     assert_eq!(p.held(), hand, "{s} {sym:?}: a finger");
-                    assert_eq!(p.touch_ended(3, at.0, at.1).action, want, "{s} {sym:?}");
+                    assert_eq!(
+                        p.touch_ended(3, at.0, at.1, 100.0).action,
+                        want,
+                        "{s} {sym:?}"
+                    );
                 }
             }
         }
@@ -1066,10 +1096,11 @@ mod tests {
 
     #[test]
     fn the_smallest_window_has_the_symbols_and_a_strip_beside_them() {
-        assert!(
-            MIN_SIZE_PX.0 >= SYMBOLS_END_X_PX + 3.0 * 46.0,
-            "as on 2026-12-06"
-        );
+        // kept at 2026-12-06's size though the caption buttons that set it went (the builder's
+        // pick 4); what it needs now: the symbols' targets, then a stretch of strip to move the
+        // window by (at least 100 px) before the top-right corner's diagonal resize
+        assert_eq!(MIN_SIZE_PX, (240.0, 100.0));
+        assert!(MIN_SIZE_PX.0 - SYMBOLS_END_X_PX - RESIZE_CORNER_PX >= 100.0);
         assert!(MIN_SIZE_PX.1 > f64::from(text_top_px(1.0)) + DRAG_STRIP_PX);
         let mut s: f64 = 1.0;
         while s <= 4.0 {
@@ -1214,8 +1245,8 @@ mod tests {
             p.moved(x.0, x.1);
             assert_eq!(p.released().action, Some(Action::Close), "{s}");
             // a finger lifted off its symbol
-            p.touch_started(4, sq.0, sq.1);
-            assert_eq!(p.touch_ended(4, x.0, x.1).action, None, "{s}");
+            p.touch_started(4, sq.0, sq.1, 0.0);
+            assert_eq!(p.touch_ended(4, x.0, x.1, 100.0).action, None, "{s}");
         }
     }
 
@@ -1498,14 +1529,14 @@ mod tests {
             let red = circle(s);
             // past the circle's edge, in the target: a finger hits, as the mouse does
             let (x, y) = (red.x + red.r + 2.0 * s, red.y);
-            p.touch_started(1, x, y);
+            p.touch_started(1, x, y, 0.0);
             assert!(p.held(), "{s}");
             // a second finger on the X is not followed: its lift does nothing
             let cross = centre(Symbol::Cross, s);
-            p.touch_started(2, cross.0, cross.1);
-            assert_eq!(p.touch_ended(2, cross.0, cross.1).action, None);
+            p.touch_started(2, cross.0, cross.1, 0.0);
+            assert_eq!(p.touch_ended(2, cross.0, cross.1, 100.0).action, None);
             assert_eq!(
-                p.touch_ended(1, red.x, red.y).action,
+                p.touch_ended(1, red.x, red.y, 100.0).action,
                 Some(Action::ToggleOverlay)
             );
             assert!(!p.held());
@@ -1521,15 +1552,118 @@ mod tests {
             );
             // the strip and the border: a finger does not move or resize the window
             for (tx, ty) in [(600.0 * s, 10.0 * s), (0.0, 300.0 * s)] {
-                assert_eq!(p.touch_started(5, tx, ty), Outcome::default());
+                assert_eq!(p.touch_started(5, tx, ty, 0.0), Outcome::default());
                 assert!(!p.held());
-                assert_eq!(p.touch_ended(5, tx, ty), Outcome::default());
+                assert_eq!(p.touch_ended(5, tx, ty, 100.0), Outcome::default());
             }
             // a cancelled touch acts on nothing and frees the symbols for the next
-            p.touch_started(6, red.x, red.y);
+            p.touch_started(6, red.x, red.y, 0.0);
             assert_eq!(p.touch_cancelled(6), Outcome::default());
-            assert_eq!(p.touch_ended(6, red.x, red.y).action, None);
+            assert_eq!(p.touch_ended(6, red.x, red.y, 100.0).action, None);
             assert_eq!(tap(&mut p, 7, (red.x, red.y)), Some(Action::ToggleOverlay));
+        }
+    }
+
+    /// The review's M1 (2026-12-07): the user's touch rule is that a long press is a right click,
+    /// and a right click on a symbol does nothing, so a finger held on the triangle, the square or
+    /// the X for [`HOLD_MS`] (500 ms, as touch.js) or longer does nothing when it lifts; 499 ms is
+    /// still a tap. The circle is not timed ("circle remains the same").
+    #[test]
+    fn a_long_press_on_the_triangle_the_square_or_the_x_does_nothing_and_a_tap_acts() {
+        assert_eq!(HOLD_MS, 500.0);
+        for s in SCALES {
+            for host in HOSTS {
+                for full_screen in [true, false] {
+                    let want = wanted(host, full_screen);
+                    for (sym, want) in Symbol::ALL.into_iter().zip(want) {
+                        let at = centre(sym, s);
+                        let held_for = |start: f64, held: f64| {
+                            let mut p = pointer(host, s);
+                            // natively the square can always act
+                            p.set_maximise(full_screen || host == Host::Native);
+                            p.touch_started(9, at.0, at.1, start);
+                            p.touch_ended(9, at.0, at.1, start + held).action
+                        };
+                        let timed = sym != Symbol::Circle;
+                        for start in [0.0, 12_345.5] {
+                            let ctx = format!("{s} {host:?} {full_screen} {sym:?} {start}");
+                            assert_eq!(held_for(start, 0.0), want, "{ctx}: at once");
+                            assert_eq!(held_for(start, 499.0), want, "{ctx}: 499 ms");
+                            let long = if timed { None } else { want };
+                            assert_eq!(held_for(start, 500.0), long, "{ctx}: 500 ms");
+                            assert_eq!(held_for(start, 5000.0), long, "{ctx}: 5 s");
+                            // a lift the clock puts before its touch is no tap either
+                            assert_eq!(held_for(start, -1.0), long, "{ctx}: the clock back");
+                        }
+                    }
+                }
+            }
+        }
+        // after a long press nothing is held, and the next tap acts
+        let mut p = pointer(Host::Native, 1.0);
+        let x = centre(Symbol::Cross, 1.0);
+        p.touch_started(1, x.0, x.1, 1000.0);
+        assert!(p.held());
+        assert_eq!(p.touch_ended(1, x.0, x.1, 1600.0).action, None);
+        assert!(!p.held());
+        p.touch_started(2, x.0, x.1, 2000.0);
+        assert_eq!(
+            p.touch_ended(2, x.0, x.1, 2100.0).action,
+            Some(Action::Close)
+        );
+        // a mouse button is not timed: a click held long still acts, as Windows' own buttons
+        let mut m = pointer(Host::Native, 1.0);
+        m.moved(x.0, x.1);
+        m.pressed(0.0);
+        assert_eq!(m.released().action, Some(Action::Close));
+    }
+
+    /// The review's m1 (2026-12-07): the X's target (64 to 89) meets the top strip with no gap, so
+    /// the second press of a double click on the strip could land on the X; it is the strip's
+    /// double click, and its release does nothing.
+    #[test]
+    fn a_strip_double_click_whose_second_press_lands_on_the_x_maximises_and_never_closes() {
+        for s in SCALES {
+            let end = SYMBOLS_END_X_PX * s;
+            let y = 10.0 * s;
+            for (first, second) in [
+                (end + 1.0 * s, end - 1.0 * s),
+                (end, end - 0.01),
+                (end + 0.5 * s, end - 1.5 * s),
+            ] {
+                let mut p = pointer(Host::Native, s);
+                p.moved(first, y);
+                assert_eq!(p.pressed(0.0).action, Some(Action::Drag), "{s} {first}");
+                assert_eq!(p.released().action, None);
+                p.moved(second, y);
+                assert_eq!(p.zone(), Zone::Symbol(Symbol::Cross), "{s} {second}");
+                assert_eq!(
+                    p.pressed(150.0).action,
+                    Some(Action::MaximiseRestore),
+                    "{s} {first} -> {second}"
+                );
+                assert!(!p.held(), "{s}: the X is not armed");
+                assert_eq!(p.released().action, None, "{s}: and nothing closes");
+                // a third press there starts again: it arms the X, as any click on it
+                assert_eq!(p.pressed(200.0).action, None);
+                assert_eq!(p.released().action, Some(Action::Close), "{s}");
+            }
+            // too far, or too late, or with no press on the strip before: the X's own click
+            for (first, second, later) in [
+                (Some(end + 1.0 * s), end - 3.5 * s, 150.0),
+                (Some(end + 1.0 * s), end - 1.0 * s, 501.0),
+                (None, end - 1.0 * s, 150.0),
+            ] {
+                let mut p = pointer(Host::Native, s);
+                if let Some(first) = first {
+                    p.moved(first, y);
+                    p.pressed(0.0);
+                    p.released();
+                }
+                p.moved(second, y);
+                assert_eq!(p.pressed(later).action, None, "{s} {first:?} {second}");
+                assert_eq!(p.released().action, Some(Action::Close), "{s} {second}");
+            }
         }
     }
 }
