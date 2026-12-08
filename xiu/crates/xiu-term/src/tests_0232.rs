@@ -53,6 +53,32 @@ fn erasing_rows_already_erased_costs_nothing() {
     );
 }
 
+/// Verify r2 m-v2: a row whose only mark is the pad a wide character left when it wrapped holds no output, so ED 2
+/// keeps no row for it (0.23.1 kept none either; design §5.6: a row is kept when it holds a character or extras).
+#[test]
+fn ed2_keeps_no_row_for_a_wide_characters_pad() {
+    let mut t = term(12, 6);
+    feed(&mut t, "\x1b[3;12H\u{6c49}\x1b[2K\x1b[H\x1b[2J");
+    let kept: Vec<String> = t
+        .scrollback()
+        .iter()
+        .map(|r| format!("{:?}|{}", r.text, r.flags))
+        .collect();
+    assert_eq!(
+        kept.len(),
+        0,
+        "ED 2 kept rows that hold no character: {kept:?}"
+    );
+    // a character above the pad is still kept, and nothing below it
+    let mut t = term(12, 6);
+    feed(&mut t, "x\x1b[3;12H\u{6c49}\x1b[2K\x1b[H\x1b[2J");
+    assert_eq!(
+        t.scrollback().iter().count(),
+        1,
+        "ED 2 keeps the row with the x, and no row for the pad"
+    );
+}
+
 /// A row erased with the pen's background and not written since is erased again at no cost, and holds no output:
 /// ED 2 lets it go rather than keeping it in the scrollback.
 #[test]

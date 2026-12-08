@@ -40,6 +40,11 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
     paste marker cut by a part's edge is finished before 0x03; the unasked `busy` is said once a close; a region's
     LF, SU, SD, IL and DL carry each stale row's wanted blank (and the seeded stream test now scrolls regions); a
     process whose `stat` is garbage or unreadable makes the whole list unknown.
+  - **The verify's second round** (2026-12-07, verify r2): the reader's credit learning what the loop took gains its
+    test (a client that sends four credits' worth within its window, taking back each `input taken`, is never
+    refused; with that line undone the host refused it past 256 KiB in all); ED 2 keeps no row whose only mark is
+    the pad a wide character left when it wrapped (as 0.23.1; design §5.6), with its test; comments: the work
+    budget's (ED spends none of it) and xiu-pty's rustix features (`fs` too).
 - **xiu-pty's Unix half** (Linux, WSL Ubuntu included; §4.2), on rustix 1.1 and libc:
   - the pty: `posix_openpt` with `O_NOCTTY | O_CLOEXEC`, the follower the same, `IUTF8` on, the start size with its
     pixels (`TIOCSWINSZ`), clamped to 1,000 × 500 as on Windows;
@@ -137,8 +142,9 @@ the verify and rebases the step onto the C1 addendum and the corner's symbols.
     keep conhost's count.
   - **The designs** (question 7 (a)): B1's clause in the shrink rule (design-4.5's inbox rule and design §5.8), and
     the C1 addendum's proposed edits to design-4.5 and the objects design.
-  - **Plain ASCII stays short of §17's 200 MB/s** (question 2 (b)): landed at about 189 (182.4 to 187.6 in this round's
-    runs, on a loaded machine); the bench runs again with review m10's counting allocator before any arena.
+  - **Plain ASCII stays short of §17's 200 MB/s** (question 2 (b)): landed at about 189 (the 0.23.1 verify's
+    A/B, 187.9 to 191.3; 182.4 to 187.6 in this round's runs, on a loaded machine); the bench runs again with review
+    m10's counting allocator before any arena.
 
 - **xiu-term** (new; no I/O and no threads; native and wasm32-unknown-unknown): a tab's emulator, bytes in, a screen
   out (design §5).
@@ -245,8 +251,8 @@ the verify and rebases the step onto the C1 addendum and the corner's symbols.
   M3); a MiB of marks with the cluster table full of live clusters 15 ms, and of OSC 8 with the link table full 5 ms,
   one scan each (10 s and 0.6 s before M2); reflow with a full scrollback 26 ms narrower and 25 ms wider. Plain lines
   lose most of their time where a row goes into the scrollback: its text allocated (and the evicted one freed) and
-  the push (about 100 ns a line). The fix round's runs (2026-12-07, the machine loaded at 20 to 44 %): ASCII 182 to
-  187 MB/s, SGR 105 to 112, dense 203 to 241, CJK and emoji 71 to 74 (the same with glibc's table and without it,
+  the push (about 100 ns a line). The fix round's runs (2026-12-07, the machine loaded at 20 to 44 %): ASCII 182.4 to
+  187.6 MB/s, SGR 105 to 112, dense 203 to 241, CJK and emoji 71 to 74 (the same with glibc's table and without it,
   within the noise), REP in reads of one sequence 38 ms a MiB (12 ms from home).
 - **CI**: xiu-term is checked and built for wasm32-unknown-unknown in the xiu-web job.
 - **Licences** (D21): vte 0.15.0 (Apache-2.0 OR MIT; MIT taken), new to the lock; for tests only, never shipped,

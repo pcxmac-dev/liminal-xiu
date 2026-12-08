@@ -407,8 +407,8 @@ pub struct Core {
     pub(crate) link_gate: ScanGate,
     /// The cells REP may still write (review M3): earned by the bytes read, at most one screen carried from one
     /// `advance` to the next (question 3 (a)); a new tab starts with one screen. Since 0.23.2 the screen-wide
-    /// sequences share it (the 0.23.1 verify's question 1 (a)): ED pays for the cells it erases, DECALN for its
-    /// fill, and SU, SD, IL and DL for the rows they move.
+    /// sequences share it (the 0.23.1 verify's question 1 (a)): DECALN pays for its fill, and SU, SD, IL and DL for
+    /// the rows they move. ED is never cut and spends none of it (`erase_display`).
     pub(crate) work_budget: usize,
     pub(crate) damage: u32,
     /// The generation at which every row of the screen last changed at once (a scroll, a switch of screens).

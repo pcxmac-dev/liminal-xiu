@@ -1019,6 +1019,42 @@ fn the_host_tells_what_it_took_and_refuses_a_client_past_its_credit() {
     r.end();
 }
 
+/// Verify r2 B1f: a client that keeps within its credit is never refused, however much it sends over the tab's
+/// life: the reader's credit learns what the loop took (`taken`). 1 MiB in frames of 64 KiB, four credits in all,
+/// each `InputTaken` taken back into the client's window. Without the reader's `taken_total` the host refuses the
+/// client once 256 KiB has gone through and stops reading.
+#[test]
+fn four_credits_in_all_within_the_window_are_never_refused() {
+    let mut r = rig(true);
+    r.started();
+    let chunk = vec![b'k'; 64 * 1024];
+    let mut window = xiu_stream::InputWindow::new();
+    let total = 4 * xiu_stream::flow::INPUT_WINDOW;
+    let mut sent = 0u64;
+    while sent < total {
+        if window.room() >= chunk.len() as u64 {
+            // a send to a host that stopped reading finds nobody: say so rather than unwrap
+            assert!(
+                r.to_host
+                    .send(Some(Client::Input(chunk.clone()).encode()))
+                    .is_ok(),
+                "the host stopped reading after {sent} bytes, all within the credit"
+            );
+            window.sent(chunk.len());
+            sent += chunk.len() as u64;
+            continue;
+        }
+        match r.next_said() {
+            Host::InputTaken(n) => window.taken(n),
+            m => panic!("a client within its credit was told {m:?} after {sent} bytes"),
+        }
+    }
+    wait_for(|| r.typed.0.lock().len() as u64 == total);
+    assert_eq!(r.round_trip(), Vec::<String>::new());
+    r.to_host.send(None).unwrap();
+    r.end();
+}
+
 /// Review M1: "interrupt then close" behind input the program has not read: the unsent input is dropped, and 0x03
 /// follows only the part already handed to the pty, never lost; the same for a stop (SIGTERM).
 #[test]

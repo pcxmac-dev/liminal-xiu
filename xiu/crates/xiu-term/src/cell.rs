@@ -138,6 +138,16 @@ impl Cell {
         self.ch == ' ' as u32 && self.fg == Color::DEFAULT && self.flags == 0 && self.extra == 0
     }
 
+    /// Nothing a program wrote (ED 2's test of what to keep, design §5.6): an erased blank, or the pad a wide
+    /// character left at a row's end when it did not fit and wrapped ([`flags::LEADING`], not part of the text;
+    /// verify r2 m-v2).
+    pub fn holds_no_output(&self) -> bool {
+        self.ch == ' ' as u32
+            && self.fg == Color::DEFAULT
+            && self.flags & !flags::LEADING == 0
+            && self.extra == 0
+    }
+
     /// A blank with nothing a reader or a reflow must keep: a space in the default colours, no style, no extra.
     pub fn is_plain_blank(&self) -> bool {
         self.ch == ' ' as u32

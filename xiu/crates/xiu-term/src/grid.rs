@@ -503,8 +503,8 @@ impl Grid {
     }
 
     /// Whether row `i` holds anything a program wrote (ED 2's test of what to keep, design §5.6): its extras, or a
-    /// cell that is not an erased blank (a space with no style, whatever its background). Only the cells it may have
-    /// written are read; the rest are its fill, an erased blank.
+    /// cell that is neither an erased blank (a space with no style, whatever its background) nor a wide character's
+    /// pad. Only the cells it may have written are read; the rest are its fill, an erased blank.
     pub fn holds_output(&self, i: usize) -> bool {
         let p = self.phys(i);
         let r = &self.rows[p];
@@ -513,7 +513,7 @@ impl Grid {
         }
         let n = (r.occ as usize).min(r.cells.len());
         self.spend(n);
-        r.extras != 0 || r.cells[..n].iter().any(|c| !c.is_erased_blank())
+        r.extras != 0 || r.cells[..n].iter().any(|c| !c.holds_no_output())
     }
 
     /// Row `i` erased to `blank` at `cols` columns ([`Row::reset`]), writing only the cells it may have written when

@@ -33,7 +33,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 # the Unix pty (design §4.2, §20 pick 1): rustix 1.1 (already in the lock through wgpu and winit; naming 1.1 keeps a
-# third copy out) with pty, termios, process and event; libc for the passwd entry, the wait and the pre-exec steps
+# third copy out) with pty, termios, process, event and fs; libc for the passwd entry, the wait and the pre-exec steps
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
