@@ -35,6 +35,7 @@ Desktop/planning/logs/2026-12-07/xiu-symbol-controls/.
   hit depends on it since the restore glyph went); the painter's symbols are made in one place
   (`toggle::symbols`) and their colours tested there; `--help` says the square is grey where a page may not go full
   screen, and that a long press does nothing.
+- **Verify V1**: a strip double click whose second press lands on the circle toggles the text, never maximises.
 - **Tests**: what a click and a tap on each symbol do natively and in a browser (with and without full screen), the
   colours following what each can do and never a click, the cursor per symbol and host, the old buttons' corner now
   the strip's, the zones and the smallest window; the window's and the page's arms pinned by their source; the

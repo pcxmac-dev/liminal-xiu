@@ -615,9 +615,10 @@ impl Pointer {
     /// The main button was pressed where the mouse is, `now` milliseconds into the window's
     /// clock: on a symbol that acts it is armed; on the top strip the window is moved, or
     /// maximised or restored when it is the second press of a double click there; on the border
-    /// it is resized. The second press of a strip's double click that lands on a symbol's target
-    /// (the X's meets the strip at 89 px with no gap) is still the strip's: it maximises or
-    /// restores, and never arms the symbol.
+    /// it is resized. The second press of a strip's double click that lands on the triangle's, the
+    /// square's or the X's target (the X's meets the strip at 89 px with no gap) is still the
+    /// strip's: it maximises or restores, and never arms the symbol. The circle's is the circle's,
+    /// as before the controls ("circle remains the same"): it arms the circle.
     pub fn pressed(&mut self, now: f64) -> Outcome {
         let before = self.state();
         self.armed = None;
@@ -627,7 +628,7 @@ impl Pointer {
         let mut action = None;
         let mut strip_press = None;
         match self.layout.zone(x, y) {
-            Zone::Symbol(_) if self.completes_double(x, y, now) => {
+            Zone::Symbol(sym) if sym != Symbol::Circle && self.completes_double(x, y, now) => {
                 action = Some(Action::MaximiseRestore);
             }
             Zone::Symbol(sym) if self.layout.usable(sym) => self.armed = Some(sym),
@@ -1663,6 +1664,55 @@ mod tests {
                 p.moved(second, y);
                 assert_eq!(p.pressed(later).action, None, "{s} {first:?} {second}");
                 assert_eq!(p.released().action, Some(Action::Close), "{s} {second}");
+            }
+        }
+    }
+
+    /// The verify's V1 (2026-12-07): the top strip runs under the symbols' targets (y 29 to 32 at
+    /// scale 1), so a strip press at (14, 30) and a second press 150 ms later at (14, 28), on the
+    /// circle's target, are within a double click. The circle stays as it was at 23178bc ("circle
+    /// remains the same"): the second press arms it and its release shows or hides the text; the
+    /// window is neither maximised nor restored. On the triangle and the square that second press
+    /// is still the strip's double click (the review's m1).
+    #[test]
+    fn a_strip_double_click_whose_second_press_lands_on_the_circle_toggles_the_text() {
+        for s in SCALES {
+            let mut p = pointer(Host::Native, s);
+            p.moved(14.0 * s, 30.0 * s);
+            assert_eq!(p.zone(), Zone::Drag, "{s}");
+            assert_eq!(p.pressed(0.0).action, Some(Action::Drag), "{s}");
+            assert_eq!(p.released().action, None, "{s}");
+            p.moved(14.0 * s, 28.0 * s);
+            assert_eq!(p.zone(), Zone::Symbol(Symbol::Circle), "{s}");
+            assert_eq!(
+                p.pressed(150.0).action,
+                None,
+                "{s}: the circle armed, no maximise or restore"
+            );
+            assert!(p.held(), "{s}: the circle is armed");
+            assert_eq!(
+                p.released().action,
+                Some(Action::ToggleOverlay),
+                "{s}: the text toggled"
+            );
+            // the strip's double click starts again after the circle's click
+            p.moved(14.0 * s, 30.0 * s);
+            assert_eq!(p.pressed(200.0).action, Some(Action::Drag), "{s}");
+            p.released();
+            for sym in [Symbol::Triangle, Symbol::Square] {
+                let x = sym.centre_x_px() * s;
+                let mut p = pointer(Host::Native, s);
+                p.moved(x, 30.0 * s);
+                assert_eq!(p.pressed(0.0).action, Some(Action::Drag), "{s} {sym:?}");
+                p.released();
+                p.moved(x, 28.0 * s);
+                assert_eq!(p.zone(), Zone::Symbol(sym), "{s} {sym:?}");
+                assert_eq!(
+                    p.pressed(150.0).action,
+                    Some(Action::MaximiseRestore),
+                    "{s} {sym:?}"
+                );
+                assert_eq!(p.released().action, None, "{s} {sym:?}");
             }
         }
     }
