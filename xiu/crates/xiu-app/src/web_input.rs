@@ -127,6 +127,23 @@ pub fn attach(
     Some(input)
 }
 
+/// The page went in or out of full screen (`fullscreenchange`, or WebKit's prefixed
+/// `webkitfullscreenchange` where a browser has only that; whoever did it: the square, Esc, the
+/// browser): `window` is asked for a frame, drawn for the page as it is now, the square as the
+/// restore mark or not (0.23.3; a change that leaves the canvas's size alone brings no resize of
+/// its own). A browser that sends both asks twice, and winit draws one frame.
+pub fn follow_full_screen(window: &Arc<Window>) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    for name in ["fullscreenchange", "webkitfullscreenchange"] {
+        listen(&document, name, {
+            let window = window.clone();
+            move |_: Event| window.request_redraw()
+        });
+    }
+}
+
 /// The textarea's event `name` as plain values, and what Xiu does about it; None for an event
 /// that is not of the kind its name says.
 fn read(

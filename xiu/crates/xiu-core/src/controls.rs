@@ -18,9 +18,14 @@
 //!   click does not change its colour. In a browser the square switches full screen on and off,
 //!   and the triangle and the X are grey and do nothing, as a page can neither minimise nor close
 //!   its window ([`Host::enabled`]); so is the square where the page may not go full screen (an
-//!   iframe not allowed it, a phone's browser without it: [`Layout::maximise`]). The square looks
-//!   the same maximised or not (the drawn shapes are filled, and a restore glyph's two overlapping
-//!   outlines are not one of them).
+//!   iframe not allowed it, a phone's browser without it: [`Layout::maximise`]).
+//! - 0.23.3, the user's picks of 2026-12-07 ([`Look`]): a triangle, a square or an X that cannot
+//!   act is drawn hollow and dim, so it reads apart from the grey circle, which still acts (pick
+//!   2); the one under the mouse brightens where a press there would act, none where it cannot
+//!   (pick 3; the targets keep their size); while the window is maximised (in a browser: full
+//!   screen) the square draws a restore mark, two offset squares, and one square again once
+//!   restored (pick 4). The circle is drawn as before (pick 5), and the pointer is the hand only
+//!   where a press acts, the arrow over a symbol that cannot (pick 6).
 //! - Until 2026-12-07 the triangle showed or hid Windows 11's caption buttons, drawn by Xiu in the
 //!   top-right corner, and the square and the X only lit or greyed; the buttons are gone, and
 //!   nothing is drawn in that corner.
@@ -283,6 +288,8 @@ impl Layout {
             minimise: self.usable(Symbol::Triangle),
             maximise: self.usable(Symbol::Square),
             close: self.usable(Symbol::Cross),
+            restore: self.restore && self.usable(Symbol::Square),
+            hover: None,
         }
     }
 
@@ -340,9 +347,26 @@ impl Layout {
     }
 }
 
+/// How a symbol is drawn (0.23.3, the user's picks 2 and 3 of 2026-12-07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Look {
+    /// In its colour: the circle while the shell's text is shown; the triangle, the square and
+    /// the X while each can act.
+    On,
+    /// In its colour, brighter: the triangle, the square or the X under the mouse, where a press
+    /// there would act (pick 3).
+    Hover,
+    /// The circle's grey, filled as always: the shell's text is hidden (the circle still acts).
+    Off,
+    /// Hollow and dim: a triangle, a square or an X that cannot act here (pick 2), so it never
+    /// reads as the grey circle, which can.
+    Dead,
+}
+
 /// What xiu-render draws over the scheme: the circle red or grey as the shell's text is shown or
-/// not, and the triangle, the square and the X each coloured while it can act and grey while it
-/// cannot.
+/// not; the triangle, the square and the X each coloured while it can act, brighter under the
+/// mouse, and hollow and dim while it cannot; the square as a restore mark while the window is
+/// maximised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chrome {
     /// The shell's text shown: the circle red.
@@ -353,6 +377,12 @@ pub struct Chrome {
     pub maximise: bool,
     /// The X can act (yellow).
     pub close: bool,
+    /// The window is maximised (natively) or the page full screen (in a browser), and the square
+    /// can act: it draws the restore mark, two offset squares (pick 4).
+    pub restore: bool,
+    /// The triangle, the square or the X under the mouse where a press there would act: drawn
+    /// brighter (pick 3). Never the circle, and never a symbol that cannot act.
+    pub hover: Option<Symbol>,
 }
 
 impl Chrome {
@@ -371,13 +401,25 @@ impl Chrome {
         Chrome::new(overlay, host, true)
     }
 
-    /// Whether `sym` is drawn coloured (else grey).
+    /// Whether `sym` is drawn coloured (else grey: the circle filled, the others hollow).
     pub fn lit(&self, sym: Symbol) -> bool {
         match sym {
             Symbol::Circle => self.overlay,
             Symbol::Triangle => self.minimise,
             Symbol::Square => self.maximise,
             Symbol::Cross => self.close,
+        }
+    }
+
+    /// How `sym` is drawn: the circle red or its grey, as always; the triangle, the square and the
+    /// X in their colours while each can act (brighter under the mouse), else hollow and dim.
+    pub fn look(&self, sym: Symbol) -> Look {
+        match (sym, self.lit(sym)) {
+            (Symbol::Circle, true) => Look::On,
+            (Symbol::Circle, false) => Look::Off,
+            (_, false) => Look::Dead,
+            (_, true) if self.hover == Some(sym) => Look::Hover,
+            (_, true) => Look::On,
         }
     }
 }
@@ -519,9 +561,29 @@ impl Pointer {
         }
     }
 
-    /// What to draw now, the shell's text `overlay` shown or not.
+    /// The triangle, the square or the X the mouse is over, where a press there would act (pick
+    /// 3): one that can act here, and no press held from elsewhere (a release there would do
+    /// nothing). Never the circle ("circle remains the same"), and never one that cannot act.
+    pub fn hover(&self) -> Option<Symbol> {
+        match self.zone() {
+            Zone::Symbol(sym)
+                if sym != Symbol::Circle
+                    && self.layout.usable(sym)
+                    && self.armed.is_none_or(|held| held == sym) =>
+            {
+                Some(sym)
+            }
+            _ => None,
+        }
+    }
+
+    /// What to draw now, the shell's text `overlay` shown or not: the layout's, with the symbol
+    /// under the mouse brighter.
     pub fn chrome(&self, overlay: bool) -> Chrome {
-        self.layout.chrome(overlay)
+        Chrome {
+            hover: self.hover(),
+            ..self.layout.chrome(overlay)
+        }
     }
 
     fn state(&self) -> (Cursor, Chrome) {
@@ -554,7 +616,7 @@ impl Pointer {
     }
 
     /// The window was maximised or restored (natively), or went full screen or back (in a
-    /// browser): no resizing border while maximised; the square looks the same either way.
+    /// browser): no resizing border while maximised, and the square draws its restore mark.
     pub fn set_restore(&mut self, restore: bool) -> Outcome {
         self.relayout(|l| l.restore = restore)
     }
@@ -922,12 +984,14 @@ mod tests {
                     let mut p = pointer(Host::Browser, s);
                     p.set_maximise(full_screen);
                     let at = centre(sym, s);
-                    // a symbol that does nothing: the arrow, never held, no action, no redraw
+                    // a symbol that does nothing: the arrow, never held, no action, no redraw (a
+                    // hover redraws only the square that acts, brighter: pick 3)
                     let over = p.moved(at.0, at.1);
                     assert_eq!(p.zone(), Zone::Symbol(sym), "{s} {sym:?}");
                     let hand = want.is_some();
                     assert_eq!(p.cursor() == Cursor::Hand, hand, "{s} {sym:?}");
-                    assert!(!over.redraw, "{s} {sym:?}: nothing to draw on a hover");
+                    let lights = hand && sym == Symbol::Square;
+                    assert_eq!(over.redraw, lights, "{s} {sym:?}: drawn again on a hover");
                     let down = p.pressed(0.0);
                     assert_eq!(p.held(), hand, "{s} {sym:?} {full_screen}");
                     assert!(down.action.is_none() && !down.redraw);
@@ -992,6 +1056,8 @@ mod tests {
 
     #[test]
     fn a_click_never_changes_a_symbol_s_colour_or_anything_else_drawn() {
+        // only the pointer over a symbol (pick 3) and the window maximised (pick 4) change what is
+        // drawn, never a press or a release
         for s in [1.0, 2.0] {
             for host in HOSTS {
                 let mut p = pointer(host, s);
@@ -999,14 +1065,218 @@ mod tests {
                 for (i, sym) in Symbol::ALL.into_iter().cycle().take(8).enumerate() {
                     let at = centre(sym, s);
                     p.moved(at.0, at.1);
+                    let over = p.chrome(true);
                     let down = p.pressed(1000.0 * i as f64);
                     let up = p.released();
                     assert!(!down.redraw && !up.redraw, "{s} {host:?} {sym:?}");
-                    assert_eq!(p.chrome(true), start, "{s} {host:?} {sym:?}");
+                    assert_eq!(p.chrome(true), over, "{s} {host:?} {sym:?}");
+                    let lit = |c: Chrome| Symbol::ALL.map(|sym| c.lit(sym));
+                    assert_eq!(lit(over), lit(start), "{s} {host:?} {sym:?}");
+                    assert_eq!(
+                        Chrome {
+                            hover: None,
+                            ..over
+                        },
+                        start
+                    );
                 }
-                // maximised or full screen: drawn the same (the square shows no restore state)
-                assert!(!p.set_restore(true).redraw, "{s} {host:?}");
-                assert_eq!(p.chrome(true), start);
+            }
+        }
+    }
+
+    /// The user's pick 2 (2026-12-07): grey meant two things, the grey circle (the text hidden)
+    /// that still acts and a grey triangle, square or X that cannot. A symbol that cannot act is
+    /// drawn dead (hollow and dim, xiu-render's `toggle`), never as the circle's grey; the circle
+    /// is never dead, and a symbol that can act never is.
+    #[test]
+    fn a_symbol_that_cannot_act_looks_dead_never_like_the_grey_circle() {
+        for overlay in [false, true] {
+            for host in HOSTS {
+                for full_screen in [true, false] {
+                    if host == Host::Native && !full_screen {
+                        continue;
+                    }
+                    let c = Chrome::new(overlay, host, full_screen);
+                    let want = wanted(host, full_screen);
+                    let circle = if overlay { Look::On } else { Look::Off };
+                    assert_eq!(c.look(Symbol::Circle), circle);
+                    for (sym, act) in Symbol::ALL.into_iter().zip(want).skip(1) {
+                        let look = c.look(sym);
+                        let at = format!("{overlay} {host:?} {full_screen} {sym:?}");
+                        assert_eq!(look == Look::Dead, act.is_none(), "{at}");
+                        assert_ne!(look, Look::Off, "{at}: the circle's grey is the circle's");
+                        if act.is_some() {
+                            assert_eq!(look, Look::On, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        // in a browser at start, the text hidden: the circle's grey filled, the triangle and the X dead
+        let web = Chrome::at_start(false, Host::Browser);
+        assert_eq!(
+            Symbol::ALL.map(|sym| web.look(sym)),
+            [Look::Off, Look::Dead, Look::On, Look::Dead]
+        );
+    }
+
+    /// The user's pick 3 (2026-12-07): the targets keep their size, and the symbol under the
+    /// pointer brightens when a press there would act: the triangle, the square or the X that can
+    /// act, the mouse over its target (the X's near-miss corner too), no press held from
+    /// elsewhere. Never the circle (pick 5), a symbol that cannot act, the strip or a finger. Each
+    /// change draws a frame.
+    #[test]
+    fn the_symbol_under_the_mouse_brightens_only_where_a_press_would_act() {
+        for s in SCALES {
+            for host in HOSTS {
+                for full_screen in [true, false] {
+                    if host == Host::Native && !full_screen {
+                        continue; // natively the square always acts
+                    }
+                    let mut p = pointer(host, s);
+                    p.set_maximise(full_screen);
+                    let want = wanted(host, full_screen);
+                    p.moved(600.0 * s, 300.0 * s);
+                    for (sym, act) in Symbol::ALL.into_iter().zip(want) {
+                        let at = format!("{s} {host:?} {full_screen} {sym:?}");
+                        let lights = sym != Symbol::Circle && act.is_some();
+                        let (x, y) = centre(sym, s);
+                        let on = p.moved(x, y);
+                        assert_eq!(p.hover(), lights.then_some(sym), "{at}");
+                        assert_eq!(on.redraw, lights, "{at}: a frame when it lights");
+                        let look = p.chrome(true).look(sym);
+                        let want_look = match (sym, act) {
+                            (Symbol::Circle, _) => Look::On,
+                            (_, None) => Look::Dead,
+                            _ => Look::Hover,
+                        };
+                        assert_eq!(look, want_look, "{at}");
+                        // the others as they were
+                        for other in Symbol::ALL.into_iter().filter(|o| *o != sym) {
+                            assert_ne!(p.chrome(true).look(other), Look::Hover, "{at} {other:?}");
+                        }
+                        // off it again: as before, a frame where it was lit
+                        let off = p.moved(600.0 * s, 300.0 * s);
+                        assert_eq!(p.hover(), None, "{at}");
+                        assert_eq!(off.redraw, lights, "{at}");
+                    }
+                }
+            }
+            // the near-miss corners: the X's target's far corner and the triangle's left edge
+            let mut p = pointer(Host::Native, s);
+            p.moved(86.0 * s, 26.0 * s);
+            assert_eq!(p.hover(), Some(Symbol::Cross), "{s}: the X's target");
+            p.moved(24.5 * s, 14.0 * s);
+            assert_eq!(
+                p.hover(),
+                Some(Symbol::Triangle),
+                "{s}: the triangle's target"
+            );
+            p.moved(23.5 * s, 14.0 * s);
+            assert_eq!(p.hover(), None, "{s}: the circle's");
+            p.moved(95.0 * s, 14.0 * s);
+            assert_eq!(p.hover(), None, "{s}: the strip");
+            // a press held from the triangle: the square does not light (its release there does
+            // nothing), the triangle again does
+            let (tri, sq) = (centre(Symbol::Triangle, s), centre(Symbol::Square, s));
+            p.moved(tri.0, tri.1);
+            p.pressed(0.0);
+            assert_eq!(p.hover(), Some(Symbol::Triangle));
+            assert!(p.moved(sq.0, sq.1).redraw);
+            assert_eq!(p.hover(), None, "{s}: held from the triangle");
+            p.moved(tri.0, tri.1);
+            assert_eq!(p.hover(), Some(Symbol::Triangle));
+            assert_eq!(p.released().action, Some(Action::Minimise));
+            assert_eq!(p.hover(), Some(Symbol::Triangle), "still under the mouse");
+            // the mouse leaving the surface puts it out
+            let left = p.left();
+            assert!(left.redraw && p.hover().is_none() && p.chrome(true).hover.is_none());
+            // a finger never lights one
+            let x = centre(Symbol::Cross, s);
+            let t = p.touch_started(1, x.0, x.1, 0.0);
+            assert!(!t.redraw && p.chrome(true).hover.is_none());
+            assert_eq!(
+                p.touch_ended(1, x.0, x.1, 100.0).action,
+                Some(Action::Close)
+            );
+            assert!(p.chrome(true).hover.is_none());
+        }
+    }
+
+    /// The user's pick 4 (2026-12-07): while the window is maximised (in a browser: full screen)
+    /// the square draws a restore mark, and one square again once restored; each change draws a
+    /// frame. Where the square cannot act (a page that may not go full screen) it stays dead.
+    #[test]
+    fn the_square_shows_restore_while_maximised_and_one_square_after() {
+        for s in SCALES {
+            for host in HOSTS {
+                let mut p = pointer(host, s);
+                assert!(!p.chrome(true).restore, "{s} {host:?}: as Xiu starts");
+                let max = p.set_restore(true);
+                assert!(max.redraw, "{s} {host:?}: drawn at once");
+                assert!(p.chrome(true).restore && p.chrome(false).restore);
+                // the rest drawn as before
+                let c = p.chrome(true);
+                assert_eq!(
+                    Chrome {
+                        restore: false,
+                        ..c
+                    },
+                    Layout::new(host).chrome(true)
+                );
+                assert!(!p.set_restore(true).redraw, "{s} {host:?}: no change");
+                let back = p.set_restore(false);
+                assert!(back.redraw && !p.chrome(true).restore, "{s} {host:?}");
+            }
+            let mut web = pointer(Host::Browser, s);
+            web.set_maximise(false);
+            web.set_restore(true);
+            let c = web.chrome(true);
+            assert!(!c.restore && c.look(Symbol::Square) == Look::Dead, "{s}");
+        }
+        let mut l = Layout::new(Host::Native);
+        l.restore = true;
+        assert!(l.chrome(false).restore);
+        assert!(!Chrome::new(true, Host::Native, true).restore);
+    }
+
+    /// The user's pick 6 (2026-12-07): over a symbol that cannot act the pointer stays the arrow,
+    /// and the hand shows only where a press acts. Natively, in a browser and where the page may
+    /// not go full screen; maximised or not; at every scale. The hand and the hover light go
+    /// together on the three controls.
+    #[test]
+    fn the_pointer_is_the_hand_only_where_a_press_acts_and_the_arrow_over_a_dead_symbol() {
+        for s in SCALES {
+            for host in HOSTS {
+                for full_screen in [true, false] {
+                    for restore in [false, true] {
+                        if host == Host::Native && !full_screen {
+                            continue; // natively the square always acts
+                        }
+                        let mut p = pointer(host, s);
+                        p.set_maximise(full_screen);
+                        p.set_restore(restore);
+                        let want = wanted(host, full_screen);
+                        for (sym, act) in Symbol::ALL.into_iter().zip(want) {
+                            let at = format!("{s} {host:?} {full_screen} {restore} {sym:?}");
+                            let c = p.layout().symbol(sym);
+                            // its centre and its target's lower corners (inside the border)
+                            let (l, _, r, b) = c.target();
+                            let l = l.max(RESIZE_BORDER_PX * s);
+                            for (x, y) in [(c.x, c.y), (l + 0.5, b - 0.5), (r - 0.5, b - 0.5)] {
+                                p.moved(x, y);
+                                let hand = act.is_some();
+                                let want_cursor = if hand { Cursor::Hand } else { Cursor::Default };
+                                assert_eq!(p.cursor(), want_cursor, "{at} {x},{y}");
+                                if sym != Symbol::Circle {
+                                    let look = p.chrome(true).look(sym);
+                                    assert_eq!(look == Look::Hover, hand, "{at}");
+                                    assert_eq!(look == Look::Dead, !hand, "{at}");
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1473,10 +1743,11 @@ mod tests {
             assert_eq!(p.released().action, None);
             p.moved(w - 1.0, 1.0);
             assert_eq!(p.pressed(0.0).action, Some(Action::Resize(Edge::NorthEast)));
-            // maximised: the corner is the strip's, its cursor the arrow; nothing to draw again
+            // maximised: the corner is the strip's, its cursor the arrow; the square drawn again as
+            // the restore mark (pick 4)
             let out = p.set_restore(true);
             assert_eq!(out.cursor, Some(Cursor::Default), "{s}");
-            assert!(!out.redraw, "{s}: the square looks the same");
+            assert!(out.redraw, "{s}: the square shows restore");
             assert_eq!(p.zone(), Zone::Drag);
             assert_eq!(p.pressed(0.0).action, Some(Action::Drag));
             let back = p.set_restore(false);

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 # the distribution, renamed from liminal-login 2026-12-01 (D10); the module liminal_login, the command liminal-login
 # and the task keep their names until T26. Dependents name liminal-xiu (pip refuses a direct reference by the old name)
 name = "liminal-xiu"
-version = "0.23.2"  # the login app's own release (CHANGELOG.md)
+version = "0.23.3"  # the login app's own release (CHANGELOG.md)
 description = """\
     Liminal Xiu (修), the Liminal login app on its way to 1.0: one instance per app (charts, integrator), its users \
     signing up by a code mailed to them, each with a store of key-vector pairs (API keys, account names, \

@@ -17,9 +17,11 @@
 //! on-screen keyboard opens for it. The page's state is not kept (a reload starts hidden again).
 //!
 //! Beside it the window's controls (`xiu_core::controls`, 2026-12-07): the blue square switches the
-//! page to full screen and back; the triangle (minimise) and the X (close) are drawn grey and do
-//! nothing, as a page can do neither. Until 2026-12-07 the triangle showed or hid Windows 11-style
-//! caption buttons drawn in the canvas's top-right corner; they are gone.
+//! page to full screen and back, and is drawn as the restore mark while the page is full screen
+//! (0.23.3); the triangle (minimise) and the X (close) are drawn hollow and do nothing, as a page
+//! can do neither. The one under the mouse brightens where a press there acts. Until 2026-12-07
+//! the triangle showed or hid Windows 11-style caption buttons drawn in the canvas's top-right
+//! corner; they are gone.
 //!
 //! Full screen is the whole document's (`document.documentElement.requestFullscreen()`, read and
 //! called from Rust, no JavaScript of Xiu's own), not the canvas's alone as winit's own full
@@ -28,10 +30,12 @@
 //! the document's full screen it keeps the focus. Each member is the standard one, or WebKit's
 //! prefixed one where a browser has only that (Safari before 16.4), as winit's own full screen
 //! does; a request the browser refuses is logged (its promise is followed, never left an uncaught
-//! rejection). A change of full screen (the square, Esc, the browser's own) that resizes the
-//! canvas draws a frame, as any resize does; nothing else drawn depends on it.
+//! rejection). Every change of full screen (the square, Esc, the browser's own) draws a frame
+//! (`fullscreenchange`; a change that leaves the canvas's size alone brings no resize of its
+//! own), and each frame reads it: the square is the restore mark while the page is full screen
+//! (0.23.3, the user's pick 4).
 //! Where a page may not go full screen (`document.fullscreenEnabled` is false: an iframe without
-//! `allow="fullscreen"`, a browser with no full screen for a page), the square is drawn grey and
+//! `allow="fullscreen"`, a browser with no full screen for a page), the square is drawn hollow and
 //! does nothing, as the triangle and the X.
 //!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
@@ -185,9 +189,12 @@ impl WebXiu {
             log::warn!("no textarea for typing could be made: keys go to the canvas");
             let _ = canvas.focus();
         }
+        // in or out of full screen, by the square, Esc or the browser: a frame is drawn for the
+        // page as it is now (the square's restore mark)
+        web_input::follow_full_screen(&window);
         let allowed = full_screen_allowed();
         if !allowed {
-            log::info!("this page may not go full screen: the square is grey");
+            log::info!("this page may not go full screen: the square is hollow");
         }
         self.pointer.set_maximise(allowed);
         let scale = window.scale_factor();
@@ -274,11 +281,11 @@ impl WebXiu {
             return;
         }
         renderer.resize((size.width, size.height));
-        // the symbols follow the canvas's size; nothing drawn or hit depends on full screen (a
-        // page has no resizing border, and the square looks the same in it or not), so the page's
-        // full screen is not followed: a change of it that resizes the canvas draws a frame, as
-        // any resize does
-        let moved = self.pointer.set_size((size.width, size.height));
+        // the symbols follow the canvas's size, and the page in or out of full screen (also left
+        // by Esc, or by the browser): the square's restore mark while it is full screen
+        let mut moved = self.pointer.set_size((size.width, size.height));
+        let restore = self.pointer.set_restore(full_screen());
+        moved.cursor = restore.cursor.or(moved.cursor);
         show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);

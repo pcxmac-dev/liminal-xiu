@@ -122,9 +122,15 @@ mod web_input_source {
         assert!(SOURCE.contains("text: &text,") && SOURCE.contains("value: &area.value(),"));
         assert!(SOURCE.contains("\"blur\",\r\n") || SOURCE.contains("\"blur\",\n"));
         assert!(SOURCE.contains("set_timeout_with_callback_and_timeout_and_arguments_0"));
-        // full screen's change is not followed (2026-12-07, the review's m4): nothing drawn or
-        // hit in a page depends on it since the restore glyph went
-        assert!(!SOURCE.contains("fullscreenchange") && !SOURCE.contains("fn follow_full_screen"));
+        // full screen's change is followed again (0.23.3, the user's pick 4: the square's restore
+        // mark), by its standard name and WebKit's, each asking for a frame
+        let flat = SOURCE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "pub fn follow_full_screen(window: &Arc<Window>) { let Some(document) = \
+             web_sys::window().and_then(|w| w.document()) else { return; }; for name in \
+             [\"fullscreenchange\", \"webkitfullscreenchange\"] { listen(&document, name, { let \
+             window = window.clone(); move |_: Event| window.request_redraw() }); } }"
+        ));
         assert!(
             SOURCE.contains(".dyn_ref::<InputEvent>()\n")
                 || SOURCE.contains(".dyn_ref::<InputEvent>()\r\n")
@@ -278,6 +284,9 @@ let b = \"//\"; "
             ".and_then(|d| member(&d, &FULL_SCREEN_ENABLED)) .is_some_and(|v| v.as_bool() == Some(true))",
             "Some(other) => log::debug!(\"{other:?}: not in a browser\"),",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
+            // 0.23.3 (pick 4): full screen followed, the square's restore mark while in it
+            "web_input::follow_full_screen(&window); let allowed = full_screen_allowed();",
+            "let mut moved = self.pointer.set_size((size.width, size.height)); let restore = self.pointer.set_restore(full_screen()); moved.cursor = restore.cursor.or(moved.cursor); show_cursor(window, moved);",
         ] {
             assert!(w.contains(pinned), "web.rs: {pinned}");
         }
@@ -298,9 +307,6 @@ let b = \"//\"; "
             "ToggleSquare",
             "ToggleCross",
             "pointer.controls()",
-            // full screen is not followed: nothing drawn or hit depends on it (the review's m4)
-            "follow_full_screen",
-            "set_restore(",
         ] {
             assert!(!w.contains(never), "web.rs: {never}");
         }

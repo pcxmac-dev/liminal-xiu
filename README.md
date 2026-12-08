@@ -102,12 +102,16 @@ minimize ; maximize-resize ; close", then "circle remains the same"): an upward 
 (#28C840, rim #1AAB29), minimises the window; a 10 px square, blue (#3D8BFF, rim #2A6FDB), maximises it, or restores
 it while it is maximised; an X of two 4 px strokes from corner to corner of the box, yellow (#FEBC2E, rim #DEA123),
 closes it (as `exit` and the OS's close request do: its place kept, a clean exit). Each is coloured while it can act
-and grey (#D0D0D0, rim #B8B8B8) while it cannot; a click does not change its colour, the square looks the same
-maximised or not, the pointer is a hand over a symbol that acts and the arrow over a grey one, and the keyboard has no
-shortcut for the three. In a browser the square switches the page to full screen and back, and the triangle and the X
-are grey and do nothing, as a page can neither minimise nor close its window; so is the square where the page may not
-go full screen (`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full screen for a
-page). A finger lifted from the triangle, the square or the X acts only as a tap: held there 500 ms or longer (a
+and, since 0.23.3 (the user's picks of 2026-12-07), hollow and dim while it cannot: the triangle and the square as
+their outlines and the X as two thin strokes, 1.5 px wide in #808080, so they never read as the grey circle, which
+still acts. A click does not change a colour; the one under the mouse brightens (its fill and rim 35% of the way to
+white) where a press there would act, never the circle and never a hollow one, and its target keeps its size; while
+the window is maximised the square is a restore mark, a 7 px blue square in front and the outline of another 4 px up
+and to the right behind it, and one square again once restored. The pointer is a hand over a symbol that acts and the
+arrow over a hollow one, and the keyboard has no shortcut for the three. In a browser the square switches the page to
+full screen and back (the restore mark while the page is full screen), and the triangle and the X are hollow and do
+nothing, as a page can neither minimise nor close its window; so is the square where the page may not go full screen
+(`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full screen for a page). A finger lifted from the triangle, the square or the X acts only as a tap: held there 500 ms or longer (a
 long press, which is a right click by the touch rule of 2026-11-10, and a right click does nothing on a symbol) it does
 nothing; the circle is not timed. A pen comes natively as a finger (winit sends Windows' pen input as touch, without
 its barrel button), so a pen pressed with its barrel button still taps. The second press of a double click on the top
@@ -124,7 +128,9 @@ starts unless `--overlay` shows its text first (as a click on the circle does), 
 pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
 as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`; the
 triangle, the square and the X coloured as natively, or as in a browser with `--as-browser` (the triangle and the X
-grey; `--no-full-screen` greys the square too, as where a page may not go full screen)): how its
+hollow; `--no-full-screen` the square too, as where a page may not go full screen); `--maximised` draws the window
+maximised, or the page full screen (the square's restore mark), and `--hover circle|triangle|square|x` the mouse over
+that symbol): how its
 drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
 `--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
 (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,

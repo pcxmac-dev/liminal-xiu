@@ -3,8 +3,8 @@
 //! deal, first one (left to right) is circle, triangle, square then X", coloured "RGBY"; 2026-12-07:
 //! the last three "mirror the windows functions minimize ; maximize-resize ; close"). Each is
 //! drawn as macOS draws a window's red close button: a filled shape with a slightly darker rim,
-//! coloured while it is on and the same grey while it is off, with no glyph, no animation and no
-//! change under the pointer (the hand cursor is the pointer's).
+//! coloured while it is on, with no glyph and no animation; how each looks off, under the pointer
+//! and maximised is below (0.23.3).
 //!
 //! - The circle (0.22.4, [`xiu_core::overlay`]): macOS's red, while the shell's text is shown.
 //! - The triangle (the green dot of 0.22.7 until 2026-12-06), minimise: macOS's green while it can
@@ -19,6 +19,18 @@
 //! the square and the X lit by a click with no job; whether each is on is now
 //! [`xiu_core::controls::Chrome::lit`].
 //!
+//! 0.23.3, the user's picks of 2026-12-07 ([`xiu_core::controls::Look`]):
+//!
+//! - A triangle, a square or an X that cannot act is drawn hollow and dim ([`DEAD_LINE`], a line
+//!   [`OUTLINE_PX`] wide): the triangle and the square as their outlines, the X as two thin
+//!   strokes (an X has no inside to leave empty: its outlined form is its thin form). The circle's
+//!   grey stays a filled disc, so the two greys never read alike (pick 2).
+//! - The one under the mouse where a press acts is drawn brighter ([`HOVER_LIFT`] of the way to
+//!   white), the circle never (pick 3).
+//! - While the window is maximised the square is a restore mark ([`restore_squares`]): a front
+//!   square filled as the square is, and behind it, up and to the right, the outline of another
+//!   (pick 4).
+//!
 //! Each fits the 12 px box the dots had ([`xiu_core::overlay::DIAMETER_PX`]). Triangles in the
 //! backdrop's own vertex format (clip-space place, then RGBA), in its pass, after the moving
 //! lines. The edges are anti-aliased by the geometry: a band one pixel wide whose alpha falls to 0
@@ -26,10 +38,10 @@
 //! polygon of [`segments`] sides, the X two strokes), each drawn as rings offset from its edge:
 //! the radial [`profile`] the circle always had, measured from each edge inwards.
 
-use xiu_core::controls::{self, Chrome, Symbol};
+use xiu_core::controls::{self, Chrome, Look, Symbol};
 use xiu_core::overlay::{self, Circle};
 
-use crate::backdrop::{VERTEX_FLOATS, linear};
+use crate::backdrop::linear;
 
 /// The circle's fill while the shell's text is shown: macOS's close button, #FF5F57.
 pub const ON_FILL: (u8, u8, u8) = (0xFF, 0x5F, 0x57);
@@ -52,6 +64,20 @@ pub const BLUE_RIM: (u8, u8, u8) = (0x2A, 0x6F, 0xDB);
 pub const YELLOW_FILL: (u8, u8, u8) = (0xFE, 0xBC, 0x2E);
 /// Its rim, #DEA123.
 pub const YELLOW_RIM: (u8, u8, u8) = (0xDE, 0xA1, 0x23);
+/// The line a triangle, a square or an X that cannot act is drawn in (0.23.3, pick 2): a grey
+/// well under the circle's #D0D0D0, #808080, and hollow.
+pub const DEAD_LINE: (u8, u8, u8) = (0x80, 0x80, 0x80);
+/// How far towards white a symbol under the mouse is drawn (0.23.3, pick 3): its fill and its
+/// rim each this share of the way from their colour to white.
+pub const HOVER_LIFT: f64 = 0.35;
+/// The width of a hollow shape's line at scale 1 (a dead triangle's and square's outline, the dead
+/// X's strokes, the restore mark's back square), in logical pixels (never under one physical).
+pub const OUTLINE_PX: f64 = 1.5;
+/// The restore mark's two squares' side at scale 1 (0.23.3, pick 4).
+pub const RESTORE_SIDE_PX: f64 = 7.0;
+/// How far the restore mark's back square sits up and to the right of its front one at scale 1:
+/// the two together 11 px across and down, centred in the box.
+pub const RESTORE_OFFSET_PX: f64 = 4.0;
 
 /// The rim's width at scale 1, in pixels (logical pixels).
 pub const RIM_PX: f64 = 1.0;
@@ -66,18 +92,30 @@ pub const CROSS_STROKE_PX: f64 = 4.0;
 
 /// The colours, fill then rim, for the overlay `shown` or not (the circle's).
 pub fn colours(shown: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
-    symbol_colours(Symbol::Circle, shown)
+    symbol_colours(Symbol::Circle, if shown { Look::On } else { Look::Off })
 }
 
-/// The colours, fill then rim, of `symbol` while it is `on` or not: red, green, blue or yellow,
-/// and the same grey for any when off.
-pub fn symbol_colours(symbol: Symbol, on: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
-    match (symbol, on) {
-        (Symbol::Circle, true) => (ON_FILL, ON_RIM),
-        (Symbol::Triangle, true) => (GREEN_FILL, GREEN_RIM),
-        (Symbol::Square, true) => (BLUE_FILL, BLUE_RIM),
-        (Symbol::Cross, true) => (YELLOW_FILL, YELLOW_RIM),
-        (_, false) => (OFF_FILL, OFF_RIM),
+/// `c` [`HOVER_LIFT`] of the way to white.
+pub fn brighten((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    let lift = |c: u8| (f64::from(c) + (255.0 - f64::from(c)) * HOVER_LIFT).round() as u8;
+    (lift(r), lift(g), lift(b))
+}
+
+/// The colours, fill then rim, of `symbol` drawn as `look`: red, green, blue or yellow while on,
+/// the same brighter under the mouse, the circle's grey while off, and [`DEAD_LINE`] for both
+/// while it cannot act.
+pub fn symbol_colours(symbol: Symbol, look: Look) -> ((u8, u8, u8), (u8, u8, u8)) {
+    let on = match symbol {
+        Symbol::Circle => (ON_FILL, ON_RIM),
+        Symbol::Triangle => (GREEN_FILL, GREEN_RIM),
+        Symbol::Square => (BLUE_FILL, BLUE_RIM),
+        Symbol::Cross => (YELLOW_FILL, YELLOW_RIM),
+    };
+    match look {
+        Look::On => on,
+        Look::Hover => (brighten(on.0), brighten(on.1)),
+        Look::Off => (OFF_FILL, OFF_RIM),
+        Look::Dead => (DEAD_LINE, DEAD_LINE),
     }
 }
 
@@ -115,6 +153,24 @@ pub fn profile(r: f64, scale: f64) -> Vec<(f64, Tone, f64)> {
     push(rim_in + 0.5, Tone::Rim, 1.0);
     push(edge, Tone::Rim, 1.0);
     push(r + 0.5, Tone::Rim, 0.0);
+    out
+}
+
+/// A hollow shape's profile (0.23.3): a line [`OUTLINE_PX`] logical pixels wide (never under one
+/// physical pixel) inside its edge `r` away, clear inside it, its inner edge and its outer edge
+/// each anti-aliased across a pixel; all of it in the fill's colour.
+pub fn outline(r: f64, scale: f64) -> Vec<(f64, Tone, f64)> {
+    let line = (OUTLINE_PX * scale).max(1.0);
+    let inner = (r - line).max(0.0);
+    let mut out = vec![((inner - 0.5).max(0.0), Tone::Fill, 0.0)];
+    let mut push = |radius: f64, alpha: f64| {
+        if radius > out.last().map_or(0.0, |p| p.0) {
+            out.push((radius, Tone::Fill, alpha));
+        }
+    };
+    push(inner + 0.5, 1.0);
+    push(r - 0.5, 1.0);
+    push(r + 0.5, 0.0);
     out
 }
 
@@ -192,46 +248,103 @@ pub fn pieces(circle: Circle, symbol: Symbol) -> Vec<Piece> {
             let half = SQUARE_SIDE_PX / 2.0 * unit;
             vec![Piece::regular(x, y, half, 4, std::f64::consts::FRAC_PI_4)]
         }
-        Symbol::Cross => {
-            // each stroke a rectangle along a diagonal whose outer corners reach the box's sides:
-            // half its length plus half its width, across a diagonal, is half the box
-            let half_width = CROSS_STROKE_PX / 2.0 * unit;
-            let half_length = circle.r * std::f64::consts::SQRT_2 - half_width;
-            let k = std::f64::consts::FRAC_1_SQRT_2;
-            [(k, k), (k, -k)]
-                .into_iter()
-                .map(|(dx, dy)| {
-                    // along the stroke (dx, dy), across it (-dy, dx); the middle line's ends the
-                    // anchors, shrunk to nothing at half the width
-                    let (nx, ny) = (-dy, dx);
-                    let reach = half_length - half_width;
-                    let (ax, ay) = (x + reach * dx, y + reach * dy);
-                    let (bx, by) = (x - reach * dx, y - reach * dy);
-                    Piece {
-                        anchors: vec![(ax, ay), (bx, by), (bx, by), (ax, ay)],
-                        miters: vec![
-                            (dx + nx, dy + ny),
-                            (-dx + nx, -dy + ny),
-                            (-dx - nx, -dy - ny),
-                            (dx - nx, dy - ny),
-                        ],
-                        r: half_width,
-                    }
-                })
-                .collect()
-        }
+        Symbol::Cross => cross_strokes(circle, CROSS_STROKE_PX),
     }
 }
 
-/// A symbol's triangles on a surface of `size`, in `circle`'s box: its colour when it is `on`
-/// (the circle: the overlay shown; the triangle, the square and the X: able to act), grey when
-/// not; at `scale` (the rim's width). On an sRGB target the colours are given in linear
-/// light. The outer bands of every piece come first, so where the X's strokes cross each one's
-/// inside covers the other's rim.
+/// The X's two strokes, each `width_px` wide at scale 1, in `circle`'s box: each a rectangle along
+/// a diagonal whose outer corners reach the box's sides (half its length plus half its width,
+/// across a diagonal, is half the box).
+pub fn cross_strokes(circle: Circle, width_px: f64) -> Vec<Piece> {
+    let (x, y) = (circle.x, circle.y);
+    let unit = circle.r / (overlay::DIAMETER_PX / 2.0);
+    let half_width = width_px / 2.0 * unit;
+    let half_length = circle.r * std::f64::consts::SQRT_2 - half_width;
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    [(k, k), (k, -k)]
+        .into_iter()
+        .map(|(dx, dy)| {
+            // along the stroke (dx, dy), across it (-dy, dx); the middle line's ends the
+            // anchors, shrunk to nothing at half the width
+            let (nx, ny) = (-dy, dx);
+            let reach = half_length - half_width;
+            let (ax, ay) = (x + reach * dx, y + reach * dy);
+            let (bx, by) = (x - reach * dx, y - reach * dy);
+            Piece {
+                anchors: vec![(ax, ay), (bx, by), (bx, by), (ax, ay)],
+                miters: vec![
+                    (dx + nx, dy + ny),
+                    (-dx + nx, -dy + ny),
+                    (-dx - nx, -dy - ny),
+                    (dx - nx, dy - ny),
+                ],
+                r: half_width,
+            }
+        })
+        .collect()
+}
+
+/// The restore mark's two squares in `circle`'s box (0.23.3, pick 4), back then front: each
+/// [`RESTORE_SIDE_PX`] on a side, the back one [`RESTORE_OFFSET_PX`] up and to the right of the
+/// front one, the pair centred in the box.
+pub fn restore_squares(circle: Circle) -> (Piece, Piece) {
+    let unit = circle.r / (overlay::DIAMETER_PX / 2.0);
+    let half = RESTORE_SIDE_PX / 2.0 * unit;
+    let d = RESTORE_OFFSET_PX / 2.0 * unit;
+    let square = |x: f64, y: f64| Piece::regular(x, y, half, 4, std::f64::consts::FRAC_PI_4);
+    (
+        square(circle.x + d, circle.y - d),
+        square(circle.x - d, circle.y + d),
+    )
+}
+
+/// A set of pieces drawn together, each filled (with its rim) or hollow ([`outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub pieces: Vec<Piece>,
+    pub hollow: bool,
+}
+
+/// What `symbol` drawn as `look` is made of, in drawing order, in `circle`'s box: `restore` (the
+/// window maximised) makes the square a restore mark, its back square's outline under its front
+/// square. A symbol that cannot act ([`Look::Dead`]) is hollow: the triangle's and the square's
+/// outlines, the X's strokes thin.
+pub fn layers(circle: Circle, symbol: Symbol, look: Look, restore: bool) -> Vec<Layer> {
+    let filled = |pieces| Layer {
+        pieces,
+        hollow: false,
+    };
+    match (symbol, look) {
+        (Symbol::Circle, _) => vec![filled(pieces(circle, symbol))],
+        (Symbol::Cross, Look::Dead) => vec![filled(cross_strokes(circle, OUTLINE_PX))],
+        (_, Look::Dead) => vec![Layer {
+            pieces: pieces(circle, symbol),
+            hollow: true,
+        }],
+        (Symbol::Square, _) if restore => {
+            let (back, front) = restore_squares(circle);
+            vec![
+                Layer {
+                    pieces: vec![back],
+                    hollow: true,
+                },
+                filled(vec![front]),
+            ]
+        }
+        _ => vec![filled(pieces(circle, symbol))],
+    }
+}
+
+/// A symbol's triangles on a surface of `size`, in `circle`'s box, drawn as `look` (its colours,
+/// [`symbol_colours`]; hollow while it cannot act) and, for the square, as the restore mark while
+/// `restore`; at `scale` (the rim's width). On an sRGB target the colours are given in linear
+/// light. Its layers are drawn in order; within one, the outer bands of every piece come first,
+/// so where the X's strokes cross each one's inside covers the other's rim.
 pub fn triangles(
     circle: Circle,
     symbol: Symbol,
-    on: bool,
+    look: Look,
+    restore: bool,
     scale: f64,
     size: (u32, u32),
     srgb: bool,
@@ -244,41 +357,51 @@ pub fn triangles(
         if srgb { linear(c) } else { c }
     };
     let rgb = |(r, g, b): (u8, u8, u8)| [channel(r), channel(g), channel(b)];
-    let (fill, rim) = symbol_colours(symbol, on);
+    let (fill, rim) = symbol_colours(symbol, look);
     let (fill, rim) = (rgb(fill), rgb(rim));
     let tone = |t: Tone| if t == Tone::Fill { fill } else { rim };
-    let pieces = pieces(circle, symbol);
-    let bands: Vec<Vec<(f64, Tone, f64)>> = pieces.iter().map(|p| profile(p.r, scale)).collect();
-    let rings = bands.iter().map(|b| b.len() - 1).max().unwrap_or(0);
-    let corners: usize = pieces.iter().map(|p| p.anchors.len()).sum();
-    let mut out = Vec::with_capacity(rings * corners * 6 * VERTEX_FLOATS);
+    let mut out = Vec::new();
     let mut vertex = |at: [f32; 2], t: Tone, alpha: f64| {
         out.extend_from_slice(&at);
         out.extend_from_slice(&tone(t));
         out.push(alpha as f32);
     };
-    for ring in (0..rings).rev() {
-        for (piece, bands) in pieces.iter().zip(&bands) {
-            let Some(pair) = bands.get(ring..ring + 2) else {
-                continue;
-            };
-            let ((r0, t0, a0), (r1, t1, a1)) = (pair[0], pair[1]);
-            let n = piece.anchors.len();
-            for i in 0..n {
-                let (o0, o1) = (clip(piece.corner(i, r1)), clip(piece.corner(i + 1, r1)));
-                if r0 <= 0.0 && piece.anchors[i] == piece.anchors[(i + 1) % n] {
-                    // a fan from the anchor the two corners shrink to
-                    vertex(clip(piece.anchors[i]), t0, a0);
-                    vertex(o0, t1, a1);
-                    vertex(o1, t1, a1);
+    for layer in layers(circle, symbol, look, restore) {
+        let pieces = &layer.pieces;
+        let bands: Vec<Vec<(f64, Tone, f64)>> = pieces
+            .iter()
+            .map(|p| {
+                if layer.hollow {
+                    outline(p.r, scale)
                 } else {
-                    let (i0, i1) = (clip(piece.corner(i, r0)), clip(piece.corner(i + 1, r0)));
-                    vertex(i0, t0, a0);
-                    vertex(o0, t1, a1);
-                    vertex(i1, t0, a0);
-                    vertex(i1, t0, a0);
-                    vertex(o0, t1, a1);
-                    vertex(o1, t1, a1);
+                    profile(p.r, scale)
+                }
+            })
+            .collect();
+        let rings = bands.iter().map(|b| b.len() - 1).max().unwrap_or(0);
+        for ring in (0..rings).rev() {
+            for (piece, bands) in pieces.iter().zip(&bands) {
+                let Some(pair) = bands.get(ring..ring + 2) else {
+                    continue;
+                };
+                let ((r0, t0, a0), (r1, t1, a1)) = (pair[0], pair[1]);
+                let n = piece.anchors.len();
+                for i in 0..n {
+                    let (o0, o1) = (clip(piece.corner(i, r1)), clip(piece.corner(i + 1, r1)));
+                    if r0 <= 0.0 && piece.anchors[i] == piece.anchors[(i + 1) % n] {
+                        // a fan from the anchor the two corners shrink to
+                        vertex(clip(piece.anchors[i]), t0, a0);
+                        vertex(o0, t1, a1);
+                        vertex(o1, t1, a1);
+                    } else {
+                        let (i0, i1) = (clip(piece.corner(i, r0)), clip(piece.corner(i + 1, r0)));
+                        vertex(i0, t0, a0);
+                        vertex(o0, t1, a1);
+                        vertex(i1, t0, a0);
+                        vertex(i1, t0, a0);
+                        vertex(o0, t1, a1);
+                        vertex(o1, t1, a1);
+                    }
                 }
             }
         }
@@ -287,16 +410,18 @@ pub fn triangles(
 }
 
 /// The four symbols' triangles, left to right, as the painter draws them over the scheme: each in
-/// its own box at `scale`, coloured as `chrome` says it is ([`Chrome::lit`]: the circle red while
-/// the shell's text is shown, the triangle, the square and the X while each can act) and grey
-/// otherwise.
+/// its own box at `scale`, drawn as `chrome` says ([`Chrome::look`]: the circle red while the
+/// shell's text is shown and grey while not; the triangle, the square and the X coloured while
+/// each can act, brighter under the mouse, hollow and dim while it cannot), the square a restore
+/// mark while the window is maximised ([`Chrome::restore`]).
 pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<f32> {
     let mut shapes = Vec::new();
     for symbol in Symbol::ALL {
         shapes.extend(triangles(
             controls::symbol(symbol, scale),
             symbol,
-            chrome.lit(symbol),
+            chrome.look(symbol),
+            chrome.restore,
             scale,
             size,
             srgb,
@@ -308,6 +433,7 @@ pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backdrop::VERTEX_FLOATS;
     use xiu_core::controls::symbol;
     use xiu_core::overlay::circle;
 
@@ -403,8 +529,9 @@ mod tests {
     fn holds_its_shape(sym: Symbol, s: f64, on: bool) {
         let size = (400, 200);
         let c = symbol(sym, s);
-        let pts = points(&triangles(c, sym, on, s, size, false), size);
-        let (fill, rim) = symbol_colours(sym, on);
+        let look = if on { Look::On } else { Look::Off };
+        let pts = points(&triangles(c, sym, look, false, s, size, false), size);
+        let (fill, rim) = symbol_colours(sym, look);
         let byte = |(r, g, b): (u8, u8, u8)| [f64::from(r), f64::from(g), f64::from(b)];
         let (fill, rim) = (byte(fill), byte(rim));
         let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1.0);
@@ -475,7 +602,10 @@ mod tests {
         for sym in Symbol::ALL {
             for s in [1.0, 1.5, 2.0] {
                 let c = symbol(sym, s);
-                let pts = points(&triangles(c, sym, true, s, (400, 200), false), (400, 200));
+                let pts = points(
+                    &triangles(c, sym, Look::On, false, s, (400, 200), false),
+                    (400, 200),
+                );
                 for (x, y, _, a) in &pts {
                     // every opaque corner in the box; the clear outer edge at most a pixel past
                     // it (a sharp corner's mitre)
@@ -527,22 +657,22 @@ mod tests {
         assert_eq!(colours(true), ((0xFF, 0x5F, 0x57), (0xE0, 0x44, 0x3E)));
         assert_eq!(colours(false), ((0xD0, 0xD0, 0xD0), (0xB8, 0xB8, 0xB8)));
         assert_eq!(
-            symbol_colours(Symbol::Triangle, true),
+            symbol_colours(Symbol::Triangle, Look::On),
             ((0x28, 0xC8, 0x40), (0x1A, 0xAB, 0x29))
         );
         assert_eq!(
-            symbol_colours(Symbol::Square, true),
+            symbol_colours(Symbol::Square, Look::On),
             ((0x3D, 0x8B, 0xFF), (0x2A, 0x6F, 0xDB))
         );
         assert_eq!(
-            symbol_colours(Symbol::Cross, true),
+            symbol_colours(Symbol::Cross, Look::On),
             ((0xFE, 0xBC, 0x2E), (0xDE, 0xA1, 0x23))
         );
-        assert_eq!(symbol_colours(Symbol::Circle, true), colours(true));
+        assert_eq!(symbol_colours(Symbol::Circle, Look::On), colours(true));
         for sym in Symbol::ALL {
-            assert_eq!(symbol_colours(sym, false), colours(false), "{sym:?}");
+            assert_eq!(symbol_colours(sym, Look::Off), colours(false), "{sym:?}");
             // "RGBY": red, green, blue, yellow by their strongest channels
-            let ((r, g, b), _) = symbol_colours(sym, true);
+            let ((r, g, b), _) = symbol_colours(sym, Look::On);
             let want = match sym {
                 Symbol::Circle => r > g && r > b,
                 Symbol::Triangle => g > r && g > b,
@@ -552,12 +682,15 @@ mod tests {
             assert!(want, "{sym:?}");
             // drawn in its colours only
             let c = symbol(sym, 1.0);
-            for on in [true, false] {
-                let (fill, rim) = symbol_colours(sym, on);
-                let pts = points(&triangles(c, sym, on, 1.0, (400, 200), false), (400, 200));
+            for look in [Look::On, Look::Hover, Look::Off, Look::Dead] {
+                let (fill, rim) = symbol_colours(sym, look);
+                let pts = points(
+                    &triangles(c, sym, look, false, 1.0, (400, 200), false),
+                    (400, 200),
+                );
                 assert!(
                     pts.iter().all(|p| p.2 == fill || p.2 == rim),
-                    "{sym:?} {on}"
+                    "{sym:?} {look:?}"
                 );
             }
         }
@@ -571,7 +704,8 @@ mod tests {
             let size = (800, 600);
             for shown in [true, false] {
                 let (fill, rim) = colours(shown);
-                let v = triangles(c, Symbol::Circle, shown, scale, size, false);
+                let look = if shown { Look::On } else { Look::Off };
+                let v = triangles(c, Symbol::Circle, look, false, scale, size, false);
                 assert_eq!(v.len() % (3 * VERTEX_FLOATS), 0);
                 let pts = points(&v, size);
                 // the centre is drawn, opaque, in the fill
@@ -615,10 +749,10 @@ mod tests {
         for s in [1.0, 2.0] {
             let c = symbol(Symbol::Cross, s);
             let pts = points(
-                &triangles(c, Symbol::Cross, true, s, (400, 200), false),
+                &triangles(c, Symbol::Cross, Look::On, false, s, (400, 200), false),
                 (400, 200),
             );
-            let (fill, _) = symbol_colours(Symbol::Cross, true);
+            let (fill, _) = symbol_colours(Symbol::Cross, Look::On);
             let fill = [f64::from(fill.0), f64::from(fill.1), f64::from(fill.2)];
             // on the first stroke's middle line, where the second's rim would cross it
             let k = std::f64::consts::FRAC_1_SQRT_2;
@@ -670,8 +804,8 @@ mod tests {
         assert_eq!(segments(10_000.0), 256);
         for sym in Symbol::ALL {
             let c = symbol(sym, 1.0);
-            let plain = triangles(c, sym, true, 1.0, (100, 100), false);
-            let srgb = triangles(c, sym, true, 1.0, (100, 100), true);
+            let plain = triangles(c, sym, Look::On, false, 1.0, (100, 100), false);
+            let srgb = triangles(c, sym, Look::On, false, 1.0, (100, 100), true);
             assert_eq!(plain.len(), srgb.len());
             assert!(srgb[3] < plain[3], "{sym:?}");
             assert_eq!(srgb[5], plain[5], "alpha is not converted");
@@ -680,48 +814,292 @@ mod tests {
 
     /// The review's m3 (2026-12-07): the painter's shapes colour each symbol as the user's rule
     /// says, written out here rather than read from `Chrome::lit`: natively the triangle green,
-    /// the square blue and the X yellow always; in a browser the triangle and the X grey, the
+    /// the square blue and the X yellow always; in a browser the triangle and the X dead, the
     /// square blue only where the page may go full screen; the circle red only while the text is
-    /// shown. The colour at each symbol's centre is its fill's.
+    /// shown, its grey filled. At each symbol's centre: its fill's colour, or nothing where a dead
+    /// triangle or square is hollow, or the dead X's thin strokes crossing (0.23.3, pick 2).
     #[test]
     fn the_painter_colours_each_symbol_as_what_it_can_do_where_xiu_runs() {
         use xiu_core::controls::Host;
         let size = (480, 96);
         for s in [1.0, 2.0] {
             for overlay in [true, false] {
-                let red = if overlay { ON_FILL } else { OFF_FILL };
+                let red = Some(if overlay { ON_FILL } else { OFF_FILL });
+                let (green, blue, yellow) = (Some(GREEN_FILL), Some(BLUE_FILL), Some(YELLOW_FILL));
+                let (hollow, dead_x) = (None, Some(DEAD_LINE));
                 for (host, full_screen, want) in [
-                    (
-                        Host::Native,
-                        true,
-                        [red, GREEN_FILL, BLUE_FILL, YELLOW_FILL],
-                    ),
-                    (Host::Browser, true, [red, OFF_FILL, BLUE_FILL, OFF_FILL]),
-                    (Host::Browser, false, [red, OFF_FILL, OFF_FILL, OFF_FILL]),
+                    (Host::Native, true, [red, green, blue, yellow]),
+                    (Host::Browser, true, [red, hollow, blue, dead_x]),
+                    (Host::Browser, false, [red, hollow, hollow, dead_x]),
                 ] {
                     let chrome = Chrome::new(overlay, host, full_screen);
                     let pts = points(&symbols(chrome, s, size, false), size);
                     for (sym, want) in Symbol::ALL.into_iter().zip(want) {
                         let c = symbol(sym, s);
-                        let (rgb, alpha) = sample(&pts, c.x, c.y).expect("drawn");
+                        let at = format!("{s} {overlay} {host:?} {full_screen} {sym:?}");
+                        let got = sample(&pts, c.x, c.y).filter(|(_, a)| *a > 1e-3);
+                        let Some(want) = want else {
+                            assert_eq!(got, None, "{at}: hollow");
+                            continue;
+                        };
+                        let (rgb, alpha) = got.unwrap_or_else(|| panic!("{at}: not drawn"));
                         let got = rgb.map(|v| v.round() as u8);
-                        assert_eq!(
-                            (got[0], got[1], got[2]),
-                            want,
-                            "{s} {overlay} {host:?} {full_screen} {sym:?}"
-                        );
+                        assert_eq!((got[0], got[1], got[2]), want, "{at}");
                         assert!((alpha - 1.0).abs() < 1e-6);
                     }
                     // and the same shapes, in the same order, as each symbol drawn alone
                     let alone: Vec<f32> = Symbol::ALL
                         .into_iter()
                         .flat_map(|sym| {
-                            triangles(symbol(sym, s), sym, chrome.lit(sym), s, size, false)
+                            let c = symbol(sym, s);
+                            triangles(c, sym, chrome.look(sym), chrome.restore, s, size, false)
                         })
                         .collect();
                     assert_eq!(symbols(chrome, s, size, false), alone);
                 }
             }
+        }
+    }
+
+    /// Opaque samples of `v` over `sym`'s box at scale `s`, on a grid of quarter pixels.
+    fn opaque_in_box(v: &[f32], sym: Symbol, s: f64, size: (u32, u32)) -> usize {
+        let pts = points(v, size);
+        let c = symbol(sym, s);
+        let mut n = 0;
+        let mut y = c.y - c.r - 1.0 + 0.125;
+        while y < c.y + c.r + 1.0 {
+            let mut x = c.x - c.r - 1.0 + 0.125;
+            while x < c.x + c.r + 1.0 {
+                if sample(&pts, x, y).is_some_and(|(_, a)| a > 0.999) {
+                    n += 1;
+                }
+                x += 0.25;
+            }
+            y += 0.25;
+        }
+        n
+    }
+
+    /// The user's pick 2 (2026-12-07): "dim the dead ones more", an inactive triangle, square or
+    /// X drawn fainter or hollow, so it reads apart from the grey circle, which still acts. The
+    /// triangle and the square are their outlines, clear inside; the X two thin strokes; all in a
+    /// grey darker than the circle's, and each covers under three fifths of what it covers filled
+    /// (the smallest, the triangle at scale 2, about half).
+    #[test]
+    fn a_symbol_that_cannot_act_is_hollow_and_dim_never_the_grey_circle() {
+        let size = (400, 200);
+        let near = |a: [f64; 3], b: (u8, u8, u8)| {
+            (0..3).all(|k| (a[k] - f64::from([b.0, b.1, b.2][k])).abs() < 1.0)
+        };
+        // dimmer than the circle's grey, fill and rim
+        let luma = |(r, g, b): (u8, u8, u8)| u32::from(r) + u32::from(g) + u32::from(b);
+        assert!(luma(DEAD_LINE) * 4 < luma(OFF_RIM) * 3 && luma(DEAD_LINE) < luma(OFF_FILL));
+        for s in [1.0, 1.5, 2.0] {
+            let line = (OUTLINE_PX * s).max(1.0);
+            for sym in [Symbol::Triangle, Symbol::Square, Symbol::Cross] {
+                let c = symbol(sym, s);
+                let dead = triangles(c, sym, Look::Dead, false, s, size, false);
+                let filled = triangles(c, sym, Look::On, false, s, size, false);
+                let pts = points(&dead, size);
+                assert!(pts.iter().all(|p| p.2 == DEAD_LINE), "{sym:?} {s}");
+                let (d, f) = (
+                    opaque_in_box(&dead, sym, s, size),
+                    opaque_in_box(&filled, sym, s, size),
+                );
+                assert!(d > 0 && d * 5 < f * 3, "{sym:?} {s}: {d} of {f}");
+                // the circle's grey stays a filled disc
+                let grey = triangles(
+                    symbol(Symbol::Circle, s),
+                    Symbol::Circle,
+                    Look::Off,
+                    false,
+                    s,
+                    size,
+                    false,
+                );
+                assert!(opaque_in_box(&grey, Symbol::Circle, s, size) > f / 2);
+                let mut y = c.y - c.r - 3.0 + 0.125;
+                while y < c.y + c.r + 3.0 {
+                    let mut x = c.x - c.r - 3.0 + 0.125;
+                    while x < c.x + c.r + 3.0 {
+                        let got = sample(&pts, x, y).filter(|(_, a)| *a > 1e-3);
+                        let at = format!("{sym:?} {s}: {x},{y}");
+                        let tol = 0.01;
+                        if sym == Symbol::Cross {
+                            // two strokes `line` wide along the diagonals, ends at the box's sides
+                            let k = std::f64::consts::FRAC_1_SQRT_2;
+                            let (dx, dy) = (x - c.x, y - c.y);
+                            let half_length = 6.0 * s / k - line / 2.0;
+                            let sd = [(k, k), (k, -k)]
+                                .map(|(ux, uy)| {
+                                    let along = dx * ux + dy * uy;
+                                    let across = -dx * uy + dy * ux;
+                                    (along.abs() - half_length).max(across.abs() - line / 2.0)
+                                })
+                                .into_iter()
+                                .fold(f64::INFINITY, f64::min);
+                            if sd > 0.5 + tol {
+                                assert_eq!(got, None, "{at}: drawn off the thin strokes");
+                            }
+                            if sd < -0.5 - tol {
+                                let (rgb, a) = got.unwrap_or_else(|| panic!("{at}: not drawn"));
+                                assert!(a > 0.999 && near(rgb, DEAD_LINE), "{at}");
+                            }
+                        } else {
+                            let sd = outside(sym, c.x, c.y, s, x, y)[0];
+                            // nothing outside, nothing inside the line, the line opaque
+                            if sd > 0.5 + tol || sd < -(line + 0.5) - tol {
+                                assert_eq!(got, None, "{at} ({sd:.3}): drawn");
+                            }
+                            if (-(line - 0.5) + tol..-0.5 - tol).contains(&sd) {
+                                let (rgb, a) = got.unwrap_or_else(|| panic!("{at}: not drawn"));
+                                assert!(a > 0.999 && near(rgb, DEAD_LINE), "{at} ({sd:.3})");
+                            }
+                        }
+                        x += 0.5;
+                    }
+                    y += 0.5;
+                }
+            }
+        }
+    }
+
+    /// The user's pick 3 (2026-12-07): the symbol under the pointer brightens where a press there
+    /// would act. Its fill and its rim [`HOVER_LIFT`] of the way to white, written out here; the
+    /// painter draws the one `Chrome::hover` names brighter and the others as they were, and never
+    /// the circle (pick 5) or a symbol that cannot act.
+    #[test]
+    fn the_symbol_under_the_mouse_is_drawn_brighter_and_only_it() {
+        use xiu_core::controls::Host;
+        assert_eq!(brighten(GREEN_FILL), (0x73, 0xDB, 0x83));
+        assert_eq!(brighten(BLUE_FILL), (0x81, 0xB4, 0xFF));
+        assert_eq!(brighten(YELLOW_FILL), (0xFE, 0xD3, 0x77));
+        for sym in [Symbol::Triangle, Symbol::Square, Symbol::Cross] {
+            let (on, hover) = (
+                symbol_colours(sym, Look::On),
+                symbol_colours(sym, Look::Hover),
+            );
+            assert_eq!(hover, (brighten(on.0), brighten(on.1)), "{sym:?}");
+            let sum = |(r, g, b): (u8, u8, u8)| u32::from(r) + u32::from(g) + u32::from(b);
+            assert!(sum(hover.0) > sum(on.0) + 60, "{sym:?}: clearly brighter");
+        }
+        let size = (480, 96);
+        for s in [1.0, 2.0] {
+            let plain = Chrome::at_start(true, Host::Native);
+            for hovered in Symbol::ALL {
+                let chrome = Chrome {
+                    hover: Some(hovered),
+                    ..plain
+                };
+                let pts = points(&symbols(chrome, s, size, false), size);
+                for sym in Symbol::ALL {
+                    let c = symbol(sym, s);
+                    let (rgb, _) = sample(&pts, c.x, c.y).expect("drawn");
+                    let got = rgb.map(|v| v.round() as u8);
+                    let look = if sym == hovered && sym != Symbol::Circle {
+                        Look::Hover
+                    } else {
+                        Look::On
+                    };
+                    let want = symbol_colours(sym, look).0;
+                    assert_eq!((got[0], got[1], got[2]), want, "{s} {hovered:?} {sym:?}");
+                }
+            }
+            // in a browser a hover named on the grey triangle draws it as dead still
+            let web = Chrome {
+                hover: Some(Symbol::Triangle),
+                ..Chrome::at_start(true, Host::Browser)
+            };
+            assert_eq!(web.look(Symbol::Triangle), Look::Dead);
+        }
+    }
+
+    /// The user's pick 4 (2026-12-07): while the window is maximised the square draws a restore
+    /// mark, two offset squares, and one square again once restored. The front square filled in
+    /// the square's blue, lower left; the back one's outline up and to the right, clear inside;
+    /// both in the box.
+    #[test]
+    fn while_maximised_the_square_is_a_restore_mark_and_one_square_again_after() {
+        use xiu_core::controls::Host;
+        let size = (480, 96);
+        let near = |a: [f64; 3], b: (u8, u8, u8)| {
+            (0..3).all(|k| (a[k] - f64::from([b.0, b.1, b.2][k])).abs() < 1.0)
+        };
+        for s in [1.0, 1.5, 2.0] {
+            let c = symbol(Symbol::Square, s);
+            let line = (OUTLINE_PX * s).max(1.0);
+            for look in [Look::On, Look::Hover] {
+                let (fill, _) = symbol_colours(Symbol::Square, look);
+                let one = points(
+                    &triangles(c, Symbol::Square, look, false, s, size, false),
+                    size,
+                );
+                let mark = points(
+                    &triangles(c, Symbol::Square, look, true, s, size, false),
+                    size,
+                );
+                let at = |pts: &[Point], dx: f64, dy: f64| {
+                    sample(pts, c.x + dx * s, c.y + dy * s).filter(|(_, a)| *a > 1e-3)
+                };
+                // the front square's middle: the fill, in both
+                for pts in [&one, &mark] {
+                    let (rgb, a) = at(pts, -2.0, 2.0).expect("drawn");
+                    assert!(a > 0.999 && near(rgb, fill), "{s} {look:?}");
+                }
+                // inside the back square, above the front one: the one square's fill, and clear
+                // in the mark
+                for (dx, dy) in [(3.0, -3.0), (2.5, -3.0), (3.0, -2.0)] {
+                    assert!(at(&one, dx, dy).is_some_and(|(rgb, a)| a > 0.999 && near(rgb, fill)));
+                    assert_eq!(at(&mark, dx, dy), None, "{s} {look:?} {dx},{dy}: hollow");
+                }
+                // the back square's top and right lines, outside the front square
+                let edge = 2.0 + 3.5 - line / 2.0 / s;
+                for (dx, dy) in [(edge, -2.0), (3.0, -edge), (edge, -edge)] {
+                    let (rgb, a) = at(&mark, dx, dy).unwrap_or_else(|| panic!("{s} {dx},{dy}"));
+                    assert!(a > 0.999 && near(rgb, fill), "{s} {look:?} {dx},{dy}");
+                }
+                // the front square's lower left corner is lower and further left than the one
+                // square's would be inside: the mark spans 11 of the box's 12 px both ways
+                assert!(at(&mark, -5.25, 5.25).is_some() && at(&mark, 5.25, -5.25).is_some());
+                assert_eq!(
+                    at(&mark, -5.25, -5.25),
+                    None,
+                    "{s}: the mark's empty corner"
+                );
+                for (x, y, _, a) in &mark {
+                    let slack = if *a >= 1.0 { 1e-3 } else { 1.0 + 1e-3 };
+                    assert!((x - c.x).abs() <= c.r + slack && (y - c.y).abs() <= c.r + slack);
+                }
+            }
+            // the painter: natively maximised the mark, restored one square; never on the others
+            let restored = Chrome::at_start(true, Host::Native);
+            let maximised = Chrome {
+                restore: true,
+                ..restored
+            };
+            let (a, b) = (
+                symbols(restored, s, size, false),
+                symbols(maximised, s, size, false),
+            );
+            assert_ne!(a, b, "{s}");
+            let alone = |chrome: Chrome, sym: Symbol| {
+                triangles(
+                    symbol(sym, s),
+                    sym,
+                    chrome.look(sym),
+                    chrome.restore,
+                    s,
+                    size,
+                    false,
+                )
+            };
+            for sym in [Symbol::Circle, Symbol::Triangle, Symbol::Cross] {
+                assert_eq!(alone(restored, sym), alone(maximised, sym), "{s} {sym:?}");
+            }
+            assert_eq!(
+                alone(maximised, Symbol::Square),
+                triangles(c, Symbol::Square, Look::On, true, s, size, false)
+            );
         }
     }
 }

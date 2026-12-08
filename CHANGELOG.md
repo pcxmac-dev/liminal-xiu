@@ -1,6 +1,38 @@
 # Changelog
 
-## The symbols as the window's controls (2026-12-07, to land as 0.23.2+controls)
+## 0.23.3 (2026-12-08)
+
+The user's picks of 2026-12-07 for the symbols as the window's controls (answers.md beside the 0.23.2+controls logs):
+picks 2 to 4 built, 5 and 6 kept and tested. Built and tested in its own worktree (branch `xiu-symbol-picks`); logs
+and the corner's snapshots before and after in Desktop/planning/logs/2026-12-08/xiu-symbol-picks/.
+
+- **Pick 2, a symbol that cannot act is hollow and dim** (`controls::Look::Dead`): the triangle and the square drawn as
+  their outlines, the X as two thin strokes, 1.5 px wide in #808080 (`toggle::{DEAD_LINE, OUTLINE_PX, outline}`), where
+  they were filled in the circle's grey. The circle's grey (the text hidden; it still acts) stays a filled disc, so
+  grey no longer means two things.
+- **Pick 3, a hover cue**: the triangle, the square or the X under the mouse is drawn brighter (`Look::Hover`, fill and
+  rim 35% of the way to white, `toggle::{HOVER_LIFT, brighten}`) where a press there would act: one that can act, with
+  no press held from elsewhere (`Pointer::hover`, `Chrome::hover`); never the circle, a hollow one, the strip or a
+  finger. The targets keep their size (the near misses now light the symbol they would press). Each change draws a
+  frame.
+- **Pick 4, the square shows restore**: while the window is maximised (in a browser: full screen) the square is a
+  restore mark, a 7 px square in front and the outline of another 4 px up and to the right behind it
+  (`toggle::restore_squares`, `Chrome::restore`); one square again once restored. Natively the window's maximised
+  state already reached the pointer at each resize; the page follows `fullscreenchange` again (`web_input::
+  follow_full_screen`, removed at the controls' review m4 when nothing depended on it) and reads full screen each frame.
+- **Picks 5 and 6, kept**: the circle is drawn and acts as before (byte-identical in the snapshots); the pointer is the
+  hand only where a press acts and the arrow over a hollow symbol, now tested over every host, full-screen rule,
+  maximised state and scale.
+- **Snapshot**: `--maximised` (the window maximised, or the page full screen with `--as-browser`) and `--hover
+  circle|triangle|square|x` (the mouse over a symbol, through the window's own pointer); `--help` says the symbols are
+  hollow where they cannot act, the square's restore mark and the hover.
+- **Tests**: the looks per host and rule (dead never the circle's grey), the hover (where it lights, a held press, the
+  mouse leaving, a finger, the near-miss corners), the restore mark (each change redrawn; drawn in the box, clear
+  inside the back square), the cursor against the look, the painter's hollow, brighter and restore shapes on the CPU,
+  the snapshot flags, and the page's full-screen following pinned by its source. Each was seen failing with its part
+  undone (build-report.md lists them).
+
+## The symbols as the window's controls (2026-12-07, landed as 0.23.2+controls)
 
 The user, 2026-12-07: "i want to put the last three buttons in the terminal to mirror the windows functions minimize ;
 maximize-resize ; close", then "circle remains the same". Built and tested in its own worktree (branch

@@ -5,9 +5,10 @@
 //! circle, the backdrop alone, nothing typed reaching the shell) unless `--overlay` shows it (the
 //! red circle) before anything is typed; a typed `overlay off` hides it again. The window's
 //! controls, the triangle, the square and the X, are coloured as natively, or drawn as in a
-//! browser (`--as-browser`: the triangle and the X grey; with `--no-full-screen` the square too). No
-//! window is opened, nothing is kept (the window's place is not read or written), and nothing is
-//! shown but a line on the terminal.
+//! browser (`--as-browser`: the triangle and the X hollow; with `--no-full-screen` the square too);
+//! `--maximised` draws the window maximised (the square's restore mark) and `--hover` the mouse over
+//! a symbol, through the same pointer the window has. No window is opened, nothing is kept (the
+//! window's place is not read or written), and nothing is shown but a line on the terminal.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -15,7 +16,7 @@ use std::path::Path;
 
 use xiu_core::backend::{BACKEND_ENV, attempt_order};
 use xiu_core::cli::{Snapshot, SnapshotControls};
-use xiu_core::controls::{Chrome, Host};
+use xiu_core::controls::{Chrome, DoubleClick, Host, Layout, Pointer};
 use xiu_core::shell::{Effect, Key, Platform, Shell, ShellInfo};
 use xiu_render::fonts::system_glyphs;
 use xiu_render::snapshot::{Bench, Picture, snapshot};
@@ -54,15 +55,34 @@ pub fn typed_shell(
     shell
 }
 
-/// What a snapshot draws over the scheme: the red circle as the shell's text is `overlay` shown or
-/// not, and the triangle, the square and the X as where the command line says Xiu runs.
-pub fn snapshot_chrome(overlay: bool, c: &SnapshotControls) -> Chrome {
+/// What a snapshot of `size` at `scale` draws over the scheme: the red circle as the shell's text
+/// is `overlay` shown or not, and the triangle, the square and the X as where the command line says
+/// Xiu runs, the window maximised or not and the mouse over a symbol or nowhere; the window's own
+/// pointer says how each looks.
+pub fn snapshot_chrome(
+    overlay: bool,
+    c: &SnapshotControls,
+    size: (u32, u32),
+    scale: f64,
+) -> Chrome {
     let host = if c.browser {
         Host::Browser
     } else {
         Host::Native
     };
-    Chrome::new(overlay, host, !c.no_full_screen)
+    let layout = Layout {
+        size,
+        scale,
+        host,
+        restore: c.maximised,
+        maximise: !c.no_full_screen,
+    };
+    let mut pointer = Pointer::new(layout, DoubleClick::default());
+    if let Some(sym) = c.hover {
+        let at = layout.symbol(sym);
+        pointer.moved(at.x, at.y);
+    }
+    pointer.chrome(overlay)
 }
 
 /// How often a bench types at the prompt: a character every this many frames (six a second at
@@ -113,7 +133,7 @@ pub fn run(args: &Snapshot) -> i32 {
                 platform: Platform::Native,
             };
             let shell = typed_shell(info, &args.typed, grid, args.animation, args.overlay);
-            let chrome = snapshot_chrome(shell.overlay(), &args.controls);
+            let chrome = snapshot_chrome(shell.overlay(), &args.controls, args.size, args.scale);
             let first = (shell.view(), shell.animation(), chrome);
             *kept.borrow_mut() = Some(shell);
             first
@@ -295,34 +315,79 @@ mod tests {
 
     #[test]
     fn the_snapshot_s_controls_are_as_the_command_line_says() {
-        use xiu_core::controls::Symbol;
+        use xiu_core::controls::{Look, Symbol};
         let lit = |c: Chrome| Symbol::ALL.map(|sym| c.lit(sym));
-        // as natively: all three coloured, the circle as the text is shown
-        let native = snapshot_chrome(false, &SnapshotControls::default());
-        assert_eq!(native, Chrome::at_start(false, Host::Native));
-        assert_eq!(lit(native), [false, true, true, true]);
-        assert_eq!(
-            lit(snapshot_chrome(true, &SnapshotControls::default())),
-            [true, true, true, true]
-        );
-        // as in a browser: the triangle and the X grey, the square too where no full screen
-        let web = SnapshotControls {
-            browser: true,
-            no_full_screen: false,
-        };
-        assert_eq!(lit(snapshot_chrome(true, &web)), [true, false, true, false]);
-        let no_full = SnapshotControls {
-            no_full_screen: true,
-            ..web
-        };
-        assert_eq!(
-            lit(snapshot_chrome(false, &no_full)),
-            [false, false, false, false]
-        );
-        assert_eq!(
-            snapshot_chrome(false, &no_full),
-            Chrome::new(false, Host::Browser, false)
-        );
+        let looks = |c: Chrome| Symbol::ALL.map(|sym| c.look(sym));
+        for (size, scale) in [((480, 96), 1.0), ((480, 96), 2.0), ((960, 540), 1.5)] {
+            let chrome =
+                |overlay: bool, c: &SnapshotControls| snapshot_chrome(overlay, c, size, scale);
+            // as natively: all three coloured, the circle as the text is shown
+            let native = chrome(false, &SnapshotControls::default());
+            assert_eq!(native, Chrome::at_start(false, Host::Native));
+            assert_eq!(lit(native), [false, true, true, true]);
+            assert_eq!(
+                lit(chrome(true, &SnapshotControls::default())),
+                [true, true, true, true]
+            );
+            // as in a browser: the triangle and the X dead, the square too where no full screen
+            let web = SnapshotControls {
+                browser: true,
+                ..SnapshotControls::default()
+            };
+            assert_eq!(lit(chrome(true, &web)), [true, false, true, false]);
+            let no_full = SnapshotControls {
+                no_full_screen: true,
+                ..web
+            };
+            assert_eq!(lit(chrome(false, &no_full)), [false, false, false, false]);
+            assert_eq!(
+                chrome(false, &no_full),
+                Chrome::new(false, Host::Browser, false)
+            );
+            assert_eq!(
+                looks(chrome(false, &no_full)),
+                [Look::Off, Look::Dead, Look::Dead, Look::Dead]
+            );
+            // 0.23.3: maximised (full screen in a browser), the square's restore mark
+            for browser in [false, true] {
+                let max = SnapshotControls {
+                    browser,
+                    maximised: true,
+                    ..SnapshotControls::default()
+                };
+                assert!(chrome(true, &max).restore, "{browser}");
+                assert!(
+                    !chrome(
+                        true,
+                        &SnapshotControls {
+                            maximised: false,
+                            ..max
+                        }
+                    )
+                    .restore
+                );
+            }
+            // the mouse over each symbol: brighter where a press acts, never the circle
+            for (browser, want) in [
+                (false, [false, true, true, true]),
+                (true, [false, false, true, false]),
+            ] {
+                for (sym, lights) in Symbol::ALL.into_iter().zip(want) {
+                    let over = SnapshotControls {
+                        browser,
+                        hover: Some(sym),
+                        ..SnapshotControls::default()
+                    };
+                    let c = chrome(true, &over);
+                    assert_eq!(c.hover, lights.then_some(sym), "{scale} {browser} {sym:?}");
+                    assert_eq!(
+                        c.look(sym) == Look::Hover,
+                        lights,
+                        "{scale} {browser} {sym:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

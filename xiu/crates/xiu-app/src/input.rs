@@ -405,7 +405,11 @@ mod tests {
                 pointer(&mut t, &touch(TouchPhase::Started, 3, c.x, c.y), 40.0);
                 let up = pointer(&mut t, &touch(TouchPhase::Ended, 3, c.x, c.y), 50.0).unwrap();
                 assert_eq!(up.action, Some(action), "{scale} {sym:?}");
-                assert_eq!(t.chrome(false), start, "{scale} {sym:?}: drawn the same");
+                // drawn the same but for the mouse over it, brighter (0.23.3, pick 3)
+                let now = t.chrome(false);
+                assert_eq!(now.hover, Some(sym), "{scale} {sym:?}");
+                let unlit = xiu_core::controls::Chrome { hover: None, ..now };
+                assert_eq!(unlit, start, "{scale} {sym:?}: drawn the same");
             }
         }
     }
