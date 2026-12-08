@@ -212,6 +212,10 @@ let b = \"//\"; "
             "Action::Resize(edge) => { if let Err(e) = window.drag_resize_window(direction(edge)) {",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
             "let restore = self.pointer.set_restore(os::is_maximised(&window));",
+            // 0.23.3 (pick 3; the review's m2): the frames drawn with the pointer's chrome, which
+            // carries the hover, and a pointer outcome that changes it draws a frame
+            "let chrome = self .pointer .chrome(self.shell.as_ref().is_none_or(Shell::overlay));",
+            "show_cursor(&window, outcome); if outcome.redraw { self.misses.rearm(); window.request_redraw(); }",
             "pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),",
             "if !decorated { return Frame::default(); }",
             // two presses on the strip are compared on the screen: the window's place at open and
@@ -286,7 +290,14 @@ let b = \"//\"; "
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
             // 0.23.3 (pick 4): full screen followed, the square's restore mark while in it
             "web_input::follow_full_screen(&window); let allowed = full_screen_allowed();",
-            "let mut moved = self.pointer.set_size((size.width, size.height)); let restore = self.pointer.set_restore(full_screen()); moved.cursor = restore.cursor.or(moved.cursor); show_cursor(window, moved);",
+            "let mut moved = self.pointer.set_size((size.width, size.height)); let restore = self.pointer.set_restore(full_screen()); moved.cursor = restore.cursor.or(moved.cursor); if restore.redraw {",
+            // 0.23.3 (pick 3; the review's m2): a pointer outcome that changes the chrome draws a
+            // frame
+            "show_cursor(&window, outcome); if outcome.redraw { self.after(Effect::Redraw); }",
+            // 0.23.3 (the review's m3): the canvas moved under a still mouse, by full screen in or
+            // out or a resize, forgets the mouse's place, so nothing stays lit where it is not
+            "if restore.redraw { let forgot = self.pointer.forget_place(); moved.cursor = forgot.cursor.or(moved.cursor); } show_cursor(window, moved);",
+            "WindowEvent::Resized(size) => { log::debug!(\"resized to {}x{}\", size.width, size.height); let forgot = self.pointer.forget_place(); self.misses.rearm(); if let Some(window) = &self.window { show_cursor(window, forgot); window.request_redraw(); } }",
         ] {
             assert!(w.contains(pinned), "web.rs: {pinned}");
         }

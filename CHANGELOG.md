@@ -12,20 +12,29 @@ and the corner's snapshots before and after in Desktop/planning/logs/2026-12-08/
   grey no longer means two things.
 - **Pick 3, a hover cue**: the triangle, the square or the X under the mouse is drawn brighter (`Look::Hover`, fill and
   rim 35% of the way to white, `toggle::{HOVER_LIFT, brighten}`) where a press there would act: one that can act, with
-  no press held from elsewhere (`Pointer::hover`, `Chrome::hover`); never the circle, a hollow one, the strip or a
-  finger. The targets keep their size (the near misses now light the symbol they would press). Each change draws a
-  frame.
+  the main button not held, or held from a press that began on that symbol (`Pointer::hover`, `Chrome::hover`); never
+  the circle, a hollow one, the strip or a finger. The targets keep their size (the near misses now light the symbol
+  they would press). Each change draws a frame.
 - **Pick 4, the square shows restore**: while the window is maximised (in a browser: full screen) the square is a
   restore mark, a 7 px square in front and the outline of another 4 px up and to the right behind it
   (`toggle::restore_squares`, `Chrome::restore`); one square again once restored. Natively the window's maximised
-  state already reached the pointer at each resize; the page follows `fullscreenchange` again (`web_input::
-  follow_full_screen`, removed at the controls' review m4 when nothing depended on it) and reads full screen each frame.
+  state already reached the pointer at each resize; the page follows `fullscreenchange` again
+  (`web_input::follow_full_screen`, removed at the controls' review m4 when nothing depended on it) and reads full
+  screen each frame.
 - **Picks 5 and 6, kept**: the circle is drawn and acts as before (byte-identical in the snapshots); the pointer is the
   hand only where a press acts and the arrow over a hollow symbol, now tested over every host, full-screen rule,
   maximised state and scale.
-- **Snapshot**: `--maximised` (the window maximised, or the page full screen with `--as-browser`) and `--hover
-  circle|triangle|square|x` (the mouse over a symbol, through the window's own pointer); `--help` says the symbols are
-  hollow where they cannot act, the square's restore mark and the hover.
+- **Snapshot**: `--maximised` (the window maximised, or the page full screen with `--as-browser`) and
+  `--hover circle|triangle|square|x` (the mouse over a symbol, through the window's own pointer; `cross`, the X's own
+  name, is taken too); `--help` says the symbols are hollow where they cannot act, the square's restore mark and the
+  hover.
+- **The review's fixes** (review.md beside the logs): a press held from the shell's text or the strip and carried over
+  the triangle, the square or the X lights nothing, since its release there does nothing (m1: the pointer keeps
+  whether the main button is held, its `down`); in a browser the mouse's place is forgotten when the canvas may
+  have moved under a still mouse, the page in or out of full screen or the canvas resized (the browser's own F11 too),
+  so the restore mark is not left lit where the mouse no longer is (m3: `Pointer::forget_place`); the real window's
+  and the page's hover path (frames drawn with the pointer's chrome, a changed chrome asking for a frame) and the
+  page's forgetting are pinned by their source (m2).
 - **Tests**: the looks per host and rule (dead never the circle's grey), the hover (where it lights, a held press, the
   mouse leaving, a finger, the near-miss corners), the restore mark (each change redrawn; drawn in the box, clear
   inside the back square), the cursor against the look, the painter's hollow, brighter and restore shapes on the CPU,

@@ -514,6 +514,9 @@ pub struct Pointer {
     at: Option<(f64, f64)>,
     /// A press of the main button began on this symbol.
     armed: Option<Symbol>,
+    /// The main button is held: pressed over the surface (anywhere: a symbol, the strip, the
+    /// border or the shell's text) and not yet released, nor given up by the mouse leaving.
+    down: bool,
     /// The finger whose touch began on a symbol, that symbol, and when (milliseconds).
     finger: Option<(u64, Symbol, f64)>,
     /// The last press on the top strip: when (milliseconds) and where on the screen (the press
@@ -531,6 +534,7 @@ impl Pointer {
             double,
             at: None,
             armed: None,
+            down: false,
             finger: None,
             last_drag: None,
             origin: (0.0, 0.0),
@@ -562,14 +566,16 @@ impl Pointer {
     }
 
     /// The triangle, the square or the X the mouse is over, where a press there would act (pick
-    /// 3): one that can act here, and no press held from elsewhere (a release there would do
-    /// nothing). Never the circle ("circle remains the same"), and never one that cannot act.
+    /// 3): one that can act here, and the main button not held, or held from a press that began
+    /// on that same symbol (a press held from anywhere else, another symbol, the strip or the
+    /// shell's text, ends with a release that does nothing there). Never the circle ("circle
+    /// remains the same"), and never one that cannot act.
     pub fn hover(&self) -> Option<Symbol> {
         match self.zone() {
             Zone::Symbol(sym)
                 if sym != Symbol::Circle
                     && self.layout.usable(sym)
-                    && self.armed.is_none_or(|held| held == sym) =>
+                    && (!self.down || self.armed == Some(sym)) =>
             {
                 Some(sym)
             }
@@ -658,6 +664,18 @@ impl Pointer {
         let before = self.state();
         self.at = None;
         self.armed = None;
+        self.down = false;
+        self.outcome(before, None)
+    }
+
+    /// The surface may have moved under a still mouse (in a browser: the page in or out of full
+    /// screen, the canvas resized), and no event says where the mouse is now: its place is
+    /// forgotten, so nothing stays lit and the cursor is the arrow until the next pointer event
+    /// puts it back. A press held (from a symbol, or a finger) is kept: its release still
+    /// decides, at the place the release's event gives.
+    pub fn forget_place(&mut self) -> Outcome {
+        let before = self.state();
+        self.at = None;
         self.outcome(before, None)
     }
 
@@ -684,6 +702,7 @@ impl Pointer {
     pub fn pressed(&mut self, now: f64) -> Outcome {
         let before = self.state();
         self.armed = None;
+        self.down = true;
         let Some((x, y)) = self.at else {
             return self.outcome(before, None);
         };
@@ -714,6 +733,7 @@ impl Pointer {
     /// on it acts.
     pub fn released(&mut self) -> Outcome {
         let before = self.state();
+        self.down = false;
         let began = self.armed.take();
         let ends = self.zone();
         let action = began
@@ -1200,6 +1220,96 @@ mod tests {
                 Some(Action::Close)
             );
             assert!(p.chrome(true).hover.is_none());
+        }
+    }
+
+    /// The review of 0.23.3, m1: a press held from the shell's text (or the strip) and carried
+    /// over the triangle, the square or the X lights nothing and draws no frame, since its release
+    /// there does nothing; once released the symbol under the mouse lights. Natively and in a
+    /// browser, at every scale; the mouse leaving gives the held button up as well.
+    #[test]
+    fn a_press_held_from_the_text_lights_no_symbol_until_it_is_released() {
+        for s in SCALES {
+            for host in HOSTS {
+                let target = if host == Host::Native {
+                    Symbol::Cross
+                } else {
+                    Symbol::Square
+                };
+                let at = format!("{s} {host:?} {target:?}");
+                let (x, y) = centre(target, s);
+                let mut p = pointer(host, s);
+                p.moved(300.0 * s, 300.0 * s);
+                assert_eq!(p.pressed(0.0).action, None, "{at}: the text's press");
+                let over = p.moved(x, y);
+                assert_eq!(p.hover(), None, "{at}: held from the text");
+                assert!(!over.redraw, "{at}: no frame");
+                assert_ne!(p.chrome(true).look(target), Look::Hover, "{at}");
+                let up = p.released();
+                assert_eq!(up.action, None, "{at}: its release does nothing");
+                assert!(up.redraw, "{at}: a frame as it lights");
+                assert_eq!(p.hover(), Some(target), "{at}: released, it lights");
+                // the same press given up by the mouse leaving: the next visit lights
+                p.moved(300.0 * s, 300.0 * s);
+                p.pressed(1000.0);
+                p.left();
+                assert!(p.moved(x, y).redraw, "{at}: after a leave");
+                assert_eq!(p.hover(), Some(target), "{at}: after a leave");
+            }
+            // a press on the strip (natively it moves the window; the release still comes)
+            let mut p = pointer(Host::Native, s);
+            p.moved(200.0 * s, 10.0 * s);
+            assert_eq!(p.pressed(0.0).action, Some(Action::Drag), "{s}");
+            let x = centre(Symbol::Cross, s);
+            p.moved(x.0, x.1);
+            assert_eq!(p.hover(), None, "{s}: held from the strip");
+            p.released();
+            assert_eq!(p.hover(), Some(Symbol::Cross), "{s}");
+        }
+    }
+
+    /// The review of 0.23.3, m3: where the surface may have moved under a still mouse (a page
+    /// going full screen or back, its canvas resized), the mouse's place is forgotten: the lit
+    /// symbol goes out with a frame and the cursor is the arrow, until the next move puts the
+    /// place back. A held press is kept, and its release on its symbol still acts.
+    #[test]
+    fn a_forgotten_place_puts_the_light_out_and_keeps_a_held_press() {
+        for s in SCALES {
+            let mut p = pointer(Host::Browser, s);
+            let sq = centre(Symbol::Square, s);
+            p.moved(sq.0, sq.1);
+            assert_eq!(p.hover(), Some(Symbol::Square), "{s}");
+            assert_eq!(p.cursor(), Cursor::Hand, "{s}");
+            let gone = p.forget_place();
+            assert!(gone.redraw, "{s}: a frame to put it out");
+            assert_eq!(gone.cursor, Some(Cursor::Default), "{s}: the arrow");
+            assert_eq!(p.hover(), None, "{s}");
+            assert!(p.chrome(true).hover.is_none(), "{s}");
+            // nothing lit, nothing to draw again
+            let again = p.forget_place();
+            assert!(!again.redraw && again.cursor.is_none(), "{s}");
+            // the next move puts it back
+            assert!(p.moved(sq.0, sq.1).redraw, "{s}");
+            assert_eq!(p.hover(), Some(Symbol::Square), "{s}");
+            // a press held on the square survives it: the release's place decides
+            assert_eq!(p.pressed(0.0).action, None, "{s}");
+            assert!(p.held(), "{s}");
+            p.forget_place();
+            assert!(p.held(), "{s}: still held");
+            assert_eq!(p.hover(), None, "{s}");
+            p.moved(sq.0, sq.1);
+            assert_eq!(
+                p.released().action,
+                Some(Action::MaximiseRestore),
+                "{s}: released on the square"
+            );
+            // and the restore mark lit under a still mouse goes out once the page is full screen
+            let mut q = pointer(Host::Browser, s);
+            q.moved(sq.0, sq.1);
+            q.set_restore(true);
+            q.forget_place();
+            let c = q.chrome(true);
+            assert!(c.restore && c.look(Symbol::Square) == Look::On, "{s}");
         }
     }
 

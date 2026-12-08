@@ -286,6 +286,12 @@ impl WebXiu {
         let mut moved = self.pointer.set_size((size.width, size.height));
         let restore = self.pointer.set_restore(full_screen());
         moved.cursor = restore.cursor.or(moved.cursor);
+        if restore.redraw {
+            // the canvas moved under a still mouse (the tab strip and the toolbar gone or back),
+            // and no pointer event says where it is now: nothing stays lit until it moves
+            let forgot = self.pointer.forget_place();
+            moved.cursor = forgot.cursor.or(moved.cursor);
+        }
         show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
@@ -412,8 +418,12 @@ impl ApplicationHandler for WebXiu {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(size) => {
                 log::debug!("resized to {}x{}", size.width, size.height);
+                // the canvas may have moved under a still mouse (full screen, the browser's own
+                // F11): its place is forgotten until the next pointer event
+                let forgot = self.pointer.forget_place();
                 self.misses.rearm();
                 if let Some(window) = &self.window {
+                    show_cursor(window, forgot);
                     window.request_redraw();
                 }
             }

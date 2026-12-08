@@ -69,13 +69,13 @@ pub struct SnapshotControls {
     pub hover: Option<Symbol>,
 }
 
-/// The symbol `--hover` names: circle, triangle, square or x.
+/// The symbol `--hover` names: circle, triangle, square or x (or cross, the X's own name).
 fn parse_symbol(text: &str) -> Result<Symbol, String> {
     match text.trim().to_ascii_lowercase().as_str() {
         "circle" => Ok(Symbol::Circle),
         "triangle" => Ok(Symbol::Triangle),
         "square" => Ok(Symbol::Square),
-        "x" => Ok(Symbol::Cross),
+        "x" | "cross" => Ok(Symbol::Cross),
         _ => Err(format!(
             "--hover {text:?} is not a symbol (circle, triangle, square or x)"
         )),
@@ -486,6 +486,7 @@ mod tests {
             ("triangle", Symbol::Triangle),
             ("square", Symbol::Square),
             ("x", Symbol::Cross),
+            ("cross", Symbol::Cross),
         ] {
             let c = parse(["--as-browser", "--hover", name, "--snapshot", "b.png"]);
             let Ok(Command::Snapshot(s)) = c else {

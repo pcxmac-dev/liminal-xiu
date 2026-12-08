@@ -92,49 +92,48 @@ line keeps it. Shown again by a tap, the textarea is focused anew within that ta
 there (not tried on a phone). The state is the window's or the page's own and is not kept: the next start (or a
 reload) starts hidden again.
 
-The circle is the first of four symbols on its row (the user, 2026-12-06: "change the dots on the corner of the
-terminal to symbols about the same size, same effect, same deal, first one (left to right) is circle, triangle, square
-then X", coloured "RGBY"), each in the dots' 12 px box, their centres 20 px apart (14, 34, 54 and 74 across, 14 down:
-macOS's spacing), each drawn as the circle is (a fill, a slightly darker rim, an anti-aliased edge), and each with its
-own 30 px target, cut halfway to its neighbours (at 24, 44 and 64) so no two overlap. The other three are the window's
-controls (the user, 2026-12-07: "i want to put the last three buttons in the terminal to mirror the windows functions
-minimize ; maximize-resize ; close", then "circle remains the same"): an upward triangle as wide as the box, green
-(#28C840, rim #1AAB29), minimises the window; a 10 px square, blue (#3D8BFF, rim #2A6FDB), maximises it, or restores
-it while it is maximised; an X of two 4 px strokes from corner to corner of the box, yellow (#FEBC2E, rim #DEA123),
-closes it (as `exit` and the OS's close request do: its place kept, a clean exit). Each is coloured while it can act
-and, since 0.23.3 (the user's picks of 2026-12-07), hollow and dim while it cannot: the triangle and the square as
-their outlines and the X as two thin strokes, 1.5 px wide in #808080, so they never read as the grey circle, which
-still acts. A click does not change a colour; the one under the mouse brightens (its fill and rim 35% of the way to
-white) where a press there would act, never the circle and never a hollow one, and its target keeps its size; while
-the window is maximised the square is a restore mark, a 7 px blue square in front and the outline of another 4 px up
-and to the right behind it, and one square again once restored. The pointer is a hand over a symbol that acts and the
-arrow over a hollow one, and the keyboard has no shortcut for the three. In a browser the square switches the page to
-full screen and back (the restore mark while the page is full screen), and the triangle and the X are hollow and do
-nothing, as a page can neither minimise nor close its window; so is the square where the page may not go full screen
-(`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full screen for a page). A finger lifted from the triangle, the square or the X acts only as a tap: held there 500 ms or longer (a
-long press, which is a right click by the touch rule of 2026-11-10, and a right click does nothing on a symbol) it does
-nothing; the circle is not timed. A pen comes natively as a finger (winit sends Windows' pen input as touch, without
-its barrel button), so a pen pressed with its barrel button still taps. The second press of a double click on the top
-strip that lands on the X's target (it meets the strip at 89 px) is the strip's: it maximises or restores and never
-closes. Until 2026-12-07 the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner,
-and the square and the X only lit or greyed; the buttons are gone and nothing is drawn in that corner. The window has
-no OS title bar or frame: it is moved by dragging its top strip (32 px, outside the symbols' targets, which end at
-89 px; a double click there maximises or restores it, as Windows does: two presses close together on the screen) and
-resized from a 4 px border along its edges (12 px from a corner, diagonally; none while maximised), with the OS's
-sizing cursors; it is never smaller than 240 x 100 px.
+The circle is the first of four symbols on its row (the user, 2026-12-06: "change the dots on the corner of the terminal
+to symbols about the same size, same effect, same deal, first one (left to right) is circle, triangle, square then X",
+coloured "RGBY"), each in the dots' 12 px box, their centres 20 px apart (14, 34, 54 and 74 across, 14 down: macOS's
+spacing), each drawn as the circle is (a fill, a slightly darker rim, an anti-aliased edge), and each with its own 30 px
+target, cut halfway to its neighbours (at 24, 44 and 64) so no two overlap. The other three are the window's controls
+(the user, 2026-12-07: "i want to put the last three buttons in the terminal to mirror the windows functions minimize ;
+maximize-resize ; close", then "circle remains the same"): an upward triangle as wide as the box, green (#28C840, rim
+#1AAB29), minimises the window; a 10 px square, blue (#3D8BFF, rim #2A6FDB), maximises it, or restores it while it is
+maximised; an X of two 4 px strokes from corner to corner of the box, yellow (#FEBC2E, rim #DEA123), closes it (as
+`exit` and the OS's close request do: its place kept, a clean exit). Each is coloured while it can act and, since 0.23.3
+(the user's picks of 2026-12-07), hollow and dim while it cannot: the triangle and the square as their outlines and the
+X as two thin strokes, 1.5 px wide in #808080, so they never read as the grey circle, which still acts. A click does not
+change a colour; the one under the mouse brightens (its fill and rim 35% of the way to white) where a press there would
+act, never the circle and never a hollow one, and its target keeps its size; while the window is maximised the square is
+a restore mark, a 7 px blue square in front and the outline of another 4 px up and to the right behind it, and one
+square again once restored. The pointer is a hand over a symbol that acts and the arrow over a hollow one, and the
+keyboard has no shortcut for the three. In a browser the square switches the page to full screen and back (the restore
+mark while the page is full screen), and the triangle and the X are hollow and do nothing, as a page can neither
+minimise nor close its window; so is the square where the page may not go full screen (`document.fullscreenEnabled`
+false: an iframe not allowed it, a browser without full screen for a page). A finger lifted from the triangle, the
+square or the X acts only as a tap: held there 500 ms or longer (a long press, which is a right click by the touch rule
+of 2026-11-10, and a right click does nothing on a symbol) it does nothing; the circle is not timed. A pen comes
+natively as a finger (winit sends Windows' pen input as touch, without its barrel button), so a pen pressed with its
+barrel button still taps. The second press of a double click on the top strip that lands on the X's target (it meets the
+strip at 89 px) is the strip's: it maximises or restores and never closes. Until 2026-12-07 the triangle showed or hid
+Windows 11-style caption buttons Xiu drew in the top-right corner, and the square and the X only lit or greyed; the
+buttons are gone and nothing is drawn in that corner. The window has no OS title bar or frame: it is moved by dragging
+its top strip (32 px, outside the symbols' targets, which end at 89 px; a double click there maximises or restores it,
+as Windows does: two presses close together on the screen) and resized from a 4 px border along its edges (12 px from a
+corner, diagonally; none while maximised), with the OS's sizing cursors; it is never smaller than 240 x 100 px.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, hidden as Xiu
 starts unless `--overlay` shows its text first (as a click on the circle does), each `--type` then typed and Enter
-pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
-as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`; the
-triangle, the square and the X coloured as natively, or as in a browser with `--as-browser` (the triangle and the X
-hollow; `--no-full-screen` the square too, as where a page may not go full screen); `--maximised` draws the window
-maximised, or the page full screen (the square's restore mark), and `--hover circle|triangle|square|x` the mouse over
-that symbol): how its
-drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
-`--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
-(cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,
-they go there).
+pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's
+scale; the animation as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with
+`--no-animation`; the triangle, the square and the X coloured as natively, or as in a browser with `--as-browser` (the
+triangle and the X hollow; `--no-full-screen` the square too, as where a page may not go full screen); `--maximised`
+draws the window maximised, or the page full screen (the square's restore mark), and `--hover circle|triangle|square|x`
+the mouse over that symbol): how its drawing is checked on a computer whose screen cannot be looked at. A release build
+on Windows is a GUI program, so `--version`, `--help` and a snapshot's line are printed through the console of the
+terminal it was started from (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the
+line; piped or redirected, they go there).
 
 Building from the checkout, for checks (Rust 1.89 or newer, the workspace's `rust-version`: cosmic-text 0.19, which
 glyphon brings, needs it):
