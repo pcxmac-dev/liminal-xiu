@@ -34,6 +34,12 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
     (m2, m3); a close reads what still runs every 200 ms (m14); a missing start folder is named (m8); a descriptor
     limit sysconf cannot tell scans to the cap (m12); C2's close case checks Ctrl+C ended the job (m16); the bench's
     rows carry no raw ESC (m18).
+  - **The verify's round** (2026-12-07, verify r1): the log test no longer races the new `input taken` (it waits
+    until the host said it, then takes the first message shown, not the first said); and five parts of the fixes
+    gain a test that fails with the part undone: input dropped during a close is counted as taken (then Cancel); a
+    paste marker cut by a part's edge is finished before 0x03; the unasked `busy` is said once a close; a region's
+    LF, SU, SD, IL and DL carry each stale row's wanted blank (and the seeded stream test now scrolls regions); a
+    process whose `stat` is garbage or unreadable makes the whole list unknown.
 - **xiu-pty's Unix half** (Linux, WSL Ubuntu included; §4.2), on rustix 1.1 and libc:
   - the pty: `posix_openpt` with `O_NOCTTY | O_CLOEXEC`, the follower the same, `IUTF8` on, the start size with its
     pixels (`TIOCSWINSZ`), clamped to 1,000 × 500 as on Windows;
@@ -93,7 +99,9 @@ pty and the pty host in WSL Ubuntu, starting real shells) is asked, not run: its
     for it: in the A/B against 0.23.1, plain ASCII lines went from about 187 to 211 MB/s (the scroll erases only what
     was written) and printing alone (CR only) from about 360 to 330 MB/s (the mark's cost). The review's fix adds one
     condition to printing's own path (no row waiting to be written); plain ASCII lines against the review's commit,
-    alternated: 203 and 199, 195 and 203 MB/s, within the PC's noise.
+    alternated: 203 and 199, 195 and 203 MB/s, within the PC's noise. The verify's own A/B against the review's
+    commit: plain ASCII lines 204 and 203 against 210 and 211 MB/s, CR only 263 and 314 against 326 and 331, CJK
+    text 91 and 92 against 98 and 99.
   - The Q8 test covers all of U+3248 to U+324F; the m3 test's comment counts 12 bytes (193 cells); `width.rs` names
     U+2D7F and U+1171E as marks; the bench's REP lines are aligned; the 0.23.1 section's ASCII range and M3 bullet
     below are corrected.
