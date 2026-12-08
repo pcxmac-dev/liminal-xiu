@@ -1,17 +1,23 @@
 //! The four symbols in the upper-left corner ([`xiu_core::controls::Symbol`]; the user, 2026-12-06:
 //! "change the dots on the corner of the terminal to symbols about the same size, same effect, same
-//! deal, first one (left to right) is circle, triangle, square then X", coloured "RGBY"). Each is
+//! deal, first one (left to right) is circle, triangle, square then X", coloured "RGBY"; 2026-12-07:
+//! the last three "mirror the windows functions minimize ; maximize-resize ; close"). Each is
 //! drawn as macOS draws a window's red close button: a filled shape with a slightly darker rim,
 //! coloured while it is on and the same grey while it is off, with no glyph, no animation and no
 //! change under the pointer (the hand cursor is the pointer's).
 //!
 //! - The circle (0.22.4, [`xiu_core::overlay`]): macOS's red, while the shell's text is shown.
-//! - The triangle (the green dot of 0.22.7 until 2026-12-06, [`xiu_core::controls`]): macOS's
-//!   green, while the window's controls are shown. Equilateral, pointing up, as wide as the box
-//!   and centred in it.
-//! - The square: blue while lit. No job yet (the user, 2026-12-06).
-//! - The X: yellow (macOS's minimise yellow) while lit, two thick strokes from corner to corner
-//!   of the box. No job yet (the user, 2026-12-06).
+//! - The triangle (the green dot of 0.22.7 until 2026-12-06), minimise: macOS's green while it can
+//!   act (natively; grey in a browser). Equilateral, pointing up, as wide as the box and centred
+//!   in it.
+//! - The square, maximise or restore (full screen in a browser): blue while it can act (grey where
+//!   a page may not go full screen). It looks the same maximised or not.
+//! - The X, close: yellow (macOS's minimise yellow) while it can act (natively; grey in a browser),
+//!   two thick strokes from corner to corner of the box.
+//!
+//! Until 2026-12-07 the triangle was green while Windows 11-style caption buttons were shown, and
+//! the square and the X lit by a click with no job; whether each is on is now
+//! [`xiu_core::controls::Chrome::lit`].
 //!
 //! Each fits the 12 px box the dots had ([`xiu_core::overlay::DIAMETER_PX`]). Triangles in the
 //! backdrop's own vertex format (clip-space place, then RGBA), in its pass, after the moving
@@ -34,15 +40,15 @@ pub const ON_RIM: (u8, u8, u8) = (0xE0, 0x44, 0x3E);
 pub const OFF_FILL: (u8, u8, u8) = (0xD0, 0xD0, 0xD0);
 /// Its rim, #B8B8B8.
 pub const OFF_RIM: (u8, u8, u8) = (0xB8, 0xB8, 0xB8);
-/// The triangle's fill while the controls are shown: macOS's green (zoom) button, #28C840.
+/// The triangle's fill while it can act: macOS's green (zoom) button, #28C840.
 pub const GREEN_FILL: (u8, u8, u8) = (0x28, 0xC8, 0x40);
 /// Its rim, #1AAB29.
 pub const GREEN_RIM: (u8, u8, u8) = (0x1A, 0xAB, 0x29);
-/// The square's fill while lit: a blue as bright as the red and the green, #3D8BFF.
+/// The square's fill while it can act: a blue as bright as the red and the green, #3D8BFF.
 pub const BLUE_FILL: (u8, u8, u8) = (0x3D, 0x8B, 0xFF);
 /// Its rim, #2A6FDB.
 pub const BLUE_RIM: (u8, u8, u8) = (0x2A, 0x6F, 0xDB);
-/// The X's fill while lit: macOS's yellow (minimise) button, #FEBC2E.
+/// The X's fill while it can act: macOS's yellow (minimise) button, #FEBC2E.
 pub const YELLOW_FILL: (u8, u8, u8) = (0xFE, 0xBC, 0x2E);
 /// Its rim, #DEA123.
 pub const YELLOW_RIM: (u8, u8, u8) = (0xDE, 0xA1, 0x23);
@@ -218,8 +224,8 @@ pub fn pieces(circle: Circle, symbol: Symbol) -> Vec<Piece> {
 }
 
 /// A symbol's triangles on a surface of `size`, in `circle`'s box: its colour when it is `on`
-/// (the circle: the overlay shown; the triangle: the controls; the square and the X: lit), grey
-/// when not; at `scale` (the rim's width). On an sRGB target the colours are given in linear
+/// (the circle: the overlay shown; the triangle, the square and the X: able to act), grey when
+/// not; at `scale` (the rim's width). On an sRGB target the colours are given in linear
 /// light. The outer bands of every piece come first, so where the X's strokes cross each one's
 /// inside covers the other's rim.
 pub fn triangles(

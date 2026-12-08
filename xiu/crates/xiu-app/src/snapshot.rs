@@ -3,11 +3,9 @@
 //! `--time` seconds in (unless `--no-animation`, or a typed `mystify off`), the overlay's circle in
 //! the upper-left corner, written as a PNG. As Xiu starts, the shell's text is hidden (the grey
 //! circle, the backdrop alone, nothing typed reaching the shell) unless `--overlay` shows it (the
-//! red circle) before anything is typed; a typed `overlay off` hides it again. The green triangle
-//! and the window's controls are hidden as Xiu starts unless `--controls` shows them, drawn with
-//! the pointer over one (`--hover`) or pressed on one (`--press`), maximised (`--maximised`: the
-//! restore glyph) or as in a browser (`--as-browser`: minimise and close disabled); the square and
-//! the X are grey unless `--square` or `--cross` lights them. No
+//! red circle) before anything is typed; a typed `overlay off` hides it again. The window's
+//! controls, the triangle, the square and the X, are coloured as natively, or drawn as in a
+//! browser (`--as-browser`: the triangle and the X grey; with `--no-full-screen` the square too). No
 //! window is opened, nothing is kept (the window's place is not read or written), and nothing is
 //! shown but a line on the terminal.
 
@@ -57,18 +55,14 @@ pub fn typed_shell(
 }
 
 /// What a snapshot draws over the scheme: the red circle as the shell's text is `overlay` shown or
-/// not, and the green triangle, the controls, the square and the X as the command line says.
+/// not, and the triangle, the square and the X as where the command line says Xiu runs.
 pub fn snapshot_chrome(overlay: bool, c: &SnapshotControls) -> Chrome {
     let host = if c.browser {
         Host::Browser
     } else {
         Host::Native
     };
-    Chrome {
-        square: c.square,
-        cross: c.cross,
-        ..Chrome::new(overlay, c.shown, c.maximised, host, c.hover, c.pressed)
-    }
+    Chrome::new(overlay, host, !c.no_full_screen)
 }
 
 /// How often a bench types at the prompt: a character every this many frames (six a second at
@@ -301,52 +295,34 @@ mod tests {
 
     #[test]
     fn the_snapshot_s_controls_are_as_the_command_line_says() {
-        use xiu_core::controls::{Button, Look};
-        let hidden = snapshot_chrome(false, &SnapshotControls::default());
-        assert_eq!(hidden, Chrome::at_start(false, Host::Native));
-        let c = SnapshotControls {
-            shown: true,
-            hover: Some(Button::Close),
-            pressed: None,
-            maximised: true,
-            browser: false,
-            square: false,
-            cross: false,
-        };
-        let chrome = snapshot_chrome(true, &c);
-        assert!(chrome.overlay && chrome.controls && chrome.restore);
-        assert!(!chrome.square && !chrome.cross, "grey unless asked");
-        assert_eq!(chrome.looks, [Look::Rest, Look::Rest, Look::Hover]);
-        let web = snapshot_chrome(
-            false,
-            &SnapshotControls {
-                browser: true,
-                pressed: Some(Button::Maximise),
-                ..c
-            },
+        use xiu_core::controls::Symbol;
+        let lit = |c: Chrome| Symbol::ALL.map(|sym| c.lit(sym));
+        // as natively: all three coloured, the circle as the text is shown
+        let native = snapshot_chrome(false, &SnapshotControls::default());
+        assert_eq!(native, Chrome::at_start(false, Host::Native));
+        assert_eq!(lit(native), [false, true, true, true]);
+        assert_eq!(
+            lit(snapshot_chrome(true, &SnapshotControls::default())),
+            [true, true, true, true]
         );
-        assert_eq!(web.looks, [Look::Disabled, Look::Pressed, Look::Disabled]);
-        // --square and --cross light them, with the controls hidden or shown
-        for (square, cross) in [(true, false), (false, true), (true, true)] {
-            let lit = snapshot_chrome(
-                false,
-                &SnapshotControls {
-                    square,
-                    cross,
-                    ..SnapshotControls::default()
-                },
-            );
-            assert_eq!((lit.square, lit.cross), (square, cross));
-            assert_eq!(
-                Chrome {
-                    square: false,
-                    cross: false,
-                    ..lit
-                },
-                Chrome::at_start(false, Host::Native),
-                "nothing else"
-            );
-        }
+        // as in a browser: the triangle and the X grey, the square too where no full screen
+        let web = SnapshotControls {
+            browser: true,
+            no_full_screen: false,
+        };
+        assert_eq!(lit(snapshot_chrome(true, &web)), [true, false, true, false]);
+        let no_full = SnapshotControls {
+            no_full_screen: true,
+            ..web
+        };
+        assert_eq!(
+            lit(snapshot_chrome(false, &no_full)),
+            [false, false, false, false]
+        );
+        assert_eq!(
+            snapshot_chrome(false, &no_full),
+            Chrome::new(false, Host::Browser, false)
+        );
     }
 
     #[test]

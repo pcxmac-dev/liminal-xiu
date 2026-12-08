@@ -1,6 +1,6 @@
 //! The keyboard, an input method, the wheel and the pointer, as the shell, the overlay's circle and
-//! the window's controls take them: the same natively and in a browser (winit gives both the same
-//! events).
+//! the window's controls (the triangle, the square and the X beside it) take them: the same
+//! natively and in a browser (winit gives both the same events).
 
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -123,8 +123,8 @@ pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome
     Some(outcome)
 }
 
-/// winit's cursor for the pointer's look: the hand over the symbols, the OS's sizing arrows on the
-/// border, the arrow elsewhere (the buttons too, as Windows' caption buttons).
+/// winit's cursor for the pointer's look: the hand over a symbol that acts, the OS's sizing arrows
+/// on the border, the arrow elsewhere (a grey symbol too).
 pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
     match cursor {
         Cursor::Default => CursorIcon::Default,
@@ -364,54 +364,67 @@ mod tests {
     }
 
     #[test]
-    fn a_click_or_a_tap_on_the_square_and_the_x_lights_them_and_nothing_else() {
-        // the user, 2026-12-06: the square and the X have no job yet; through winit's own events
+    fn a_click_or_a_tap_on_the_triangle_the_square_and_the_x_minimises_maximises_and_closes() {
+        // the user, 2026-12-07: "minimize ; maximize-resize ; close"; through winit's own events
+        use xiu_core::controls::{Symbol, symbol};
         for scale in [1.0, 1.5, 2.0] {
-            let mut t = native(scale);
             let press = button(ElementState::Pressed, MouseButton::Left);
             let release = button(ElementState::Released, MouseButton::Left);
-            assert!(!t.square() && !t.cross(), "grey at start");
-            let square = xiu_core::controls::square(scale);
-            let cross = xiu_core::controls::cross(scale);
-            assert_eq!((square.x, square.y), (54.0 * scale, 14.0 * scale));
-            assert_eq!((cross.x, cross.y), (74.0 * scale, 14.0 * scale));
-            let start = t.chrome(false);
-            pointer(&mut t, &moved(square.x, square.y), 0.0);
-            assert_eq!(t.cursor(), Cursor::Hand, "{scale}");
-            pointer(&mut t, &press, 0.0);
-            let up = pointer(&mut t, &release, 10.0).unwrap();
-            assert_eq!(up.action, Some(Action::ToggleSquare), "{scale}");
-            assert!(up.redraw && t.square() && !t.cross() && !t.controls());
-            // the right button does nothing to it
-            pointer(
-                &mut t,
-                &button(ElementState::Pressed, MouseButton::Right),
-                20.0,
-            );
-            assert_eq!(
+            let want = [
+                (Symbol::Triangle, Action::Minimise, (34.0, 14.0)),
+                (Symbol::Square, Action::MaximiseRestore, (54.0, 14.0)),
+                (Symbol::Cross, Action::Close, (74.0, 14.0)),
+            ];
+            for (sym, action, (x, y)) in want {
+                let mut t = native(scale);
+                let start = t.chrome(false);
+                let c = symbol(sym, scale);
+                assert_eq!((c.x, c.y), (x * scale, y * scale), "{scale} {sym:?}");
+                pointer(&mut t, &moved(c.x, c.y), 0.0);
+                assert_eq!(t.cursor(), Cursor::Hand, "{scale} {sym:?}");
+                pointer(&mut t, &press, 0.0);
+                let up = pointer(&mut t, &release, 10.0).unwrap();
+                assert_eq!(up.action, Some(action), "{scale} {sym:?}");
+                assert!(!up.redraw, "{scale} {sym:?}: its colour stays");
+                // the right button does nothing to it
                 pointer(
                     &mut t,
-                    &button(ElementState::Released, MouseButton::Right),
-                    30.0
-                ),
-                None
-            );
-            // a tap on the X
-            pointer(
-                &mut t,
-                &touch(TouchPhase::Started, 3, cross.x, cross.y),
-                40.0,
-            );
-            let up = pointer(&mut t, &touch(TouchPhase::Ended, 3, cross.x, cross.y), 50.0).unwrap();
-            assert_eq!(up.action, Some(Action::ToggleCross), "{scale}");
-            assert!(t.square() && t.cross() && !t.controls());
-            let lit = t.chrome(false);
-            assert!(lit.square && lit.cross);
-            assert_eq!(
-                (lit.overlay, lit.controls, lit.restore, lit.looks),
-                (start.overlay, start.controls, start.restore, start.looks)
-            );
+                    &button(ElementState::Pressed, MouseButton::Right),
+                    20.0,
+                );
+                assert_eq!(
+                    pointer(
+                        &mut t,
+                        &button(ElementState::Released, MouseButton::Right),
+                        30.0
+                    ),
+                    None
+                );
+                // a tap
+                pointer(&mut t, &touch(TouchPhase::Started, 3, c.x, c.y), 40.0);
+                let up = pointer(&mut t, &touch(TouchPhase::Ended, 3, c.x, c.y), 50.0).unwrap();
+                assert_eq!(up.action, Some(action), "{scale} {sym:?}");
+                assert_eq!(t.chrome(false), start, "{scale} {sym:?}: drawn the same");
+            }
         }
+    }
+
+    #[test]
+    fn in_a_browser_the_triangle_and_the_x_do_nothing_and_the_square_switches_full_screen() {
+        use xiu_core::controls::{Symbol, symbol};
+        let mut layout = Layout::new(Host::Browser);
+        layout.size = (1280, 720);
+        let mut t = Pointer::new(layout, DoubleClick::default());
+        let press = button(ElementState::Pressed, MouseButton::Left);
+        let release = button(ElementState::Released, MouseButton::Left);
+        let mut actions = Vec::new();
+        for sym in [Symbol::Triangle, Symbol::Square, Symbol::Cross] {
+            let c = symbol(sym, 1.0);
+            pointer(&mut t, &moved(c.x, c.y), 0.0);
+            pointer(&mut t, &press, 0.0);
+            actions.push(pointer(&mut t, &release, 10.0).unwrap().action);
+        }
+        assert_eq!(actions, [None, Some(Action::MaximiseRestore), None]);
     }
 
     #[test]
@@ -446,25 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn the_green_dot_then_close_closes_and_a_double_click_on_the_strip_maximises() {
+    fn the_x_closes_and_a_double_click_on_the_strip_maximises() {
         let mut t = native(1.0);
         let at = |x: f64, y: f64| moved(x, y);
         let press = button(ElementState::Pressed, MouseButton::Left);
         let release = button(ElementState::Released, MouseButton::Left);
-        // the triangle's centre (the green dot's until 2026-12-06), as the controls place it
-        // (34,14 at scale 1 since 0.22.8)
-        let g = xiu_core::controls::green(1.0);
-        assert_eq!((g.x, g.y), (34.0, 14.0));
-        pointer(&mut t, &at(g.x, g.y), 0.0);
+        // the X's centre, as the controls place it (74,14 at scale 1)
+        let x = xiu_core::controls::symbol(xiu_core::controls::Symbol::Cross, 1.0);
+        assert_eq!((x.x, x.y), (74.0, 14.0));
+        pointer(&mut t, &at(x.x, x.y), 0.0);
         pointer(&mut t, &press, 0.0);
-        let up = pointer(&mut t, &release, 10.0).unwrap();
-        assert_eq!(up.action, Some(Action::ToggleControls));
-        pointer(&mut t, &at(1257.0, 16.0), 20.0);
-        pointer(&mut t, &press, 30.0);
         assert_eq!(
-            pointer(&mut t, &release, 40.0).unwrap().action,
+            pointer(&mut t, &release, 10.0).unwrap().action,
             Some(Action::Close)
         );
+        // where Windows 11's close button was, the strip
+        pointer(&mut t, &at(1257.0, 16.0), 20.0);
+        assert_eq!(
+            pointer(&mut t, &press, 30.0).unwrap().action,
+            Some(Action::Drag)
+        );
+        pointer(&mut t, &release, 40.0);
         // the strip: the window's clock decides the double click
         pointer(&mut t, &at(600.0, 10.0), 50.0);
         assert_eq!(

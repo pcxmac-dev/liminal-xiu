@@ -7,13 +7,13 @@
 //! display by the surface's vsync; minimised or occluded, nothing is drawn. In the upper-left
 //! corner a circle shows or hides the shell's text (`xiu_core::overlay`, 0.22.4): clicked, tapped,
 //! or by Ctrl+Shift+`; the text is hidden at start, and while it is hidden nothing typed reaches
-//! the shell and the input method is off. Beside it a green triangle (the green dot until
-//! 2026-12-06) shows or hides the window's controls (`xiu_core::controls`, 0.22.7), Windows 11's
-//! minimise, maximise (restore) and close, which Xiu draws itself: the window has no OS title bar
-//! or frame. A blue square and a yellow X follow on the row; they have no job yet (the user,
-//! 2026-12-06): a click or a tap lights or greys them, nothing else. It is moved by dragging its top
-//! strip (a double click there maximises or restores it) and resized from a border along its edges;
-//! close goes the way the OS's close request does (the place kept, a clean exit).
+//! the shell and the input method is off. Beside it the window's controls (`xiu_core::controls`,
+//! 2026-12-07): a green triangle minimises the window, a blue square maximises it or restores it,
+//! and a yellow X closes it, the way the OS's close request goes (the place kept, a clean exit).
+//! The window has no OS title bar or frame: it is moved by dragging its top strip (a double click
+//! there maximises or restores it) and resized from a border along its edges. Until 2026-12-07
+//! the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner;
+//! they are gone.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,8 +82,8 @@ struct Xiu {
     started: Instant,
     /// Whether the OS says the window cannot be seen (covered, or on another desktop).
     occluded: bool,
-    /// The symbols, the controls, the top strip and the border: the pointer over them, a press or
-    /// a touch that began on one, whether the controls are shown and the square and the X lit.
+    /// The symbols, the top strip and the border: the pointer over them, a press or a touch that
+    /// began on a symbol, whether the window is maximised.
     pointer: Pointer,
     /// The input method, allowed while the shell's text is shown and off while it is hidden.
     ime: Follow,
@@ -161,8 +161,8 @@ impl Xiu {
     /// Makes the window off the screen (hidden, and cloaked on Windows), places it at its own
     /// monitor's DPI, maximises it if it was left so, starts the renderer at that size, and puts
     /// it on the screen only once a black frame was presented: nothing flashes white or jumps.
-    /// It has no OS decorations (0.22.7): Xiu draws its own controls, and the window is no smaller
-    /// than they and the symbols need.
+    /// It has no OS decorations (0.22.7): its controls are the symbols Xiu draws, and the window is
+    /// no smaller than they and a stretch of the strip to move it by need.
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let (min_w, min_h) = controls::MIN_SIZE_PX;
         let attributes = Window::default_attributes()
@@ -349,8 +349,9 @@ impl Xiu {
         }
     }
 
-    /// Acts on what the pointer did to the symbols, the controls, the top strip or the border: the
-    /// cursor, a frame when the chrome looks different, and the action.
+    /// Acts on what the pointer did to the symbols, the top strip or the border: the cursor, a
+    /// frame when the chrome looks different, and the action: the circle's, or the triangle's, the
+    /// square's and the X's (minimise, maximise or restore, close).
     fn act(&mut self, event_loop: &ActiveEventLoop, outcome: Outcome) {
         let Some(window) = self.window.clone() else {
             return;
@@ -366,33 +367,17 @@ impl Xiu {
         log::debug!("pointer action {action:?}");
         match action {
             Action::ToggleOverlay => self.toggle_overlay(event_loop),
-            Action::ToggleControls => {
-                let shown = self.pointer.controls();
-                log::info!(
-                    "the controls are {}",
-                    if shown { "shown" } else { "hidden" }
-                );
-                self.misses.rearm();
-                window.request_redraw();
+            Action::Minimise => {
+                log::info!("minimising");
+                window.set_minimized(true);
             }
-            Action::ToggleSquare | Action::ToggleCross => {
-                // no job yet (the user, 2026-12-06): lit or grey, drawn again, nothing else
-                log::info!(
-                    "the square is {}, the X {}",
-                    lit(self.pointer.square()),
-                    lit(self.pointer.cross())
-                );
-                self.misses.rearm();
-                window.request_redraw();
-            }
-            Action::Minimise => window.set_minimized(true),
             Action::MaximiseRestore => {
                 let maximised = os::is_maximised(&window);
                 log::info!("{}", if maximised { "restoring" } else { "maximising" });
                 window.set_maximized(!maximised);
             }
             Action::Close => {
-                log::info!("the close button: closing");
+                log::info!("the X: closing");
                 self.close(event_loop);
             }
             Action::Drag => {
@@ -589,7 +574,7 @@ impl ApplicationHandler for Xiu {
                     let now = window.inner_size();
                     renderer.resize((now.width, now.height));
                 }
-                // the controls move with the corner; maximised, the restore glyph and no border
+                // the border follows the edges; maximised, there is none
                 if let Some(window) = self.window.clone() {
                     let now = window.inner_size();
                     let mut outcome = self.pointer.set_size((now.width, now.height));
@@ -756,9 +741,4 @@ pub fn run(animation: bool) -> i32 {
     }
     log::info!("closed (exit code {})", xiu.exit_code);
     xiu.exit_code
-}
-
-/// A square's or an X's state in words, for the log.
-fn lit(on: bool) -> &'static str {
-    if on { "lit" } else { "grey" }
 }

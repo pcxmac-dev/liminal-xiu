@@ -1,9 +1,8 @@
 //! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
 //! snapshot's texture off-screen): a black background, the background scheme chosen behind the
 //! text when the animation runs (xiu-scheme's host runs it, 0.22.5) and the four symbols (the
-//! overlay's circle, the triangle, the square and the X) in the upper-left corner over it, with the
-//! window's controls in the upper-right one
-//! while shown (their own pass, first: [`crate::backdrop`], [`crate::toggle`], [`crate::caption`]), then
+//! overlay's circle, then the window's controls: the triangle, the square and the X) in the
+//! upper-left corner over it (their own pass, first: [`crate::backdrop`], [`crate::toggle`]), then
 //! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
 //! through glyphon's atlas and pipeline.
 
@@ -19,7 +18,6 @@ use xiu_core::text::cells;
 use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
 use crate::backdrop::Backdrop;
-use crate::caption;
 use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
 use crate::toggle;
 
@@ -416,10 +414,9 @@ impl Painter {
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
     /// behind it the animation as it is `animation` seconds in, or none, and over it the `chrome`:
-    /// the overlay's circle (red when the shell's text is shown, else grey), the triangle (green
-    /// when the controls are shown, else grey), the square and the X (blue and yellow when lit, else
-    /// grey) and the controls themselves. Whether the text was
-    /// prepared for it (false: the text prepared before was drawn again).
+    /// the overlay's circle (red when the shell's text is shown, else grey), and the triangle, the
+    /// square and the X (green, blue and yellow while each can act where Xiu runs, else grey).
+    /// Whether the text was prepared for it (false: the text prepared before was drawn again).
     #[allow(clippy::too_many_arguments)]
     pub fn paint(
         &mut self,
@@ -449,8 +446,8 @@ impl Painter {
             self.scale,
             |surface| host.frame(&gpu, surface, animation),
         );
-        // the four symbols (the overlay's circle, the triangle, the square, the X) and the
-        // controls, drawn over the scheme in the same pass
+        // the four symbols (the overlay's circle, the triangle, the square, the X), drawn over
+        // the scheme in the same pass
         let srgb = self.backdrop.srgb();
         let mut shapes = Vec::new();
         for symbol in Symbol::ALL {
@@ -463,7 +460,6 @@ impl Painter {
                 srgb,
             ));
         }
-        shapes.extend(caption::triangles(&chrome, size, self.scale, srgb));
         self.backdrop.prepare(device, queue, &shapes);
         let mut cache = std::mem::take(&mut self.prepared);
         let changed = cache.frame(view, size, self.scale, || {
@@ -474,8 +470,7 @@ impl Painter {
             label: Some("liminal-xiu frame"),
         });
         {
-            // the background pass: cleared, the scheme drawn on it, then the symbols and the
-            // controls
+            // the background pass: cleared, the scheme drawn on it, then the symbols
             let (r, g, b) = BACKGROUND;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("the background"),

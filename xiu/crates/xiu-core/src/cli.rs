@@ -4,8 +4,6 @@
 
 use std::path::PathBuf;
 
-use crate::controls::Button;
-
 /// The snapshot's size when `--size` is not given.
 pub const SNAPSHOT_SIZE: (u32, u32) = (960, 540);
 /// The largest side a snapshot may have.
@@ -44,28 +42,22 @@ pub struct Snapshot {
     /// `--bench SECONDS`: after the picture, frames drawn for this long at 60 a second, and
     /// what they cost printed.
     pub bench: Option<f64>,
-    /// The green triangle and the window's controls (0.22.7): hidden, as Xiu starts, unless
-    /// `--controls` shows them; the square and the X grey unless `--square` or `--cross` lights
-    /// them (2026-12-06).
+    /// The window's controls, the triangle, the square and the X (2026-12-07): coloured, as
+    /// natively, unless `--as-browser` draws them as in a browser.
     pub controls: SnapshotControls,
 }
 
-/// The controls in a snapshot (0.22.7): shown (`--controls`, as after a click on the green
-/// triangle), the pointer over one (`--hover NAME`) or pressed on one (`--press NAME`), the window
-/// maximised (`--maximised`: the restore glyph), and drawn as in a browser (`--as-browser`:
-/// minimise and close disabled); and the square and the X lit (`--square`, `--cross`, as after a
-/// click on each: they have no job yet, 2026-12-06).
+/// The controls in a snapshot (2026-12-07: the triangle, the square and the X): drawn as natively
+/// (all three coloured), or as in a browser (`--as-browser`: the triangle and the X grey), where
+/// the page may not go full screen too (`--no-full-screen`, with `--as-browser`: the square grey
+/// as well). Until 2026-12-07 these were Windows 11's caption buttons (`--controls`, `--hover`,
+/// `--press`, `--maximised`) and the square and the X lit by a click (`--square`, `--cross`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotControls {
-    pub shown: bool,
-    pub hover: Option<Button>,
-    pub pressed: Option<Button>,
-    pub maximised: bool,
+    /// Drawn as in a browser.
     pub browser: bool,
-    /// The square drawn lit (blue).
-    pub square: bool,
-    /// The X drawn lit (yellow).
-    pub cross: bool,
+    /// The page may not go full screen (in a browser only): the square grey.
+    pub no_full_screen: bool,
 }
 
 /// The line `--version` prints.
@@ -84,20 +76,16 @@ Usage:
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
-                            [--overlay] [--type TEXT]...
-                            [--controls [--hover B] [--press B] [--maximised] [--as-browser]]
-                            [--square] [--cross]
+                            [--overlay] [--type TEXT]... [--as-browser [--no-full-screen]]
                              draw the shell off-screen, without a window, with the same renderer,
                              and write it to FILE.png ({w}x{h} at scale 1 unless said): as Xiu
                              starts, its text hidden (the grey circle), unless --overlay shows it
                              (the red circle); each --type is then typed at the prompt and Enter
                              pressed after it (nothing reaches a hidden shell); the animation
                              behind the text as it is T seconds in ({t} unless said);
-                             --controls shows the window's controls (the green triangle), --hover
-                             or --press B (minimise, maximise or close) draws one under the pointer
-                             or pressed, --maximised the restore glyph, --as-browser minimise and
-                             close disabled as in a browser; --square and --cross draw the blue
-                             square and the yellow X lit
+                             --as-browser draws the triangle and the X grey, as in a browser, and
+                             --no-full-screen the square too, as where a page may not go full
+                             screen
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second: drawn with --overlay), and print
@@ -107,10 +95,10 @@ The shell's commands: help, clear, echo, backend, version, whoami, scheme, mysti
 Four symbols sit in the upper-left corner, left to right: a circle, a triangle, a square and an X.
 The red circle hides the shell's text and the grey one shows it (click or tap it, or press
 Ctrl+Shift+`). Xiu starts with it hidden; while it is hidden, nothing typed reaches the shell. The
-triangle shows the window's controls (minimise, maximise, close) in the top-right corner when green
-and hides them when grey; Xiu starts with them hidden. The square (blue) and the X (yellow) have no
-job yet: a click or a tap lights them or greys them, nothing else. The window is moved by its top
-strip and resized from its edges.
+other three are the window's controls: the green triangle minimises the window, the blue square
+maximises it or restores it, and the yellow X closes it. In a browser the square switches full
+screen on and off, and the triangle and the X are grey and do nothing. The window is moved by its
+top strip (a double click there maximises or restores it) and resized from its edges.
 
 Environment:
   LIMINAL_XIU_BACKEND=vulkan|gl   try that renderer only (Vulkan first, then OpenGL, unless said)
@@ -152,7 +140,6 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut time = SNAPSHOT_TIME;
     let mut bench = None;
     let mut controls = SnapshotControls::default();
-    let mut needs_controls = None;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -161,17 +148,11 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         match flag {
             "--no-animation" => animation = false,
             "--overlay" => overlay = true,
-            "--controls" => controls.shown = true,
-            "--maximised" | "--maximized" => controls.maximised = true,
             "--as-browser" => controls.browser = true,
-            "--square" => controls.square = true,
-            "--cross" => controls.cross = true,
+            "--no-full-screen" => controls.no_full_screen = true,
             _ => alone = false,
         }
         if alone {
-            if matches!(flag, "--maximised" | "--maximized" | "--as-browser") {
-                needs_controls.get_or_insert(flag);
-            }
             i += 1;
             continue;
         }
@@ -187,29 +168,18 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
             "--type" => typed.push(value()?),
             "--time" => time = parse_time(&value()?)?,
             "--bench" => bench = Some(parse_bench(&value()?)?),
-            "--hover" | "--press" => {
-                let text = value()?;
-                let b = Button::parse(&text)
-                    .ok_or_else(|| format!("{flag} {text:?} is not minimise, maximise or close"))?;
-                if flag == "--hover" {
-                    controls.hover = Some(b);
-                } else {
-                    controls.pressed = Some(b);
-                }
-                needs_controls.get_or_insert(flag);
-            }
             other => return Err(format!("unknown argument {other:?} (--help lists them)")),
         }
         i += 2;
     }
     let path = path.ok_or(
-        "--size, --scale, --time, --bench, --overlay, --type, --controls, --square and --cross go \
+        "--size, --scale, --time, --bench, --overlay, --type, --as-browser and --no-full-screen go \
          with --snapshot FILE.png",
     )?;
-    if let Some(flag) = needs_controls
-        && !controls.shown
-    {
-        return Err(format!("{flag} goes with --controls"));
+    if controls.no_full_screen && !controls.browser {
+        return Err(
+            "--no-full-screen goes with --as-browser (natively the square always acts)".into(),
+        );
     }
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
@@ -300,11 +270,28 @@ mod tests {
         assert!(help.contains("--no-animation") && help.contains("--time T"));
         assert!(help.contains("mystify") && help.contains("scheme"));
         assert!(help.contains("[--overlay]") && help.contains("Xiu starts with it hidden"));
-        assert!(help.contains("[--controls [--hover B]") && help.contains("green"));
         // the four symbols, left to right (2026-12-06), and no dot left
         assert!(help.contains("a circle, a triangle, a square and an X"));
-        assert!(help.contains("[--square] [--cross]") && help.contains("no\njob yet"));
         assert!(!help.contains(" dot"), "the dots are symbols now");
+        // the last three are the window's controls (2026-12-07), and no caption button is left
+        assert!(help.contains("[--as-browser [--no-full-screen]]"));
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "the green triangle minimises the window, the blue square maximises it or restores \
+             it, and the yellow X closes it"
+        ));
+        assert!(flat.contains("the triangle and the X are grey and do nothing"));
+        for gone in [
+            "--controls",
+            "--hover",
+            "--press",
+            "--maximised",
+            "--square",
+            "--cross",
+        ] {
+            assert!(!help.contains(gone), "{gone}");
+        }
+        assert!(!flat.contains("no job yet") && !flat.contains("top-right"));
     }
 
     #[test]
@@ -383,96 +370,59 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_draws_the_controls_shown_hovered_pressed_maximised_or_as_in_a_browser() {
+    fn a_snapshot_draws_the_controls_as_natively_or_as_in_a_browser() {
         let Ok(Command::Snapshot(s)) = parse(["--snapshot", "a.png"]) else {
             panic!()
         };
         assert_eq!(s.controls, SnapshotControls::default());
-        assert!(!s.controls.shown, "hidden, as Xiu starts");
-        let c = parse([
-            "--snapshot",
-            "a.png",
-            "--controls",
-            "--hover",
-            "close",
-            "--maximised",
-        ]);
+        assert!(
+            !s.controls.browser && !s.controls.no_full_screen,
+            "as natively"
+        );
+        let c = parse(["--as-browser", "--snapshot", "b.png"]);
         let Ok(Command::Snapshot(s)) = c else {
             panic!("{c:?}")
         };
         assert_eq!(
             s.controls,
             SnapshotControls {
-                shown: true,
-                hover: Some(Button::Close),
-                pressed: None,
-                maximised: true,
-                browser: false,
-                square: false,
-                cross: false,
+                browser: true,
+                no_full_screen: false,
             }
         );
-        let c = parse([
-            "--controls",
-            "--press",
-            "Maximize",
-            "--as-browser",
-            "--snapshot",
-            "b.png",
-        ]);
+        let c = parse(["--snapshot", "c.png", "--no-full-screen", "--as-browser"]);
         let Ok(Command::Snapshot(s)) = c else {
             panic!("{c:?}")
         };
-        assert_eq!(s.controls.pressed, Some(Button::Maximise));
-        assert!(s.controls.browser && s.controls.shown && !s.controls.maximised);
-        // each of the four needs the controls shown
-        for flag in [
-            &["--hover", "minimise"][..],
-            &["--press", "close"],
-            &["--maximised"],
-            &["--as-browser"],
-        ] {
-            let mut args = vec!["--snapshot", "a.png"];
-            args.extend_from_slice(flag);
-            assert!(
-                parse(args).unwrap_err().contains("goes with --controls"),
-                "{flag:?}"
-            );
-        }
+        assert!(s.controls.browser && s.controls.no_full_screen);
+        // natively the square always acts
         assert!(
-            parse(["--snapshot", "a.png", "--controls", "--hover", "restore"])
+            parse(["--snapshot", "a.png", "--no-full-screen"])
                 .unwrap_err()
-                .contains("not minimise, maximise or close")
+                .contains("goes with --as-browser")
         );
-        assert!(parse(["--snapshot", "a.png", "--controls", "--hover"]).is_err());
-        assert!(parse(["--controls"]).unwrap_err().contains("--snapshot"));
+        assert!(parse(["--as-browser"]).unwrap_err().contains("--snapshot"));
+        assert!(parse(["--snapshot", "a.png", "--as-browser", "x"]).is_err());
     }
 
     #[test]
-    fn a_snapshot_draws_the_square_and_the_x_lit_without_the_controls() {
-        let Ok(Command::Snapshot(s)) = parse(["--snapshot", "a.png"]) else {
-            panic!()
-        };
-        assert!(
-            !s.controls.square && !s.controls.cross,
-            "grey, as Xiu starts"
-        );
-        let c = parse(["--snapshot", "a.png", "--square"]);
-        let Ok(Command::Snapshot(s)) = c else {
-            panic!("{c:?}")
-        };
-        assert!(s.controls.square && !s.controls.cross && !s.controls.shown);
-        let c = parse(["--cross", "--snapshot", "a.png", "--square", "--controls"]);
-        let Ok(Command::Snapshot(s)) = c else {
-            panic!("{c:?}")
-        };
-        assert!(s.controls.square && s.controls.cross && s.controls.shown);
-        assert!(
-            parse(["--square"])
-                .unwrap_err()
-                .contains("--square and --cross go")
-        );
-        assert!(parse(["--snapshot", "a.png", "--square", "x"]).is_err());
+    fn the_caption_buttons_and_lit_symbols_flags_are_gone() {
+        // the caption buttons went on 2026-12-07, and the square and the X are lit by what they
+        // can do, not by a click
+        for gone in [
+            &["--controls"][..],
+            &["--maximised"],
+            &["--maximized"],
+            &["--square"],
+            &["--cross"],
+            &["--hover", "close"],
+            &["--press", "maximise"],
+        ] {
+            let mut args = vec!["--snapshot", "a.png"];
+            args.extend_from_slice(gone);
+            let err = parse(args).unwrap_err();
+            assert!(err.contains("unknown argument"), "{gone:?}: {err}");
+        }
     }
 
     #[test]

@@ -24,7 +24,6 @@ use xiu_core::shell::View;
 pub mod backdrop;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
-pub mod caption;
 pub mod fonts;
 pub mod glyphs;
 pub mod paint;
@@ -401,9 +400,8 @@ impl Renderer {
     /// (`xiu_core::frame::present`); when no frame was presented the caller asks for a redraw
     /// now, or once the window can be seen again.
     /// Behind the text, the animation as it is `animation` seconds in, or none; in the upper-left
-    /// corner the four symbols (the overlay's circle, the triangle, the square, the X), in the
-    /// upper-right one the window's controls,
-    /// as `chrome` has them (`xiu_core::controls`).
+    /// corner the four symbols (the overlay's circle, then the window's controls: the triangle,
+    /// the square, the X), coloured or grey as `chrome` has them (`xiu_core::controls`).
     pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,

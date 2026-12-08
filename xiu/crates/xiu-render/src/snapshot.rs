@@ -161,8 +161,8 @@ pub fn unpad(data: &[u8], width: u32, height: u32) -> Vec<u8> {
 /// given that renderer, its adapter's name and the grid's columns and rows, with whether the
 /// animation runs behind it (then drawn as it is `time` seconds in: the same picture each time)
 /// and the chrome over it: whether the shell's text is shown (the overlay's circle red when shown,
-/// grey when hidden; the schemes' listeners told it, as every frame tells them, 0.22.6), the green
-/// dot and the window's controls (0.22.7).
+/// grey when hidden; the schemes' listeners told it, as every frame tells them, 0.22.6), and the
+/// window's controls, the triangle, the square and the X (2026-12-07), coloured or grey.
 pub fn snapshot(
     schemes: Schemes,
     chosen: impl FnOnce() -> Option<String>,

@@ -128,10 +128,10 @@ pub fn attach(
 }
 
 /// The page went in or out of full screen (`fullscreenchange`, or WebKit's prefixed
-/// `webkitfullscreenchange` where a browser has only that; whoever did it: the button, Esc, the
-/// browser): `window` is asked for a frame, which draws the maximise or restore glyph for the page
-/// as it is now (a change that leaves the canvas's size alone brings no resize of its own). A
-/// browser that sends both asks twice, and winit draws one frame.
+/// `webkitfullscreenchange` where a browser has only that; whoever did it: the square, Esc, the
+/// browser): `window` is asked for a frame, drawn for the page as it is now (a change that leaves
+/// the canvas's size alone brings no resize of its own). A browser that sends both asks twice,
+/// and winit draws one frame.
 pub fn follow_full_screen(window: &Arc<Window>) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;

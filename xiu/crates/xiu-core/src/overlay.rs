@@ -7,10 +7,10 @@
 //! Everything here is plain Rust, the same natively and in a browser, and tested without either:
 //! where the circle is at a scale ([`circle`]), the invisible square around it that a click or a
 //! tap hits ([`Circle::hit`]), and how far down the text starts so nothing is drawn under either
-//! ([`text_top_px`]). It is the first of the four symbols on its row (2026-12-06: the circle, the
-//! green triangle that was the green dot, a blue square and a yellow X, [`crate::controls::Symbol`]);
-//! what the pointer (a mouse, a pen, a finger) does to them and to the window's controls (0.22.7)
-//! is [`crate::controls`]'s. The overlay's
+//! ([`text_top_px`]). It is the first of the four symbols on its row (2026-12-06: the circle, a
+//! green triangle, a blue square and a yellow X, [`crate::controls::Symbol`]; since 2026-12-07 the
+//! other three are the window's controls: minimise, maximise or restore, close); what the pointer
+//! (a mouse, a pen, a finger) does to them is [`crate::controls`]'s. The overlay's
 //! state, and the gate that keeps keys from the shell while it is hidden, are the shell's
 //! (`Shell::overlay`).
 //!
@@ -52,7 +52,7 @@ pub const TARGET_PX: f64 = 30.0;
 /// begins at scale 1 (0.22.7): halfway between their centres (14 and 34 since 0.22.8), so the two
 /// targets never overlap and a click between them goes to the nearer. The first of
 /// [`crate::controls::SPLITS_X_PX`].
-pub const SPLIT_X_PX: f64 = (CENTRE_X_PX + crate::controls::GREEN_CENTRE_X_PX) / 2.0;
+pub const SPLIT_X_PX: f64 = (CENTRE_X_PX + crate::controls::TRIANGLE_CENTRE_X_PX) / 2.0;
 
 /// The space between the target's bottom edge and the text's first row at scale 1.
 pub const GAP_PX: f64 = 6.0;
@@ -182,7 +182,7 @@ mod tests {
             assert!((c.x - 14.0 * s).abs() < 1e-9, "{s}");
             assert!((c.y - 14.0 * s).abs() < 1e-9, "{s}");
             // the target: a 30 px square centred on it, clamped to the surface's corner and cut
-            // at the midpoint to the green dot (0.22.7): to 24,29
+            // at the midpoint to the triangle (the green dot of 0.22.7): to 24,29
             assert!((c.half * 2.0 - 30.0 * s).abs() < 1e-9, "{s}");
             let (l, t, r, b) = c.target();
             assert_eq!((l, t), (0.0, 0.0), "{s}");
@@ -259,7 +259,7 @@ mod tests {
         assert!(c.hit(23.9, 28.9) && c.hit(23.0, 0.0) && c.hit(0.0, 28.0));
         // a square: its corner beyond the circle is still in it
         assert!(c.hit(22.0, 27.0));
-        // the split: 24 is the green dot's, as is all past it
+        // the split: 24 is the triangle's, as is all past it
         assert!(!c.hit(24.0, 14.0) && !c.hit(28.0, 14.0) && !c.hit(14.0, 29.0));
         assert!(!c.hit(-0.5, 14.0) && !c.hit(14.0, -0.5), "off the surface");
         let c2 = circle(2.0); // centre 28,28; the target to 48,58

@@ -142,10 +142,12 @@ mod web_input_source {
 }
 
 /// window.rs and web.rs need a window, and the repo opens none in a test: how they act on the
-/// pointer's actions (0.22.7, `xiu_core::controls`) is pinned here by their source, as
-/// `web_input_source` pins the textarea's listeners. Natively the window has no OS decorations and
-/// is never smaller than the controls need; each action does what its button says (close the way
-/// the OS's close request goes); in a browser maximise switches full screen and nothing else acts.
+/// pointer's actions (0.22.7, `xiu_core::controls`; the symbols as the controls 2026-12-07) is
+/// pinned here by their source, as `web_input_source` pins the textarea's listeners. Natively the
+/// window has no OS decorations and is never smaller than the symbols need; each action does what
+/// its symbol says (the triangle minimises, the square maximises or restores, the X closes the way
+/// the OS's close request goes); in a browser the square switches full screen and nothing else
+/// acts.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod controls_source {
     const WINDOW: &str = include_str!("window.rs");
@@ -190,17 +192,16 @@ let b = \"//\"; "
     }
 
     #[test]
-    fn the_window_is_undecorated_and_each_action_does_what_its_button_says() {
+    fn the_window_is_undecorated_and_each_action_does_what_its_symbol_says() {
         let w = flat(&code(WINDOW));
         for pinned in [
             ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
             "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
-            // the square and the X (2026-12-06): drawn again, nothing else
-            "Action::ToggleSquare | Action::ToggleCross => { log::info!( \"the square is {}, the X {}\", lit(self.pointer.square()), lit(self.pointer.cross()) ); self.misses.rearm(); window.request_redraw(); }",
-            "Action::Minimise => window.set_minimized(true),",
-            "let maximised = os::is_maximised(&window);",
+            // the triangle, the square and the X (2026-12-07)
+            "Action::Minimise => { log::info!(\"minimising\"); window.set_minimized(true); }",
+            "Action::MaximiseRestore => { let maximised = os::is_maximised(&window);",
             "window.set_maximized(!maximised);",
-            "Action::Close => { log::info!(\"the close button: closing\"); self.close(event_loop); }",
+            "Action::Close => { log::info!(\"the X: closing\"); self.close(event_loop); }",
             "WindowEvent::CloseRequested => { log::debug!(\"close requested\"); self.close(event_loop); }",
             "Action::Drag => { if let Err(e) = window.drag_window() {",
             "Action::Resize(edge) => { if let Err(e) = window.drag_resize_window(direction(edge)) {",
@@ -214,6 +215,17 @@ let b = \"//\"; "
             "WindowEvent::Moved(pos) => { log::debug!(\"moved to {},{}\", pos.x, pos.y); self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0); }",
         ] {
             assert!(w.contains(pinned), "window.rs: {pinned}");
+        }
+        // the caption buttons' state and the symbols' lit state are gone (2026-12-07)
+        for never in [
+            "ToggleControls",
+            "ToggleSquare",
+            "ToggleCross",
+            "pointer.controls()",
+            "pointer.square()",
+            "pointer.cross()",
+        ] {
+            assert!(!w.contains(never), "window.rs: {never}");
         }
     }
 
@@ -251,8 +263,7 @@ let b = \"//\"; "
         let w = flat(&code(WEB));
         for pinned in [
             "pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),",
-            "Some(Action::ToggleOverlay) => self.toggle_overlay(),",
-            "Some(Action::ToggleSquare | Action::ToggleCross) => { let lit = |on: bool| if on { \"lit\" } else { \"grey\" }; log::info!( \"the square is {}, the X {}\", lit(self.pointer.square()), lit(self.pointer.cross()) ); self.after(Effect::Redraw); }",
+            "Some(Action::ToggleOverlay) => self.toggle_overlay(), Some(Action::MaximiseRestore) => {",
             "let full = full_screen();",
             "if let Err(e) = set_full_screen(!full) {",
             "let root = document.document_element().ok_or(\"no document element\")?; call_full_screen(&root, &REQUEST_FULL_SCREEN, \"full screen refused\")",
@@ -285,6 +296,11 @@ let b = \"//\"; "
             // web-sys's calls drop the promise, so a refusal is an uncaught rejection
             "request_fullscreen()",
             "exit_fullscreen()",
+            // the caption buttons' state and the symbols' lit state are gone (2026-12-07)
+            "ToggleControls",
+            "ToggleSquare",
+            "ToggleCross",
+            "pointer.controls()",
         ] {
             assert!(!w.contains(never), "web.rs: {never}");
         }

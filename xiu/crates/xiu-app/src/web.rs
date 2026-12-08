@@ -16,13 +16,10 @@
 //! nothing typed reaches the shell, and the textarea is read-only, so it holds no text and no
 //! on-screen keyboard opens for it. The page's state is not kept (a reload starts hidden again).
 //!
-//! Beside it the green triangle (the green dot until 2026-12-06) shows or hides the window's
-//! controls (`xiu_core::controls`, 0.22.7),
-//! drawn as natively in the canvas's top-right corner: maximise switches the page to full screen
-//! and back, its glyph restore's while full screen; minimise and close are drawn disabled and do
-//! nothing, as a page cannot do either. The controls start hidden. A blue square and a yellow X
-//! follow on the row; they have no job yet (the user, 2026-12-06): a click or a tap lights or greys
-//! them, nothing else.
+//! Beside it the window's controls (`xiu_core::controls`, 2026-12-07): the blue square switches the
+//! page to full screen and back; the triangle (minimise) and the X (close) are drawn grey and do
+//! nothing, as a page can do neither. Until 2026-12-07 the triangle showed or hid Windows 11-style
+//! caption buttons drawn in the canvas's top-right corner; they are gone.
 //!
 //! Full screen is the whole document's (`document.documentElement.requestFullscreen()`, read and
 //! called from Rust, no JavaScript of Xiu's own), not the canvas's alone as winit's own full
@@ -31,11 +28,10 @@
 //! the document's full screen it keeps the focus. Each member is the standard one, or WebKit's
 //! prefixed one where a browser has only that (Safari before 16.4), as winit's own full screen
 //! does; a request the browser refuses is logged (its promise is followed, never left an uncaught
-//! rejection). Every change of full screen (the button, Esc, the browser's own) redraws the
-//! chrome, so the glyph is always the one for the page as it is. Where a page may not go full
-//! screen (`document.fullscreenEnabled` is false: an iframe without `allow="fullscreen"`, a
-//! browser with no full screen for a page), maximise is drawn disabled and does nothing, as
-//! minimise and close.
+//! rejection). Every change of full screen (the square, Esc, the browser's own) draws a frame.
+//! Where a page may not go full screen (`document.fullscreenEnabled` is false: an iframe without
+//! `allow="fullscreen"`, a browser with no full screen for a page), the square is drawn grey and
+//! does nothing, as the triangle and the X.
 //!
 //! `?backend=webgl` (or `webgpu`) in the address tries that renderer only, for checks;
 //! `?animation=off` starts without the animation.
@@ -129,9 +125,8 @@ struct WebXiu {
     /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
     input: Option<HtmlTextAreaElement>,
     placed: Option<(i64, i64, i64)>,
-    /// The symbols and the controls: the pointer over them, a press or a touch that began on one,
-    /// whether the controls are shown and the square and the X lit, whether the page is full
-    /// screen.
+    /// The symbols: the pointer over them, a press or a touch that began on one, whether the page
+    /// is full screen and whether it may go full screen at all.
     pointer: Pointer,
     /// The textarea, writable while the shell's text is shown and read-only while it is hidden.
     writable: Follow,
@@ -189,7 +184,7 @@ impl WebXiu {
             log::warn!("no textarea for typing could be made: keys go to the canvas");
             let _ = canvas.focus();
         }
-        // in or out of full screen, by the button, Esc or the browser: the chrome is drawn for the
+        // in or out of full screen, by the square, Esc or the browser: a frame is drawn for the
         // page as it is now
         web_input::follow_full_screen(&window);
         let allowed = full_screen_allowed();
@@ -281,8 +276,8 @@ impl WebXiu {
             return;
         }
         renderer.resize((size.width, size.height));
-        // the controls follow the canvas's corner, and the page in or out of full screen (also
-        // left by Esc, or by the browser)
+        // the symbols follow the canvas's size and the page in or out of full screen (also left by
+        // Esc, or by the browser)
         let mut moved = self.pointer.set_size((size.width, size.height));
         let restore = self.pointer.set_restore(full_screen());
         moved.cursor = restore.cursor.or(moved.cursor);
@@ -353,10 +348,10 @@ impl WebXiu {
         });
     }
 
-    /// Acts on what the pointer did to the symbols or the controls: the cursor, a frame when the chrome
-    /// looks different, and the action. Maximise switches full screen on or off; minimise and
-    /// close are disabled in a browser, and a page is never moved or resized by its strip or its
-    /// edges, so those never come.
+    /// Acts on what the pointer did to the symbols: the cursor, a frame when the chrome looks
+    /// different, and the action. The square switches full screen on or off; the triangle and the
+    /// X do nothing in a browser, and a page is never moved or resized by its strip or its edges,
+    /// so those never come.
     fn act(&mut self, outcome: Outcome) {
         let Some(window) = self.window.clone() else {
             return;
@@ -368,24 +363,6 @@ impl WebXiu {
         match outcome.action {
             None => {}
             Some(Action::ToggleOverlay) => self.toggle_overlay(),
-            Some(Action::ToggleControls) => {
-                let shown = self.pointer.controls();
-                log::info!(
-                    "the controls are {}",
-                    if shown { "shown" } else { "hidden" }
-                );
-                self.after(Effect::Redraw);
-            }
-            Some(Action::ToggleSquare | Action::ToggleCross) => {
-                // no job yet (the user, 2026-12-06): lit or grey, drawn again, nothing else
-                let lit = |on: bool| if on { "lit" } else { "grey" };
-                log::info!(
-                    "the square is {}, the X {}",
-                    lit(self.pointer.square()),
-                    lit(self.pointer.cross())
-                );
-                self.after(Effect::Redraw);
-            }
             Some(Action::MaximiseRestore) => {
                 let full = full_screen();
                 log::info!(
