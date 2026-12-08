@@ -1,5 +1,37 @@
 # Changelog
 
+## The symbols as the window's controls (2026-12-07, to land as 0.23.2+controls)
+
+The user, 2026-12-07: "i want to put the last three buttons in the terminal to mirror the windows functions minimize ;
+maximize-resize ; close", then "circle remains the same". Built and tested in its own worktree (branch
+`xiu-symbol-controls`); logs and the corner's snapshots before and after in
+Desktop/planning/logs/2026-12-07/xiu-symbol-controls/.
+
+- **The circle** (red): unchanged, it shows or hides the shell's text.
+- **The triangle** (green) minimises the window; **the square** (blue) maximises it, or restores it while it is
+  maximised (`Action::MaximiseRestore`, as the double click on the top strip); **the X** (yellow) closes it through
+  Xiu's own clean exit, as the old close button and the OS's close request do. In a browser the square switches full
+  screen on and off, and the triangle and the X are drawn grey and do nothing; the square is grey too where the page
+  may not go full screen (`Layout::maximise`, as before).
+- **Colour is ability**: each of the three is coloured whenever it can act where Xiu runs and grey when it cannot
+  (`Layout::usable`, `Chrome::lit`); a click no longer toggles a colour. The square looks the same maximised or not
+  (the symbols are filled shapes; a restore glyph's two overlapping outlines are not one). The pointer is the hand over
+  a symbol that acts, the arrow over a grey one.
+- **Removed**: Windows 11-style caption buttons in the top-right corner (their layout, glyphs, looks and drawing:
+  `controls::{Button, Bounds, Shape, Glyph, Look}`, `xiu_render::caption`), the controls' show/hide state
+  (`controls::SHOWN_AT_START`, the triangle's toggle) and the square's and the X's lit state
+  (`SYMBOL_LIT_AT_START`, `Action::{ToggleControls, ToggleSquare, ToggleCross}`); `Zone::Target(Target)` is
+  `Zone::Symbol(Symbol)`, and `GREEN_CENTRE_X_PX` is `TRIANGLE_CENTRE_X_PX`. Their corner is the top strip's
+  natively and the text's in a browser. The window stays frameless; the strip's drag, its double click and the
+  border's resize are as they were, and the smallest window stays 240 x 100 px.
+- **Snapshot**: `--as-browser` draws the triangle and the X grey, and `--no-full-screen` (with it) the square too;
+  `--controls`, `--hover`, `--press`, `--maximised`, `--square` and `--cross` are gone. `--help` says what each
+  symbol does.
+- **Tests**: what a click and a tap on each symbol do natively and in a browser (with and without full screen), the
+  colours following what each can do and never a click, the cursor per symbol and host, the old buttons' corner now
+  the strip's, the zones and the smallest window; the window's and the page's arms pinned by their source; the
+  snapshot flags. Each new test was seen failing with its part undone (build-report.md lists them).
+
 ## 0.23.2 (2026-12-07)
 
 Xiu as a real terminal, step 2: the ptys, the stream and the pty host (O7·T10, design §19 step 2), and the 0.23.1

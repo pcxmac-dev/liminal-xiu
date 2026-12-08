@@ -95,37 +95,31 @@ reload) starts hidden again.
 The circle is the first of four symbols on its row (the user, 2026-12-06: "change the dots on the corner of the
 terminal to symbols about the same size, same effect, same deal, first one (left to right) is circle, triangle, square
 then X", coloured "RGBY"), each in the dots' 12 px box, their centres 20 px apart (14, 34, 54 and 74 across, 14 down:
-macOS's spacing), each drawn as the circle is (a fill, a slightly darker rim, an anti-aliased edge) in its colour while
-on and the same grey while off, the hand cursor over each, and each with its own 30 px target, cut halfway to its
-neighbours (at 24, 44 and 64) so no two overlap. Beside the circle an upward triangle as wide as the box (the green dot
-until then, 0.22.7) shows or hides the window's controls: green (#28C840, rim #1AAB29) while they are shown, grey while
-they are hidden, as they are at start. Then a 10 px square, blue (#3D8BFF, rim #2A6FDB) when lit, and an X of two 4 px
-strokes from corner to corner of the box, yellow (#FEBC2E, rim #DEA123) when lit: they have no job yet, so a click or a
-tap lights or greys them and does nothing else; they start grey, the state is the window's or the page's own, and no
-key toggles them. The controls are
-Windows 11's caption buttons in its dark theme, which Xiu draws itself in the top-right corner (the window has no OS
-title bar or frame): minimise, maximise (restore while maximised) and close, each 46 x 32 px, a white 10 x 10 px glyph
-of 1 px strokes drawn as shapes (Microsoft's icon font is not used), no background at rest, white at 6% under the
-pointer and 4% while pressed, close #C42B1C under the pointer and #C42B1C at 90% while pressed. They minimise, maximise
-or restore, and close the window (as `exit` and the OS's close request do: its place kept). Shown or not, the window is
-moved by dragging its top strip (32 px, outside the symbols' targets, which end at 89 px, and the buttons; a double
-click there maximises or restores it,
-as Windows does: two presses close together on the screen) and resized from a 4 px border along its edges (12 px from a
-corner, diagonally; none while maximised), with the OS's sizing cursors; it is never smaller than 240 x 100 px (the
-symbols' targets and the three buttons, 89 + 3 x 46 = 227 px, never meet). In a
-browser maximise switches the page to full screen and back (its glyph restore's while full screen), and minimise and
-close are drawn disabled (their glyphs at 36%, never lit) and do nothing, as a page can do neither; so is maximise where
-the page may not go full screen (`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full
-screen for a page). No text is drawn under a shown button (they end at 32 px; the text starts at 35). The keyboard has
-no shortcut for them.
+macOS's spacing), each drawn as the circle is (a fill, a slightly darker rim, an anti-aliased edge), and each with its
+own 30 px target, cut halfway to its neighbours (at 24, 44 and 64) so no two overlap. The other three are the window's
+controls (the user, 2026-12-07: "i want to put the last three buttons in the terminal to mirror the windows functions
+minimize ; maximize-resize ; close", then "circle remains the same"): an upward triangle as wide as the box, green
+(#28C840, rim #1AAB29), minimises the window; a 10 px square, blue (#3D8BFF, rim #2A6FDB), maximises it, or restores
+it while it is maximised; an X of two 4 px strokes from corner to corner of the box, yellow (#FEBC2E, rim #DEA123),
+closes it (as `exit` and the OS's close request do: its place kept, a clean exit). Each is coloured while it can act
+and grey (#D0D0D0, rim #B8B8B8) while it cannot; a click does not change its colour, the square looks the same
+maximised or not, the pointer is a hand over a symbol that acts and the arrow over a grey one, and the keyboard has no
+shortcut for the three. In a browser the square switches the page to full screen and back, and the triangle and the X
+are grey and do nothing, as a page can neither minimise nor close its window; so is the square where the page may not
+go full screen (`document.fullscreenEnabled` false: an iframe not allowed it, a browser without full screen for a
+page). Until 2026-12-07 the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner,
+and the square and the X only lit or greyed; the buttons are gone and nothing is drawn in that corner. The window has
+no OS title bar or frame: it is moved by dragging its top strip (32 px, outside the symbols' targets, which end at
+89 px; a double click there maximises or restores it, as Windows does: two presses close together on the screen) and
+resized from a 4 px border along its edges (12 px from a corner, diagonally; none while maximised), with the OS's
+sizing cursors; it is never smaller than 240 x 100 px.
 
 `--snapshot FILE.png` draws the shell off-screen, without a window, with the same renderer and painter, hidden as Xiu
 starts unless `--overlay` shows its text first (as a click on the circle does), each `--type` then typed and Enter
 pressed after it (nothing typed reaches a hidden shell; `--size WxH`, 960x540 unless said; `--scale S` for a monitor's scale; the animation
-as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`; the controls
-hidden unless `--controls` shows them, with `--hover B` or `--press B` drawing minimise, maximise or close under the
-pointer or pressed, `--maximised` the restore glyph and `--as-browser` minimise and close disabled; the square and
-the X grey unless `--square` or `--cross` lights them): how its
+as it is `--time SECONDS` in, 2 unless said, the same picture every time, or none with `--no-animation`; the
+triangle, the square and the X coloured as natively, or as in a browser with `--as-browser` (the triangle and the X
+grey; `--no-full-screen` greys the square too, as where a page may not go full screen)): how its
 drawing is checked on a computer whose screen cannot be looked at. A release build on Windows is a GUI program, so
 `--version`, `--help` and a snapshot's line are printed through the console of the terminal it was started from
 (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the line; piped or redirected,
