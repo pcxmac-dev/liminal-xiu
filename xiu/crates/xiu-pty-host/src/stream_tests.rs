@@ -214,6 +214,8 @@ struct Rig {
     stop: &'static AtomicU8,
     /// The session events the host's loop has handled, in its order.
     handled: Receiver<Event>,
+    /// Messages the host said that the test has seen ([`Rig::wait_said`]) but not yet taken, in order.
+    held: std::collections::VecDeque<Host>,
 }
 
 fn rig(exit_on_close: bool) -> Rig {
@@ -277,6 +279,7 @@ fn rig_with(exit_on_close: bool, held: bool) -> Rig {
         seen,
         stop,
         handled,
+        held: std::collections::VecDeque::new(),
     }
 }
 
@@ -301,6 +304,21 @@ impl Rig {
     }
     /// The host's next message, within 10 s of real time.
     fn next(&mut self) -> Host {
+        match self.held.pop_front() {
+            Some(m) => m,
+            None => self.next_new(),
+        }
+    }
+    /// Waits until the host has said a message `what` matches, keeping each for [`Rig::next`] in its order: what
+    /// the host says after this comes after them.
+    fn wait_said(&mut self, what: impl Fn(&Host) -> bool) {
+        while !self.held.iter().any(&what) {
+            let m = self.next_new();
+            self.held.push_back(m);
+        }
+    }
+    /// The next message the host says that the test has not seen yet.
+    fn next_new(&mut self) -> Host {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some((ty, p)) = self.frames.next_frame().unwrap() {
@@ -884,9 +902,10 @@ fn no_record_carries_what_was_typed_or_written() {
     let mut r = rig(true);
     r.started();
     r.send(&Client::Input(b"MARKER-TYPED-1 password\r".to_vec()));
-    // the input reaches the pty before the shell writes: the host's credit for it (`InputTaken`) is then said
-    // before the output, and the test takes the first message shown, never the first said (verify r1, blocker 1)
+    // the order that raced (verify r1, blocker 1): the host's credit for the input (`InputTaken`) is said before
+    // the shell writes, so the test takes the first message shown, never the first said
     wait_for(|| r.typed.0.lock().len() == 24);
+    r.wait_said(|m| matches!(m, Host::InputTaken(_)));
     let written = concat!(
         "\x1b]0;MARKER-TITLE-2\x07",
         "\x1b]9;MARKER-OSC9-3\x07",
