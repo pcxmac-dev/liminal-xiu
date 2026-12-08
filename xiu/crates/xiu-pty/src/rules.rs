@@ -953,6 +953,13 @@ mod tests {
                 written.extend(bytes(&drain(&mut out)));
                 let at = written.iter().rposition(|&b| b == INTERRUPT).unwrap();
                 let before = &written[..at];
+                // verify r1 (M1e): every ESC before 0x03 starts a whole marker, never one cut by a part's edge
+                for (i, _) in before.iter().enumerate().filter(|(_, b)| **b == 0x1b) {
+                    assert!(
+                        before[i..].starts_with(PASTE_START) || before[i..].starts_with(PASTE_END),
+                        "frame {frame}, cut {cut}: a marker cut in half before 0x03"
+                    );
+                }
                 let starts = before.windows(6).filter(|w| *w == PASTE_START).count();
                 let ends = before.windows(6).filter(|w| *w == PASTE_END).count();
                 assert_eq!(
@@ -963,6 +970,42 @@ mod tests {
                 assert!(written.starts_with(&stream[..cut]));
             }
         }
+    }
+
+    /// Verify r1 (M1e): Ctrl+C after a part that ends inside the paste's opening marker, or inside its closing one:
+    /// the program sees each marker whole and the paste closed, never a cut marker in front of 0x03.
+    #[test]
+    fn a_marker_cut_by_a_part_is_finished_before_ctrl_c() {
+        let paste = [PASTE_START, &[b'x'; 100][..], PASTE_END].concat();
+        let stream = [b"ls\r".as_slice(), &paste].concat();
+        let mut out = Outbox::new();
+        for f in stream.chunks(5) {
+            assert_eq!(out.raw(f), Admit::Queued);
+        }
+        let mut written = bytes(&[out.next_action().unwrap()]);
+        assert_eq!(
+            written, b"ls\r\x1b[",
+            "the first part ends inside the marker"
+        );
+        out.interrupt_raw();
+        written.extend(bytes(&drain(&mut out)));
+        assert_eq!(written, b"ls\r\x1b[200~\x1b[201~\x03");
+        // the closing marker cut: "x" then "\x1b[20" in one part of 5 (the stream from its 101st byte on)
+        let stream = [&[b'x'; 101][..], PASTE_END].concat();
+        let mut out = Outbox::new();
+        out.raw(PASTE_START);
+        out.next_action();
+        for f in stream.chunks(5) {
+            assert_eq!(out.raw(f), Admit::Queued);
+        }
+        let mut written = Vec::new();
+        for _ in 0..21 {
+            written.extend(bytes(&[out.next_action().unwrap()]));
+        }
+        assert_eq!(&written[written.len() - 5..], b"x\x1b[20");
+        out.interrupt_raw();
+        written.extend(bytes(&drain(&mut out)));
+        assert!(written.ends_with(b"x\x1b[201~\x03"), "{written:?}");
     }
 
     /// The stop counts the raw input it drops as taken (a host then tells its client all of it).

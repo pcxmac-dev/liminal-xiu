@@ -258,6 +258,32 @@ mod tests {
         );
     }
 
+    /// Verify r1 (M4c): a process whose `stat` cannot be read (garbage, or an error other than "gone") makes the
+    /// whole list unknown, never a process skipped: the tab then asks before it closes ("unknown is never idle").
+    #[test]
+    fn a_process_whose_stat_cannot_be_read_makes_the_list_unknown() {
+        for (case, garbage) in [("garbage", true), ("unreadable", false)] {
+            let root = std::env::temp_dir()
+                .join(format!("xiu-procs-unknown-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("10")).unwrap();
+            std::fs::write(root.join("10").join("stat"), b"10 (bash) S 1 10 10 0 -1 0").unwrap();
+            std::fs::create_dir_all(root.join("20")).unwrap();
+            if garbage {
+                std::fs::write(root.join("20").join("stat"), b"garbage").unwrap();
+            } else {
+                // a `stat` that is a folder: reading it fails, and not as "not found"
+                std::fs::create_dir_all(root.join("20").join("stat")).unwrap();
+            }
+            let got = read_session_in(&root, 10);
+            std::fs::remove_dir_all(&root).unwrap();
+            assert_eq!(
+                got, None,
+                "{case}: a process that cannot be read was skipped"
+            );
+        }
+    }
+
     /// Review m7: a foreground job the session's list does not show still counts (design §4.2, item 6).
     #[test]
     fn a_foreground_job_the_list_misses_is_still_running() {

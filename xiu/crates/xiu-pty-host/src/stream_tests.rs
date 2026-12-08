@@ -884,6 +884,9 @@ fn no_record_carries_what_was_typed_or_written() {
     let mut r = rig(true);
     r.started();
     r.send(&Client::Input(b"MARKER-TYPED-1 password\r".to_vec()));
+    // the input reaches the pty before the shell writes: the host's credit for it (`InputTaken`) is then said
+    // before the output, and the test takes the first message shown, never the first said (verify r1, blocker 1)
+    wait_for(|| r.typed.0.lock().len() == 24);
     let written = concat!(
         "\x1b]0;MARKER-TITLE-2\x07",
         "\x1b]9;MARKER-OSC9-3\x07",
@@ -891,8 +894,7 @@ fn no_record_carries_what_was_typed_or_written() {
         "\x1bPq MARKER-DCS-5\x1b\\",
     );
     r.shell_out.send(Some(written.as_bytes().to_vec())).unwrap();
-    assert!(matches!(r.next_said(), Host::Output(_)));
-    wait_for(|| !r.typed.0.lock().is_empty());
+    assert!(matches!(r.next_shown(), Host::Output(_)));
     r.to_host.send(None).unwrap();
     r.end();
     let all = records.lock().clone();
@@ -1048,6 +1050,76 @@ fn a_close_with_an_unreadable_process_list_waits_and_asks() {
     assert_eq!(r.round_trip(), ["?"]);
     r.clock.advance(INTERRUPT_WAIT);
     assert_eq!(r.next_shown(), Host::Busy(vec!["?".into()]));
+    assert!(!r.pty.closed.load(Ordering::SeqCst));
+    r.send(&Client::Close(CloseMode::Now));
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.end();
+}
+
+/// Verify r1 (B1e): input heard while a close is under way reaches no job, and is counted as taken: the client's
+/// credit comes back, and a close called off (Cancel) leaves the tab's input whole.
+#[test]
+fn input_dropped_during_a_close_is_counted_as_taken() {
+    let mut r = rig(true);
+    r.started();
+    *r.pty.running.lock() = vec![Proc {
+        pid: 50,
+        name: "vim".into(),
+    }];
+    r.send(&Client::Close(CloseMode::InterruptThenClose));
+    wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
+    r.round_trip();
+    r.send(&Client::Input(b"abc".to_vec()));
+    // the credit is said at the top of the turn after the input's, so before the busy query's answer
+    r.send(&Client::BusyQuery);
+    let mut told = 0;
+    loop {
+        match r.next_said() {
+            Host::InputTaken(n) => told += n,
+            Host::Busy(_) => break,
+            m => panic!("not the credit nor busy's answer: {m:?}"),
+        }
+    }
+    assert_eq!(
+        told, 3,
+        "the input dropped at the close was not counted as taken"
+    );
+    r.send(&Client::Close(CloseMode::Cancel));
+    r.round_trip();
+    r.send(&Client::Input(b"ls\r".to_vec()));
+    r.wait_taken(3);
+    wait_for(|| r.typed.0.lock().as_slice() == b"\x03ls\r");
+    r.to_host.send(None).unwrap();
+    r.end();
+}
+
+/// Verify r1 (M2c): the job outliving Ctrl+C is said unasked once a close: the turns after it neither say it again
+/// nor read what still runs more than once a look.
+#[test]
+fn the_unasked_busy_is_said_once_a_close() {
+    let mut r = rig(true);
+    r.started();
+    *r.pty.running.lock() = vec![Proc {
+        pid: 50,
+        name: "vim".into(),
+    }];
+    r.send(&Client::Close(CloseMode::InterruptThenClose));
+    wait_for(|| r.typed.0.lock().as_slice() == [0x03]);
+    r.round_trip();
+    r.clock.advance(INTERRUPT_WAIT);
+    assert_eq!(r.next_shown(), Host::Busy(vec!["vim".into()]));
+    // the names were read before the busy was sent: nothing of that turn is still to come
+    let before = r.pty.looks.load(Ordering::SeqCst);
+    // several of the loop's 20 ms turns on a frozen clock
+    thread::sleep(Duration::from_millis(150));
+    // two queries: each answer is read in its own turn, and the second orders the test after the first's turn
+    assert_eq!(r.round_trip(), ["vim"]);
+    assert_eq!(r.round_trip(), ["vim"]);
+    assert_eq!(
+        r.pty.looks.load(Ordering::SeqCst) - before,
+        2,
+        "the turns after the unasked busy read what still runs again: busy said unasked more than once"
+    );
     assert!(!r.pty.closed.load(Ordering::SeqCst));
     r.send(&Client::Close(CloseMode::Now));
     wait_for(|| r.pty.closed.load(Ordering::SeqCst));

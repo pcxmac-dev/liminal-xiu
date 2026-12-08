@@ -427,6 +427,11 @@ fn a_stream_in_one_read_matches_it_a_byte_at_a_time() {
         "\x1b[4l",
         "\x1b[?7l",
         "\x1b[?7h",
+        // a region's moves (verify r1, M3i)
+        "\x1b[S",
+        "\x1b[2T",
+        "\x1b[L",
+        "\x1b[2M",
     ];
     for _ in 0..40 {
         let s: String = (0..300).map(|_| *rng.pick(&parts)).collect();
@@ -455,5 +460,30 @@ fn a_stream_in_one_read_matches_it_a_byte_at_a_time() {
             one.scrollback().iter().collect::<Vec<_>>(),
             each.scrollback().iter().collect::<Vec<_>>()
         );
+    }
+}
+
+/// Verify r1 (M3i): rows erased to two backgrounds in one read, then a region's LF, SU, SD, IL or DL in the same
+/// read: each moved row keeps the blank it wants, as when the stream comes a byte at a time.
+#[test]
+fn a_regions_move_carries_each_stale_rows_wanted_blank() {
+    for s in [
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[3;1H\x1b[J\x1b[2;4r\x1b[4;1H\n",
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[3;1H\x1b[J\x1b[2;4r\x1b[S",
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[3;1H\x1b[J\x1b[2;4r\x1b[T",
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[3;1H\x1b[J\x1b[2;1H\x1b[L",
+        "\x1b[41m\x1b[2J\x1b[42m\x1b[3;1H\x1b[J\x1b[2;1H\x1b[M",
+    ] {
+        let mut one = term(30, 9);
+        one.advance(s.as_bytes());
+        let mut each = term(30, 9);
+        for b in s.as_bytes() {
+            each.advance(std::slice::from_ref(b));
+        }
+        crate::tests::invariants(&one);
+        for r in 0..9 {
+            let (x, y) = (one.core.primary.row(r), each.core.primary.row(r));
+            assert_eq!(&x.cells, &y.cells, "row {r} after {s:?}");
+        }
     }
 }
