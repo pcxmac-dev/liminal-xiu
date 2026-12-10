@@ -1,0 +1,409 @@
+//! Native persistence. A single bounded pack makes pruning and replacement one
+//! transaction. An OS file lock serializes recovery, merge and rename.
+use crate::atlas::Record;
+use crate::{Bitmap, CacheError, Glyph, GlyphCache, GlyphKey, Strike, face_hash};
+use serde::{Deserialize, Serialize};
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as private;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as private;
+#[cfg(test)]
+mod tests;
+
+const VERSION: u32 = 1;
+const PACK: &str = "warm.pack";
+const TEMP: &str = "warm.tmp";
+const PACK_BYTES: usize = 2 << 20;
+const PER_STRIKE: usize = 64;
+const PER_CONSUMER: usize = 128;
+pub const PRELOAD_GLYPHS: usize = 128;
+pub const PRELOAD_BYTES: usize = 1 << 20;
+pub const SAVE_PERIOD: Duration = Duration::from_secs(60);
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    version: u32,
+    key: GlyphKey,
+    count: u32,
+    width: u16,
+    height: u16,
+    left: i32,
+    top: i32,
+}
+
+fn encode(record: &Record, count: u32) -> io::Result<Vec<u8>> {
+    let b = &record.bitmap;
+    let meta = serde_json::to_vec(&Header {
+        version: VERSION,
+        key: (*record.key).clone(),
+        count,
+        width: b.width,
+        height: b.height,
+        left: b.left,
+        top: b.top,
+    })?;
+    let mut payload = Vec::with_capacity(4 + meta.len() + b.pixels.len());
+    payload.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    payload.extend(meta);
+    payload.extend_from_slice(&b.pixels);
+    Ok(payload)
+}
+
+fn decode(payload: &[u8]) -> Option<Arc<Record>> {
+    let (len, rest) = payload.split_at_checked(4)?;
+    let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+    if len > 4096 {
+        return None;
+    }
+    let (meta, pixels) = rest.split_at_checked(len)?;
+    let h: Header = serde_json::from_slice(meta).ok()?;
+    if h.version != VERSION || h.count == 0 || !h.key.valid() {
+        return None;
+    }
+    let bitmap = Bitmap {
+        width: h.width,
+        height: h.height,
+        top: h.top,
+        left: h.left,
+        pixels: pixels.into(),
+    };
+    bitmap.valid(&h.key).then(|| {
+        Arc::new(Record {
+            key: Arc::new(h.key),
+            count: AtomicU32::new(h.count),
+            saved: AtomicU32::new(h.count),
+            bitmap,
+        })
+    })
+}
+
+/// A verified private directory. Keep the directory handle pinned while using it.
+pub struct DiskStore {
+    path: PathBuf,
+    _directories: Vec<File>,
+}
+
+impl DiskStore {
+    pub fn from_environment() -> io::Result<Self> {
+        let absolute = |name| {
+            env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        #[cfg(windows)]
+        let base = absolute("LOCALAPPDATA");
+        #[cfg(unix)]
+        let base = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")));
+        Self::open(&base.ok_or(io::ErrorKind::NotFound)?)
+    }
+
+    /// `base` is the user's trusted XDG cache or Local AppData directory.
+    pub fn open(base: &Path) -> io::Result<Self> {
+        if !base.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        fs::create_dir_all(base)?;
+        #[cfg(windows)]
+        let components = ["xiu", "cache", "glyphs"].as_slice();
+        #[cfg(unix)]
+        let components = ["xiu", "glyphs"].as_slice();
+        let mut path = base.to_owned();
+        let mut directories = Vec::new();
+        for name in components {
+            path.push(name);
+            match private::create_cache_dir(&path) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => (),
+            }
+            directories.push(private::open_directory(&path, *name == "glyphs")?);
+        }
+        #[cfg(target_os = "linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                directories.last().unwrap().as_raw_fd()
+            ))
+        };
+        Ok(Self {
+            path,
+            _directories: directories,
+        })
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let path = self.path.join("writer.lock");
+        let file = match private::create_cache_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => private::open_file(&path, true)?,
+            other => other?,
+        };
+        file.lock()?;
+        // Only a crashed writer can have left this name behind.
+        match fs::remove_file(self.path.join(TEMP)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(file),
+        }
+    }
+
+    fn records(&self) -> io::Result<Vec<Arc<Record>>> {
+        let file = match private::open_file(&self.path.join(PACK), false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            other => other?,
+        };
+        if file.metadata()?.len() > PACK_BYTES as u64 {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::new();
+        file.take(PACK_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        let mut rest = bytes.as_slice();
+        let mut records = Vec::new();
+        // Skip a bad record when its framing survived. A damaged length or
+        // incomplete tail can lose later hits, all recoverable by rasterizing.
+        for _ in 0..2 * PER_CONSUMER {
+            let Some((prefix, body)) = rest.split_at_checked(36) else {
+                break;
+            };
+            let len = u32::from_le_bytes(prefix[..4].try_into().unwrap()) as usize;
+            let Some((payload, remaining)) = body.split_at_checked(len) else {
+                break;
+            };
+            if face_hash(payload) == prefix[4..]
+                && let Some(record) = decode(payload)
+            {
+                records.push(record);
+            }
+            rest = remaining;
+        }
+        Ok(records)
+    }
+
+    /// CPU-only stage. May run on a worker while the adapter is requested.
+    pub fn load(&self, strikes: &[Strike]) -> io::Result<WarmSet> {
+        let start = Instant::now();
+        let _lock = self.lock()?;
+        let mut records = self.records()?;
+        records.retain(|r| strikes.contains(&r.key.strike));
+        records.sort_by_key(|r| Reverse(r.count.load(Ordering::Relaxed)));
+        let consumer = |r: &Record| usize::from(matches!(r.key.glyph, Glyph::Terminal { .. }));
+        let mixed =
+            records.iter().any(|r| consumer(r) == 1) && records.iter().any(|r| consumer(r) == 0);
+        let shares = if mixed { 2 } else { 1 };
+        let mut bytes = [0; 2];
+        let mut glyphs = [0; 2];
+        records.retain(|r| {
+            let i = consumer(r);
+            if glyphs[i] >= PRELOAD_GLYPHS / shares
+                || r.bitmap.pixels.len() > PRELOAD_BYTES / shares - bytes[i]
+            {
+                return false;
+            }
+            glyphs[i] += 1;
+            bytes[i] += r.bitmap.pixels.len();
+            true
+        });
+        Ok(WarmSet {
+            records,
+            read_time: start.elapsed(),
+        })
+    }
+
+    fn save(&self, live: Vec<Arc<Record>>) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let mut unique = HashMap::new();
+        for record in self.records()? {
+            let count = record.count.load(Ordering::Relaxed);
+            unique.insert(record.key.clone(), (record, count));
+        }
+        let mut sampled = Vec::with_capacity(live.len());
+        for record in live {
+            let count = record.count.load(Ordering::Relaxed);
+            let delta = count.saturating_sub(record.saved.load(Ordering::Relaxed));
+            let merged = unique
+                .get(&record.key)
+                .map_or(count, |(_, disk)| disk.saturating_add(delta).max(count));
+            sampled.push((record.clone(), count));
+            unique.insert(record.key.clone(), (record, merged));
+        }
+        let mut ranked: Vec<_> = unique.into_values().collect();
+        ranked.sort_by(|(a, na), (b, nb)| nb.cmp(na).then_with(|| a.key.cmp(&b.key)));
+        let mut counts = HashMap::new();
+        let mut sizes = [0; 2];
+        let mut totals = [0; 2];
+        let temp = self.path.join(TEMP);
+        let mut file = private::create_cache_file(&temp)?;
+        let result = (|| {
+            for (r, uses) in ranked {
+                let client = usize::from(matches!(r.key.glyph, Glyph::Terminal { .. }));
+                let count = counts.entry((r.key.strike, client)).or_insert(0);
+                if *count >= PER_STRIKE
+                    || totals[client] >= PER_CONSUMER
+                    || r.bitmap.pixels.len() + 36 > PACK_BYTES / 2 - sizes[client]
+                {
+                    continue;
+                }
+                let payload = encode(&r, uses)?;
+                let len = payload.len() + 36;
+                if len > PACK_BYTES / 2 - sizes[client] {
+                    continue;
+                }
+                file.write_all(&(payload.len() as u32).to_le_bytes())?;
+                file.write_all(&face_hash(&payload))?;
+                file.write_all(&payload)?;
+                sizes[client] += len;
+                totals[client] += 1;
+                *count += 1;
+            }
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, self.path.join(PACK))
+        })();
+        if result.is_err() {
+            fs::remove_file(temp)?;
+        } else {
+            for (record, count) in sampled {
+                record.saved.store(count, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+}
+
+pub struct WarmSet {
+    records: Vec<Arc<Record>>,
+    pub read_time: Duration,
+}
+pub struct PreloadReport {
+    pub loaded: usize,
+    pub full: usize,
+    pub read_time: Duration,
+    pub upload_time: Duration,
+}
+
+impl WarmSet {
+    /// Queue validated images before the first begin_frame.
+    pub fn upload(
+        self,
+        device: &wgpu::Device,
+        cache: &mut GlyphCache,
+    ) -> Result<PreloadReport, CacheError> {
+        cache.check(device)?;
+        let start = Instant::now();
+        let (mut loaded, mut full) = (0, 0);
+        for r in self.records {
+            let r = Arc::try_unwrap(r)
+                .ok()
+                .expect("warm set owns the decoded record");
+            match cache.upload((*r.key).clone(), r.bitmap, r.count.into_inner()) {
+                Ok(_) => loaded += 1,
+                Err(CacheError::Full) => full += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(PreloadReport {
+            loaded,
+            full,
+            read_time: self.read_time,
+            upload_time: start.elapsed(),
+        })
+    }
+}
+
+/// Weak references let the worker sample hits without an I/O lock in the
+/// drawing path. Evicted bitmaps are freed as soon as an ongoing save ends.
+pub(crate) struct Writer {
+    entries: Arc<Mutex<Vec<Weak<Record>>>>,
+    stop: mpsc::Sender<()>,
+    worker: thread::JoinHandle<io::Result<()>>,
+}
+impl Writer {
+    fn start(store: DiskStore, period: Duration) -> io::Result<Self> {
+        let entries = Arc::new(Mutex::new(Vec::<Weak<Record>>::new()));
+        let reader = entries.clone();
+        let (stop, rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("xiu glyph persistence".into())
+            .spawn(move || {
+                loop {
+                    let ending = !matches!(
+                        rx.recv_timeout(period),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    let snapshot = reader
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .collect();
+                    let result = store.save(snapshot);
+                    if ending {
+                        return result;
+                    }
+                    if let Err(error) = result {
+                        log::warn!("glyph cache checkpoint failed: {error}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            entries,
+            stop,
+            worker,
+        })
+    }
+    pub(crate) fn track(&self, record: &Arc<Record>) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.len() >= 8192 {
+            entries.retain(|r| r.strong_count() != 0);
+        }
+        entries.push(Arc::downgrade(record));
+    }
+    fn finish(self) -> io::Result<()> {
+        let _ = self.stop.send(());
+        self.worker
+            .join()
+            .map_err(|_| io::Error::other("glyph cache worker panicked"))?
+    }
+}
+
+impl GlyphCache {
+    /// Start periodic checkpoints. Drop saves and joins, or use finish_persistence
+    /// on graceful shutdown to observe the final write result.
+    pub fn enable_persistence(&mut self, store: DiskStore) -> io::Result<()> {
+        self.finish_persistence()?;
+        let writer = Writer::start(store, SAVE_PERIOD)?;
+        for r in self.residents() {
+            writer.track(r);
+        }
+        self.writer = Some(writer);
+        Ok(())
+    }
+    pub fn finish_persistence(&mut self) -> io::Result<()> {
+        self.writer.take().map_or(Ok(()), Writer::finish)
+    }
+}
+impl Drop for GlyphCache {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish_persistence() {
+            log::warn!("final glyph cache save failed: {error}");
+        }
+    }
+}

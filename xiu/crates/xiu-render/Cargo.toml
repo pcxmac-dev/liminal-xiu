@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+xiu-glyphs = { path = "../xiu-glyphs" }
+
 [dependencies]
 xiu-core.workspace = true
 # what is drawn behind the text: the scheme chosen, run by its host (0.22.5)

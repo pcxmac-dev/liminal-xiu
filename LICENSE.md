@@ -5,7 +5,7 @@
 Everything in this repository is Liminal's own code, released under the **BSD Zero Clause License (0BSD)**: the Python
 login app (`src/liminal_login`) and the Rust workspace of Xiu (`xiu/`: xiu-core, xiu-scheme, xiu-render, xiu-app, and
 since 0.23.0 xiu-pty and xiu-pty-host, the program `liminal-xiu-pty`; since 0.23.1 xiu-term, the emulator; since 0.23.2
-xiu-stream, the stream between a window and its pty host). The
+xiu-stream, the stream between a window and its pty host, and xiu-glyphs, the shared glyph cache). The
 full text is in [LICENSE](LICENSE). You may use, copy, modify and distribute it for any purpose, with or without a fee,
 and nothing is asked of you in return: no notice to keep, no credit to give, no conditions. It comes with no warranty.
 (Until 2026-12-03 the Rust workspace said `license = "MIT"`; it now says `0BSD`.)
@@ -85,6 +85,13 @@ and unicode-width 0.2.3, are xiu-term's own. Neither is in a build, a wheel or t
 `OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
 outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
 asked first and would carry its MIT notice.
+
+T32B adds **xiu-glyphs** (0BSD). Its nine new third-party lock entries are **sha2** 0.10.9,
+**block-buffer** 0.10.4, **cpufeatures** 0.2.17, **crypto-common** 0.1.7, **digest** 0.10.7,
+**typenum** 1.20.1 and **serde_json** 1.0.157 (each MIT OR Apache-2.0, MIT chosen), plus
+**generic-array** 0.14.7 and **zmij** 1.0.23 (MIT). Existing dependencies provide etagere,
+wgpu, serde, log, libc and windows-sys under their MIT option. Powerline fallbacks are original
+0BSD drawings. The font path uses fonts installed on the host.
 
 The lock file holds 318 `[[package]]` entries (counted 2026-12-07 at 0.23.2: 317 at 0.23.1, four more than at 0.23.0
 with xiu-term and vte and the tests' vt100 and itoa, then xiu-stream): 9 are ours (xiu-core, xiu-scheme, xiu-render,

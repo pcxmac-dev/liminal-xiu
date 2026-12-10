@@ -231,6 +231,59 @@ pub fn snapshot(
         chrome,
     );
 
+    let rgba = read_pixels(&device, &queue, &texture, width, height, backend)?;
+    let bench = bench.map(|(b, mut next_view)| {
+        let (mut frame_times, mut paint_times, mut prepared) = (Vec::new(), Vec::new(), 0);
+        let grid = painter.grid((width, height));
+        let gap = Duration::from_secs_f64(1.0 / b.hz.max(1.0));
+        let (start, cpu_start) = (Instant::now(), (b.cpu)());
+        while start.elapsed().as_secs_f64() < b.seconds {
+            let due = start + gap * frame_times.len() as u32;
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            let began = Instant::now();
+            let t = time + (began - start).as_secs_f64();
+            let view = next_view(frame_times.len(), grid);
+            if painter.paint(
+                &device,
+                &queue,
+                &target,
+                (width, height),
+                &view,
+                animated.then_some(t),
+                chrome,
+            ) {
+                prepared += 1;
+            }
+            paint_times.push(began.elapsed());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            frame_times.push(began.elapsed());
+        }
+        let wall = start.elapsed();
+        let cpu = (b.cpu)()
+            .zip(cpu_start)
+            .map(|(end, begin)| end.saturating_sub(begin));
+        BenchReport::new(&frame_times, &paint_times, prepared, wall, cpu)
+    });
+    Ok(Picture {
+        width,
+        height,
+        rgba,
+        backend,
+        adapter: info.name,
+        bench,
+    })
+}
+
+fn read_pixels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    backend: RenderBackend,
+) -> Result<Vec<u8>, StartError> {
     let padded = padded_row(width);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("liminal-xiu snapshot pixels"),
@@ -243,7 +296,7 @@ pub fn snapshot(
     });
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
-            texture: &texture,
+            texture,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
@@ -289,48 +342,7 @@ pub fn snapshot(
         unpad(&view, width, height)
     };
     buffer.unmap();
-    let bench = bench.map(|(b, mut next_view)| {
-        let (mut frame_times, mut paint_times, mut prepared) = (Vec::new(), Vec::new(), 0);
-        let grid = painter.grid((width, height));
-        let gap = Duration::from_secs_f64(1.0 / b.hz.max(1.0));
-        let (start, cpu_start) = (Instant::now(), (b.cpu)());
-        while start.elapsed().as_secs_f64() < b.seconds {
-            let due = start + gap * frame_times.len() as u32;
-            if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
-            let began = Instant::now();
-            let t = time + (began - start).as_secs_f64();
-            let view = next_view(frame_times.len(), grid);
-            if painter.paint(
-                &device,
-                &queue,
-                &target,
-                (width, height),
-                &view,
-                animated.then_some(t),
-                chrome,
-            ) {
-                prepared += 1;
-            }
-            paint_times.push(began.elapsed());
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            frame_times.push(began.elapsed());
-        }
-        let wall = start.elapsed();
-        let cpu = (b.cpu)()
-            .zip(cpu_start)
-            .map(|(end, begin)| end.saturating_sub(begin));
-        BenchReport::new(&frame_times, &paint_times, prepared, wall, cpu)
-    });
-    Ok(Picture {
-        width,
-        height,
-        rgba,
-        backend,
-        adapter: info.name,
-        bench,
-    })
+    Ok(rgba)
 }
 
 /// An adapter and a device of one backend, without a surface.
@@ -397,3 +409,6 @@ mod tests {
         assert_eq!(unpad(&data, 2, 2), (1..=16).collect::<Vec<u8>>());
     }
 }
+
+#[cfg(test)]
+mod cached_glyphs;
