@@ -9,6 +9,9 @@ pub mod disk;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Revision of the page rasterizer used by Xiu’s display-list drawer.
+pub const PAGE_RASTER_VERSION: u32 = 1;
+
 /// SHA-256 of the complete font file, including all faces of a collection.
 pub fn face_hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -34,7 +37,12 @@ pub struct Strike {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum Glyph {
     Font(u32),
-    Terminal { grapheme: Box<str>, cell: [u16; 2] },
+    Terminal {
+        grapheme: Box<str>,
+        cell: [u16; 2],
+        /// Digest of the resolved faces (file hashes and collection indices) or fallback source.
+        source: [u8; 32],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -77,7 +85,7 @@ impl GlyphKey {
             && f32::from_bits(self.oblique_degrees_bits).is_finite()
             && self.variations.len() <= 64
             && match (&self.glyph, self.strike.raster_version) {
-                (Glyph::Terminal { grapheme, cell }, RasterVersion::Terminal(_)) => {
+                (Glyph::Terminal { grapheme, cell, .. }, RasterVersion::Terminal(_)) => {
                     grapheme.len() <= 256 && !cell.contains(&0)
                 }
                 (Glyph::Font(_), RasterVersion::Page(_)) => true,

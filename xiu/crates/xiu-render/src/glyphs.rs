@@ -1,5 +1,4 @@
-//! Where the shell's glyphs come from. Every cell of the grid is drawn as one of glyphon's custom
-//! glyphs: a box the size of the cell (two cells for a wide character) in which a
+//! Where the shell's glyphs come from. Every cell of the grid is drawn as a box the size of the cell (two cells for a wide character) in which a
 //! [`GlyphSource`] draws the grapheme, centred across and on the line's baseline. So each
 //! character lands exactly on the grid whatever font it came from, CJK and Latin alike, and the
 //! cursor's column is always where the character is drawn.
@@ -12,13 +11,13 @@
 //! the fallback is the browser's own fonts on a 2D canvas (`canvas.rs`), which also draws
 //! everything when no font was served.
 
-use std::collections::HashMap;
+use xiu_glyphs::{Bitmap, Glyph, GlyphKey, Kind, RasterVersion, Strike, face_hash};
 
 use xiu_core::grid::CellSize;
 
 /// Version of terminal bitmaps in the shared glyph cache. Bump for changes to
 /// font selection, rasterization, placement or procedural symbols.
-pub const TERMINAL_RASTER_VERSION: u32 = 1;
+pub const TERMINAL_RASTER_VERSION: u32 = 2;
 
 /// What draws one grapheme into a cell's box.
 pub trait GlyphSource {
@@ -29,6 +28,31 @@ pub trait GlyphSource {
     /// Draws `grapheme` into a box of `width` x `height` pixels: one coverage byte per pixel,
     /// row by row (`width * height` bytes; what is not drawn is 0).
     fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8>;
+    /// The current terminal sources provide masks. An RGBA source overrides this
+    /// and draw_bitmap together, so lookup also selects the right atlas on a hit.
+    fn kind(&self, _grapheme: &str) -> Kind {
+        Kind::Mask
+    }
+
+    fn draw_bitmap(&mut self, grapheme: &str, width: u16, height: u16) -> Bitmap {
+        let data = self.rasterize(grapheme, width, height);
+        Bitmap {
+            width,
+            height,
+            left: 0,
+            top: 0,
+            pixels: fit_coverage(data, width, height).into(),
+        }
+    }
+
+    /// Stable identity of the grid, including the collection face index.
+    fn grid_face(&self) -> ([u8; 32], u32) {
+        (face_hash(std::any::type_name::<Self>().as_bytes()), 0)
+    }
+    /// Identity of the sources selected for this grapheme at the current scale.
+    fn source(&mut self, _grapheme: &str) -> [u8; 32] {
+        self.grid_face().0
+    }
     /// The fonts it draws with, for the log.
     fn describe(&self) -> String;
 }
@@ -39,6 +63,8 @@ pub trait FontSource {
     fn cell(&self) -> CellSize;
     /// Sets the monitor's scale factor.
     fn set_scale(&mut self, scale: f64);
+    fn grid_face(&self) -> ([u8; 32], u32);
+    fn source(&mut self, grapheme: &str) -> Option<[u8; 32]>;
     /// The grid font's baseline from the top of a cell, in pixels: every glyph sits on it.
     fn baseline(&self) -> i32;
     /// `grapheme` drawn into a box of `width` x `height` pixels, or None when no font it holds
@@ -59,12 +85,18 @@ pub trait Fallback: GlyphSource {
 pub struct Layered<F, B> {
     font: Option<F>,
     fallback: B,
+    /// Bounded memo of shaping decisions. Warm validation and frame preparation use the same decision.
+    resolved: std::collections::HashMap<Box<str>, [u8; 32]>,
 }
 
 impl<F: FontSource, B: Fallback> Layered<F, B> {
     pub fn new(font: Option<F>, mut fallback: B) -> Self {
         fallback.set_baseline(font.as_ref().map(FontSource::baseline));
-        Layered { font, fallback }
+        Layered {
+            font,
+            fallback,
+            resolved: Default::default(),
+        }
     }
 
     /// Whether the grid's font is there (or only the fallback).
@@ -78,11 +110,34 @@ impl<F: FontSource, B: Fallback> Layered<F, B> {
     }
 
     pub fn font_mut(&mut self) -> Option<&mut F> {
+        self.resolved.clear();
         self.font.as_mut()
     }
 }
 
 impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
+    fn grid_face(&self) -> ([u8; 32], u32) {
+        self.font
+            .as_ref()
+            .map_or_else(|| self.fallback.grid_face(), FontSource::grid_face)
+    }
+    fn source(&mut self, grapheme: &str) -> [u8; 32] {
+        if let Some(source) = self.resolved.get(grapheme) {
+            return *source;
+        }
+        let source = self
+            .font
+            .as_mut()
+            .and_then(|f| f.source(grapheme))
+            .unwrap_or_else(|| self.fallback.source(grapheme));
+        if grapheme.len() <= 256 {
+            if self.resolved.len() == 1024 {
+                self.resolved.clear();
+            }
+            self.resolved.insert(grapheme.into(), source);
+        }
+        source
+    }
     fn cell(&self) -> CellSize {
         match &self.font {
             Some(font) => font.cell(),
@@ -91,6 +146,7 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
     }
 
     fn set_scale(&mut self, scale: f64) {
+        self.resolved.clear();
         if let Some(font) = &mut self.font {
             font.set_scale(scale);
         }
@@ -191,62 +247,63 @@ pub fn is_notdef(coverage: &[u8], reference: &[u8]) -> bool {
 /// The code point drawn for the .notdef reference: unassigned in Unicode (and so in every font).
 pub const NOTDEF_PROBE: &str = "\u{0378}";
 
-/// The id of the solid box (the cursor, an underline): every pixel covered.
-pub const SOLID: u16 = 0;
-
-/// Each grapheme drawn so far by its custom-glyph id (glyphon's ids are 16 bits). Id 0 is the
-/// solid box; when every id is taken a grapheme not seen before is drawn as U+FFFD.
-#[derive(Debug)]
-pub struct GlyphIds {
-    texts: Vec<String>,
-    ids: HashMap<String, u16>,
-}
-
-/// The replacement character, given its id first so it is there when the ids run out.
-pub const REPLACEMENT: &str = "\u{FFFD}";
-
-impl Default for GlyphIds {
-    fn default() -> Self {
-        let mut ids = GlyphIds {
-            texts: vec![String::new()],
-            ids: HashMap::new(),
-        };
-        ids.id(REPLACEMENT);
-        ids
+pub(crate) fn strike(source: &dyn GlyphSource, scale: f64) -> Strike {
+    let (face_hash, face_index) = source.grid_face();
+    Strike {
+        raster_version: RasterVersion::Terminal(TERMINAL_RASTER_VERSION),
+        face_hash,
+        face_index,
+        pixel_size_bits: xiu_core::grid::font_px(scale).to_bits(),
+        scale_bits: scale.to_bits(),
     }
 }
 
-impl GlyphIds {
-    pub fn new() -> Self {
-        Self::default()
+pub(crate) fn terminal_key(
+    strike: Strike,
+    grapheme: &str,
+    cell: [u16; 2],
+    source: [u8; 32],
+) -> GlyphKey {
+    // Very long combining sequences still draw exactly. Keep their atlas keys bounded.
+    // An empty label denotes a digest-only key and cannot be selected for preload.
+    let (label, source) = if grapheme.len() > 256 {
+        let mut signature = [0; 64];
+        signature[..32].copy_from_slice(&source);
+        signature[32..].copy_from_slice(&face_hash(grapheme.as_bytes()));
+        ("", face_hash(&signature))
+    } else {
+        (grapheme, source)
+    };
+    GlyphKey {
+        strike,
+        glyph: Glyph::Terminal {
+            grapheme: label.into(),
+            cell,
+            source,
+        },
+        kind: Kind::Mask,
+        subpixel_x: 0,
+        subpixel_y: 0,
+        variations: Box::default(),
+        synthetic_bold: false,
+        oblique_degrees_bits: 0,
     }
+}
 
-    /// The id of `grapheme`, given one the first time it is seen.
-    pub fn id(&mut self, grapheme: &str) -> u16 {
-        if let Some(&id) = self.ids.get(grapheme) {
-            return id;
-        }
-        if self.texts.len() > usize::from(u16::MAX) {
-            return self.ids[REPLACEMENT];
-        }
-        let id = self.texts.len() as u16;
-        self.texts.push(grapheme.to_string());
-        self.ids.insert(grapheme.to_string(), id);
-        id
-    }
-
-    /// The grapheme an id was given for (the solid box's is empty).
-    pub fn text(&self, id: u16) -> Option<&str> {
-        self.texts.get(usize::from(id)).map(String::as_str)
-    }
-
-    pub fn len(&self) -> usize {
-        self.texts.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        false
-    }
+pub(crate) fn bitmap(
+    source: &mut dyn GlyphSource,
+    grapheme: &str,
+    key: &GlyphKey,
+) -> Option<Bitmap> {
+    let Glyph::Terminal {
+        cell: [width, height],
+        ..
+    } = &key.glyph
+    else {
+        return None;
+    };
+    let (width, height) = (*width, *height);
+    Some(source.draw_bitmap(grapheme, width, height))
 }
 
 /// A box with every pixel covered.
@@ -342,30 +399,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_grapheme_gets_one_id_and_the_solid_box_is_zero() {
-        let mut ids = GlyphIds::new();
-        assert_eq!(ids.text(SOLID), Some(""));
-        let a = ids.id("a");
-        let xiu = ids.id("修");
-        assert_ne!(a, xiu);
-        assert_ne!(a, SOLID);
-        assert_eq!(ids.id("修"), xiu);
-        assert_eq!(ids.text(xiu), Some("修"));
-        assert_eq!(ids.text(60000), None);
-    }
-
-    #[test]
-    fn when_the_ids_run_out_a_new_grapheme_is_the_replacement_character() {
-        let mut ids = GlyphIds::new();
-        for i in 0..70_000u32 {
-            ids.id(&i.to_string());
+    fn grapheme_keys_keep_the_text_after_65535_distinct_cells() {
+        let s = strike(&MissingBoxes::new(1.), 1.);
+        let key = |text: &str| terminal_key(s, text, [8, 16], [0; 32]);
+        for i in 0..70_000 {
+            let text = i.to_string();
+            assert!(
+                matches!(key(&text).glyph, Glyph::Terminal {grapheme, ..} if *grapheme == text)
+            );
         }
-        assert_eq!(ids.len(), usize::from(u16::MAX) + 1);
-        let late = ids.id("修");
-        assert_eq!(ids.text(late), Some(REPLACEMENT));
-        // the ones given before keep theirs
-        let five = ids.id("5");
-        assert_eq!(ids.text(five), Some("5"));
+        assert_ne!(key("修"), key("�"));
+        let long = "a".to_owned() + &"\u{301}".repeat(200);
+        assert_ne!(key(&long), key(&(long + "\u{302}")));
     }
 
     #[test]
@@ -428,6 +473,12 @@ mod tests {
     }
 
     impl FontSource for StubFont {
+        fn grid_face(&self) -> ([u8; 32], u32) {
+            ([0; 32], 0)
+        }
+        fn source(&mut self, _: &str) -> Option<[u8; 32]> {
+            Some([0; 32])
+        }
         fn cell(&self) -> CellSize {
             CellSize {
                 width: (10.0 * self.scale) as u32,

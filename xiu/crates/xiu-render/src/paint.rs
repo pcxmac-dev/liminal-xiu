@@ -4,21 +4,19 @@
 //! overlay's circle, then the window's controls: the triangle, the square and the X) in the
 //! upper-left corner over it (their own pass, first: [`crate::backdrop`], [`crate::toggle`]), then
 //! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
-//! through glyphon's atlas and pipeline.
+//! through Xiu's shared glyph cache.
 
-use glyphon::{
-    Buffer, Cache, Color, ColorMode, ContentType, CustomGlyph, FontSystem, Metrics,
-    RasterizedCustomGlyph, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
-    Viewport, fontdb,
-};
+use crate::text::Text;
+use std::collections::HashMap;
 use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
+use xiu_glyphs::{GlyphCache, GlyphKey, Placement};
 use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
 use crate::backdrop::Backdrop;
-use crate::glyphs::{GlyphIds, GlyphSource, SOLID, fit_coverage, solid};
+use crate::glyphs::{GlyphSource, bitmap, strike, terminal_key};
 use crate::toggle;
 
 /// A colour as sRGB bytes.
@@ -88,32 +86,30 @@ pub fn theme() -> Theme {
     }
 }
 
-fn colour((r, g, b): Rgb) -> Color {
-    Color::rgb(r, g, b)
+#[derive(Debug)]
+pub struct CellQuad {
+    pub grapheme: Option<Box<str>>,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: Rgb,
 }
 
 /// The boxes to draw for `view` on a grid of `cell`s inside `margins`: the cursor and the
 /// underlines first (solid boxes), then each character in its cells, the one under the cursor
 /// in the background's colour. A space draws nothing.
-pub fn lay_out(
-    view: &View,
-    cell: CellSize,
-    margins: Margins,
-    scale: f64,
-    ids: &mut GlyphIds,
-) -> Vec<CustomGlyph> {
+pub fn lay_out(view: &View, cell: CellSize, margins: Margins, scale: f64) -> Vec<CellQuad> {
     let mut drawn = Vec::new();
     let boxed = |row: usize, col: usize, cols: usize, top: u32, height: u32, rgb: Rgb| {
         let (x, y) = cell_origin(row, col, cell, margins);
-        CustomGlyph {
-            id: SOLID,
+        CellQuad {
+            grapheme: None,
             left: x as f32,
             top: (y + top) as f32,
             width: (cols as u32 * cell.width) as f32,
             height: height as f32,
-            color: Some(colour(rgb)),
-            snap_to_physical_pixel: true,
-            metadata: 0,
+            color: rgb,
         }
     };
     if let Some(c) = view.cursor {
@@ -145,22 +141,20 @@ pub fn lay_out(
                 line_colour(row.kind)
             };
             let (x, y) = cell_origin(r, col, cell, margins);
-            drawn.push(CustomGlyph {
-                id: ids.id(grapheme),
+            drawn.push(CellQuad {
+                grapheme: Some(grapheme.into()),
                 left: x as f32,
                 top: y as f32,
                 width: (width as u32 * cell.width) as f32,
                 height: cell.height as f32,
-                color: Some(colour(rgb)),
-                snap_to_physical_pixel: true,
-                metadata: 0,
+                color: rgb,
             });
         }
     }
     drawn
 }
 
-/// What the text was last prepared for (0.22.1): glyphon lays out and uploads the text only when
+/// What the text was last prepared for (0.22.1): Xiu lays out and uploads the text only when
 /// the view (its text, cursor, underlines, scroll), the surface's size or the scale changed; a
 /// frame drawn only for the animation behind it draws the text prepared before.
 #[derive(Debug, Default)]
@@ -171,18 +165,20 @@ pub struct PrepareCache {
 impl PrepareCache {
     /// Whether the text must be prepared for `view` at `size` and `scale`; remembers them.
     pub fn wants(&mut self, view: &View, size: (u32, u32), scale: f64) -> bool {
-        if let Some((v, s, k)) = &self.last
-            && v == view
-            && *s == size
-            && *k == scale
-        {
+        if self.matches(view, size, scale) {
             return false;
         }
         self.last = Some((view.clone(), size, scale));
         true
     }
 
-    /// Forgets what was prepared (a new atlas: everything is prepared again).
+    fn matches(&self, view: &View, size: (u32, u32), scale: f64) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|(v, s, k)| v == view && *s == size && *k == scale)
+    }
+
+    /// Invalidates prepared geometry.
     pub fn forget(&mut self) {
         self.last = None;
     }
@@ -208,46 +204,14 @@ impl PrepareCache {
     }
 }
 
-/// What glyphon draws with, made for one texture format.
-struct Text {
-    atlas: TextAtlas,
-    renderer: TextRenderer,
-}
-
-impl Text {
-    fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        cache: &Cache,
-        format: wgpu::TextureFormat,
-    ) -> Self {
-        // an sRGB target is written in linear light; any other as the colours are given
-        let mode = if format.is_srgb() {
-            ColorMode::Accurate
-        } else {
-            ColorMode::Web
-        };
-        let mut atlas = TextAtlas::with_color_mode(device, queue, cache, format, mode);
-        let renderer =
-            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
-        Text { atlas, renderer }
-    }
-}
-
-/// The shell's painter: its glyph source, the glyphs' ids, and glyphon's state.
+/// Terminal geometry and the placements it last referenced.
 pub struct Painter {
     glyphs: Box<dyn GlyphSource>,
-    ids: GlyphIds,
-    cache: Cache,
+    placements: HashMap<GlyphKey, Placement>,
     text: Text,
-    viewport: Viewport,
     format: wgpu::TextureFormat,
-    /// glyphon shapes no text here (every cell is a custom glyph): its font system is empty
-    fonts: FontSystem,
-    swash: SwashCache,
-    empty: Buffer,
     scale: f64,
-    drawn: Vec<CustomGlyph>,
+    drawn: Vec<CellQuad>,
     /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
     /// schemes ([`Painter::set_schemes`]).
     host: Host,
@@ -263,24 +227,18 @@ impl Painter {
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        cache: &GlyphCache,
         format: wgpu::TextureFormat,
         glyphs: Box<dyn GlyphSource>,
         scale: f64,
     ) -> Self {
-        let cache = Cache::new(device);
-        let text = Text::new(device, queue, &cache, format);
-        let viewport = Viewport::new(device, &cache);
+        let text = Text::new(device, cache, format);
         log::info!("glyphs from {}", glyphs.describe());
         Painter {
             glyphs,
-            ids: GlyphIds::new(),
+            placements: HashMap::new(),
             text,
-            viewport,
             format,
-            cache,
-            fonts: FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new()),
-            swash: SwashCache::new(),
-            empty: Buffer::new_empty(Metrics::new(1.0, 1.0)),
             scale,
             drawn: Vec::new(),
             host: Host::new(
@@ -317,14 +275,12 @@ impl Painter {
     }
 
     /// The text at a new scale: measured again, and the glyphs drawn before forgotten.
-    pub fn set_scale(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scale: f64) {
+    pub fn set_scale(&mut self, scale: f64) {
         if scale == self.scale {
             return;
         }
         self.scale = scale;
         self.glyphs.set_scale(scale);
-        // the atlas holds the glyphs at the old size: a new one is drawn at the new size
-        self.text = Text::new(device, queue, &self.cache, self.format);
         self.prepared.forget();
     }
 
@@ -351,64 +307,47 @@ impl Painter {
         self.host.select(&gpu, name)
     }
 
-    /// Lays `view` out and prepares glyphon's text for it (the atlas and the vertex buffer).
     fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        cache: &mut GlyphCache,
         size: (u32, u32),
         view: &View,
-    ) -> Result<(), glyphon::PrepareError> {
-        self.drawn = lay_out(view, self.cell(), self.margins(), self.scale, &mut self.ids);
-        self.viewport.update(
-            queue,
-            Resolution {
-                width: size.0,
-                height: size.1,
-            },
-        );
-        let area = TextArea {
-            buffer: &self.empty,
-            left: 0.0,
-            top: 0.0,
-            scale: 1.0,
-            bounds: TextBounds {
-                left: 0,
-                top: 0,
-                right: size.0 as i32,
-                bottom: size.1 as i32,
-            },
-            default_color: colour(line_colour(LineKind::Output)),
-            custom_glyphs: &self.drawn,
-        };
-        let (ids, glyphs) = (&self.ids, &mut self.glyphs);
-        let prepared = self.text.renderer.prepare_with_custom(
-            device,
-            queue,
-            &mut self.fonts,
-            &mut self.text.atlas,
-            &self.viewport,
-            [area],
-            &mut self.swash,
-            |request| {
-                let (w, h) = (request.width, request.height);
-                let data = match ids.text(request.id)? {
-                    _ if request.id == SOLID => solid(w, h),
-                    grapheme => fit_coverage(glyphs.rasterize(grapheme, w, h), w, h),
-                };
-                Some(RasterizedCustomGlyph {
-                    data,
-                    content_type: ContentType::Mask,
-                })
-            },
-        );
-        prepared?;
-        log::debug!(
-            "{} boxes prepared at {}x{}",
-            self.drawn.len(),
-            size.0,
-            size.1
-        );
+    ) -> Result<(), String> {
+        self.drawn = lay_out(view, self.cell(), self.margins(), self.scale);
+        self.placements.clear();
+        let strike = strike(self.glyphs.as_ref(), self.scale);
+        let mut bytes = Vec::new();
+        let mut skipped = 0;
+        for q in &self.drawn {
+            if q.left >= size.0 as f32 || q.top >= size.1 as f32 {
+                continue;
+            }
+            let mut placement = None;
+            if let Some(g) = q.grapheme.as_deref() {
+                let source = self.glyphs.source(g);
+                let mut key = terminal_key(strike, g, [q.width as u16, q.height as u16], source);
+                key.kind = self.glyphs.kind(g);
+                match cache.get(device, &key, &mut |k: &GlyphKey| {
+                    bitmap(self.glyphs.as_mut(), g, k)
+                }) {
+                    Ok(p) => {
+                        placement = Some(p);
+                        self.placements.insert(key, p);
+                    }
+                    Err(_) => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            self.text.instance(&mut bytes, q, size, placement);
+        }
+        self.text.upload(device, queue, &bytes);
+        if skipped > 0 {
+            return Err(format!("{skipped} glyphs could not be placed"));
+        }
         Ok(())
     }
 
@@ -422,6 +361,7 @@ impl Painter {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        glyph_cache: &mut GlyphCache,
         target: &wgpu::TextureView,
         size: (u32, u32),
         view: &View,
@@ -451,8 +391,18 @@ impl Painter {
         let shapes = toggle::symbols(chrome, self.scale, size, self.backdrop.srgb());
         self.backdrop.prepare(device, queue, &shapes);
         let mut cache = std::mem::take(&mut self.prepared);
+        // A reused instance buffer still references atlas texels. Re-pin its distinct
+        // keys before either consumer can allocate in this frame.
+        if cache.matches(view, size, self.scale)
+            && !self
+                .placements
+                .iter()
+                .all(|(key, p)| glyph_cache.lookup(device, key) == Ok(Some(*p)))
+        {
+            cache.forget();
+        }
         let changed = cache.frame(view, size, self.scale, || {
-            self.prepare(device, queue, size, view)
+            self.prepare(device, queue, glyph_cache, size, view)
         });
         self.prepared = cache;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -497,24 +447,15 @@ impl Painter {
                 })],
                 ..Default::default()
             });
-            if let Err(e) = self
-                .text
-                .renderer
-                .render(&self.text.atlas, &self.viewport, &mut pass)
-            {
-                log::warn!("the text could not be drawn: {e}");
-            }
+            self.text.draw(&mut pass);
         }
         queue.submit([encoder.finish()]);
-        if changed {
-            self.text.atlas.trim();
-        }
         log::debug!("the frame is submitted");
         changed
     }
 
     /// The boxes the last view was laid out as (for tests and logs).
-    pub fn laid_out(&self) -> &[CustomGlyph] {
+    pub fn laid_out(&self) -> &[CellQuad] {
         &self.drawn
     }
 }
@@ -538,17 +479,16 @@ mod tests {
 
     #[test]
     fn each_character_is_drawn_in_its_cells_and_a_wide_one_in_two() {
-        let mut ids = GlyphIds::new();
         let view = View {
             rows: vec![row("a 修b", LineKind::Output)],
             cursor: None,
             underlines: vec![],
         };
-        let drawn = lay_out(&view, CELL, Margins::even(5), 1.0, &mut ids);
+        let drawn = lay_out(&view, CELL, Margins::even(5), 1.0);
         // the space draws nothing: a, 修, b
         let boxes: Vec<(f32, f32, f32, f32, Option<&str>)> = drawn
             .iter()
-            .map(|g| (g.left, g.top, g.width, g.height, ids.text(g.id)))
+            .map(|g| (g.left, g.top, g.width, g.height, g.grapheme.as_deref()))
             .collect();
         assert_eq!(
             boxes,
@@ -558,12 +498,10 @@ mod tests {
                 (45.0, 5.0, 10.0, 20.0, Some("b")),
             ]
         );
-        assert!(drawn.iter().all(|g| g.snap_to_physical_pixel));
     }
 
     #[test]
     fn the_cursor_is_a_box_under_its_character_drawn_in_the_background_colour() {
-        let mut ids = GlyphIds::new();
         let view = View {
             rows: vec![row("x", LineKind::Banner), row("λ 修", LineKind::Input)],
             cursor: Some(Cursor {
@@ -573,21 +511,26 @@ mod tests {
             }),
             underlines: vec![],
         };
-        let drawn = lay_out(&view, CELL, Margins::even(0), 1.0, &mut ids);
+        let drawn = lay_out(&view, CELL, Margins::even(0), 1.0);
         // the cursor's box comes first, so the character is drawn over it
-        assert_eq!(drawn[0].id, SOLID);
+        assert_eq!(drawn[0].grapheme, None);
         assert_eq!((drawn[0].left, drawn[0].top), (20.0, 20.0));
         assert_eq!((drawn[0].width, drawn[0].height), (20.0, 20.0));
-        assert_eq!(drawn[0].color, Some(colour(CURSOR)));
-        let xiu = drawn.iter().find(|g| ids.text(g.id) == Some("修")).unwrap();
-        assert_eq!(xiu.color, Some(colour(BACKGROUND)));
-        let banner = drawn.iter().find(|g| ids.text(g.id) == Some("x")).unwrap();
-        assert_eq!(banner.color, Some(colour(line_colour(LineKind::Banner))));
+        assert_eq!(drawn[0].color, CURSOR);
+        let xiu = drawn
+            .iter()
+            .find(|g| g.grapheme.as_deref() == Some("修"))
+            .unwrap();
+        assert_eq!(xiu.color, BACKGROUND);
+        let banner = drawn
+            .iter()
+            .find(|g| g.grapheme.as_deref() == Some("x"))
+            .unwrap();
+        assert_eq!(banner.color, line_colour(LineKind::Banner));
     }
 
     #[test]
     fn an_underline_is_a_thin_box_at_the_bottom_of_its_cells() {
-        let mut ids = GlyphIds::new();
         let view = View {
             rows: vec![row("λ し", LineKind::Input)],
             cursor: None,
@@ -597,8 +540,8 @@ mod tests {
                 width: 2,
             }],
         };
-        let drawn = lay_out(&view, CELL, Margins::even(0), 2.0, &mut ids);
-        assert_eq!(drawn[0].id, SOLID);
+        let drawn = lay_out(&view, CELL, Margins::even(0), 2.0);
+        assert_eq!(drawn[0].grapheme, None);
         assert_eq!((drawn[0].left, drawn[0].top), (20.0, 18.0));
         assert_eq!((drawn[0].width, drawn[0].height), (20.0, 2.0));
     }

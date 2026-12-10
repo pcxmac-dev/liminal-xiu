@@ -7,18 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-xiu-glyphs = { path = "../xiu-glyphs" }
-
 [dependencies]
 xiu-core.workspace = true
 # what is drawn behind the text: the scheme chosen, run by its host (0.22.5)
 xiu-scheme.workspace = true
 log.workspace = true
 wgpu.workspace = true
-glyphon.workspace = true
+cosmic-text.workspace = true
+xiu-glyphs = { path = "../xiu-glyphs" }
 
-# natively: Vulkan, with OpenGL as the fallback; the glyphs from the system's fonts (cosmic-text, through glyphon)
+# natively: Vulkan, with OpenGL as the fallback; the glyphs from the system's fonts (cosmic-text and swash)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 wgpu = { workspace = true, features = ["vulkan", "gles"] }
 pollster.workspace = true

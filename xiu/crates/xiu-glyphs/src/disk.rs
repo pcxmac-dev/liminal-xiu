@@ -30,7 +30,7 @@ use windows as private;
 #[cfg(test)]
 mod tests;
 
-const PACK_VERSION: u32 = 2;
+const PACK_VERSION: u32 = 3;
 const EXPIRE_AFTER: u8 = 4;
 const PACK: &str = "warm.pack";
 const TEMP: &str = "warm.tmp";
@@ -247,7 +247,7 @@ impl DiskStore {
             .into_iter()
             .map(|g| (g.record.key.clone(), g))
             .collect();
-        let mut active = [false; 2];
+        let mut active = std::collections::HashSet::new();
         let sampled: Vec<_> = live
             .into_iter()
             .filter_map(|record| {
@@ -255,16 +255,16 @@ impl DiskStore {
                 if delta == 0 {
                     return None;
                 }
-                active[consumer(&record.key)] = true;
+                active.insert(record.key.strike);
                 Some((record, delta))
             })
             .collect();
         if sampled.is_empty() {
             return Ok(());
         }
-        // Only tick the clock for a consumer that actually drew glyphs.
+        // Only a checkpoint with uses of this exact strike advances its clock.
         for g in unique.values_mut() {
-            if active[consumer(&g.record.key)] {
+            if active.contains(&g.record.key.strike) {
                 g.idle += 1;
             }
         }
@@ -280,7 +280,7 @@ impl DiskStore {
             g.count = g.count.saturating_add(*delta);
         }
         unique.retain(|_, g| {
-            if g.idle != 0 && active[consumer(&g.record.key)] {
+            if g.idle != 0 && active.contains(&g.record.key.strike) {
                 g.count = g.count.div_ceil(2);
             }
             g.idle < EXPIRE_AFTER
@@ -293,18 +293,28 @@ impl DiskStore {
                 &b.record.key,
             ))
         });
-        // Give each active strike a first choice before filling the rest by rank.
-        let mut represented = std::collections::HashSet::new();
-        let (first, rest): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|g| {
-            g.idle == 0 && represented.insert((consumer(&g.record.key), g.record.key.strike))
-        });
+        // Interleave each strike's ranked list. A second window's prompt keeps
+        // its share even if the writer's own strike has much higher counts.
+        // At equal rank admit current uses first; all pack caps still apply.
+        let mut ranks = HashMap::new();
+        let mut rounds: Vec<_> = ranked
+            .into_iter()
+            .map(|g| {
+                let strike = g.record.key.strike;
+                let next = ranks.entry(strike).or_insert(0usize);
+                let priority = (*next, !active.contains(&strike));
+                *next += 1;
+                (priority, g)
+            })
+            .collect();
+        rounds.sort_by_key(|(priority, _)| *priority);
         let mut counts = HashMap::new();
         let mut sizes = [0; 2];
         let mut totals = [0; 2];
         let temp = self.path.join(TEMP);
         let mut file = private::create_cache_file(&temp)?;
         let result = (|| {
-            for glyph in first.into_iter().chain(rest) {
+            for (_, glyph) in rounds {
                 let r = &glyph.record;
                 let client = consumer(&r.key);
                 let count = counts.entry((r.key.strike, client)).or_insert(0);
@@ -353,6 +363,11 @@ pub struct PreloadReport {
 }
 
 impl WarmSet {
+    /// Discard entries whose resolved fallback changed since the last launch.
+    pub fn retain(&mut self, mut valid: impl FnMut(&GlyphKey) -> bool) {
+        self.records.retain(|r| valid(&r.record.key));
+    }
+
     /// Queue validated images before the first begin_frame.
     pub fn upload(
         self,

@@ -315,6 +315,12 @@ impl GlyphCache {
         if let Some(found) = self.lookup(device, key)? {
             return Ok(found);
         }
+        if let Glyph::Terminal { cell: [w, h], .. } = key.glyph {
+            let region = &self.atlas(key.kind).regions.terminal;
+            if w > region.width || h > region.height {
+                return Err(CacheError::Full);
+            }
+        }
         let bitmap = rasterizer.rasterize(key).ok_or(CacheError::NoImage)?;
         self.upload(key.clone(), bitmap, 0)
     }
@@ -409,6 +415,7 @@ mod tests {
                 ..key(1).strike
             },
             glyph: Glyph::Terminal {
+                source: [0; 32],
                 grapheme: "$".into(),
                 cell: [16, 8],
             },

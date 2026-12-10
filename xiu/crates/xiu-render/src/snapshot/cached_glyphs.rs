@@ -137,6 +137,7 @@ fn cached_quads_survive_eviction_and_warm_start() {
             scale_bits: 1f64.to_bits(),
         },
         glyph: Glyph::Terminal {
+            source: [0; 32],
             grapheme: "$".into(),
             cell: [16, 8],
         },
@@ -149,7 +150,7 @@ fn cached_quads_survive_eviction_and_warm_start() {
     };
     let page = GlyphKey {
         strike: Strike {
-            raster_version: RasterVersion::Page(1),
+            raster_version: RasterVersion::Page(xiu_glyphs::PAGE_RASTER_VERSION),
             ..terminal.strike
         },
         glyph: Glyph::Font(1),
@@ -247,13 +248,14 @@ fn measure_full_preload(
     };
     let terminal = key.strike;
     let page = Strike {
-        raster_version: RasterVersion::Page(1),
+        raster_version: RasterVersion::Page(xiu_glyphs::PAGE_RASTER_VERSION),
         ..terminal
     };
     for id in 0..64 {
         key.strike = terminal;
         key.kind = Kind::Mask;
         key.glyph = Glyph::Terminal {
+            source: [0; 32],
             grapheme: char::from_u32(32 + id).unwrap().to_string().into(),
             cell: [32, 32],
         };
@@ -281,4 +283,209 @@ fn measure_full_preload(
         report.upload_time,
         start.elapsed()
     );
+}
+
+#[test]
+fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
+    use crate::glyphs::{GlyphSource, MissingBoxes, strike};
+    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use xiu_core::{
+        controls::Host,
+        grid::CellSize,
+        shell::{LineKind, ViewRow},
+    };
+
+    struct Counted {
+        boxes: MissingBoxes,
+        calls: Rc<Cell<usize>>,
+    }
+    impl GlyphSource for Counted {
+        fn cell(&self) -> CellSize {
+            self.boxes.cell()
+        }
+        fn set_scale(&mut self, scale: f64) {
+            self.boxes.set_scale(scale);
+        }
+        fn rasterize(&mut self, g: &str, w: u16, h: u16) -> Vec<u8> {
+            self.calls.set(self.calls.get() + 1);
+            self.boxes.rasterize(g, w, h)
+        }
+        fn kind(&self, g: &str) -> Kind {
+            if g == "$" { Kind::Colour } else { Kind::Mask }
+        }
+        fn draw_bitmap(&mut self, g: &str, w: u16, h: u16) -> Bitmap {
+            let mask = self.rasterize(g, w, h);
+            let pixels = if self.kind(g) == Kind::Colour {
+                mask.into_iter().flat_map(|a| [32, 128, 192, a]).collect()
+            } else {
+                mask
+            };
+            Bitmap {
+                width: w,
+                height: h,
+                left: 0,
+                top: 0,
+                pixels: pixels.into(),
+            }
+        }
+        fn describe(&self) -> String {
+            "counting procedural prompt".into()
+        }
+    }
+    let Some((backend, (_, device, queue))) = [RenderBackend::Vulkan, RenderBackend::Gl]
+        .into_iter()
+        .find_map(|b| match device_for(b) {
+            Ok(gpu) => Some((b, gpu)),
+            Err(e) if e.starts_with("no adapter:") => None,
+            Err(e) => panic!("{b}: {e}"),
+        })
+    else {
+        eprintln!("Skipping prompt snapshot: no adapter");
+        return;
+    };
+    let device = Arc::new(device);
+    let calls = Rc::new(Cell::new(0));
+    let source = || {
+        Box::new(Counted {
+            boxes: MissingBoxes::new(1.),
+            calls: calls.clone(),
+        })
+    };
+    let prompt_strike = strike(source().as_ref(), 1.);
+    let base = std::env::temp_dir().join(format!(
+        "xiu-prompt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let (w, h) = (224, 128);
+    let texture = |format| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    };
+    let target = texture(FORMAT);
+    let target_view = target.create_view(&Default::default());
+    let view = View {
+        rows: vec![ViewRow {
+            text: "$\u{e0b0}".into(),
+            kind: LineKind::Input,
+        }],
+        cursor: None,
+        underlines: Vec::new(),
+    };
+    let frame = |p: &mut Painter, c: &mut GlyphCache| {
+        c.begin_frame();
+        p.paint(
+            &device,
+            &queue,
+            c,
+            &target_view,
+            (w, h),
+            &view,
+            None,
+            Chrome::at_start(true, Host::Native),
+        )
+    };
+    let cache = || GlyphCache::new(&device, &queue, 5 * 128 * 128).unwrap();
+    let mut cold = cache();
+    cold.enable_persistence(DiskStore::open(&base).unwrap())
+        .unwrap();
+    let mut painter = Painter::new(&device, &queue, &cold, FORMAT, source(), 1.);
+    assert!(frame(&mut painter, &mut cold));
+    let pixels = read_pixels(&device, &queue, &target, w, h, backend).unwrap();
+    assert!(pixels.as_chunks::<4>().0.contains(&[236, 236, 236, 255]));
+    assert!(pixels.as_chunks::<4>().0.contains(&[32, 128, 192, 255]));
+    assert_eq!(calls.get(), 2);
+    cold.finish_persistence().unwrap();
+    drop(painter);
+    drop(cold);
+
+    let dir = base.clone();
+    let preload = crate::persistence::Preload::read(prompt_strike, move || DiskStore::open(&dir));
+    let mut warm = cache();
+    let mut warm_source = source();
+    preload.finish(&device, &mut warm, warm_source.as_mut());
+    let mut painter = Painter::new(&device, &queue, &warm, FORMAT, warm_source, 1.);
+    assert!(frame(&mut painter, &mut warm));
+    assert_eq!(calls.get(), 2, "warm first frame must not rasterize");
+    let mut page = GlyphKey {
+        strike: Strike {
+            raster_version: RasterVersion::Page(PAGE_RASTER_VERSION),
+            ..prompt_strike
+        },
+        glyph: Glyph::Font(0),
+        kind: Kind::Mask,
+        subpixel_x: 0,
+        subpixel_y: 0,
+        synthetic_bold: false,
+        variations: Box::default(),
+        oblique_degrees_bits: 0,
+    };
+    for id in 0..100 {
+        warm.begin_frame();
+        page.glyph = Glyph::Font(id);
+        warm.get(&device, &page, &mut |_: &GlyphKey| {
+            Some(Bitmap {
+                width: 128,
+                height: 64,
+                left: 0,
+                top: 0,
+                pixels: vec![0; 128 * 64].into(),
+            })
+        })
+        .unwrap();
+    }
+    assert!(!frame(&mut painter, &mut warm));
+    assert_eq!(
+        read_pixels(&device, &queue, &target, w, h, backend).unwrap(),
+        pixels
+    );
+    painter.set_scale(1.5);
+    assert!(frame(&mut painter, &mut warm));
+    assert_eq!(calls.get(), 4);
+    painter.set_scale(1.);
+    assert!(frame(&mut painter, &mut warm));
+    assert_eq!(calls.get(), 4, "the original strike survived the zoom");
+    assert_eq!(
+        read_pixels(&device, &queue, &target, w, h, backend).unwrap(),
+        pixels
+    );
+    let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let target = texture(srgb);
+    let mut painter = Painter::new(&device, &queue, &warm, srgb, source(), 1.);
+    warm.begin_frame();
+    painter.paint(
+        &device,
+        &queue,
+        &mut warm,
+        &target.create_view(&Default::default()),
+        (w, h),
+        &view,
+        None,
+        Chrome::at_start(true, Host::Native),
+    );
+    let encoded = read_pixels(&device, &queue, &target, w, h, backend).unwrap();
+    for rgb in [[236, 236, 236, 255], [32, 128, 192, 255]] {
+        assert!(
+            encoded.as_chunks::<4>().0.contains(&rgb),
+            "sRGB target encoded {rgb:?}"
+        );
+    }
+    assert_eq!(calls.get(), 4);
+    warm.finish_persistence().unwrap();
+    std::fs::remove_dir_all(base).unwrap();
 }

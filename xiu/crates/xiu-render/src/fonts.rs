@@ -1,4 +1,4 @@
-//! The grid's glyphs drawn from a font file with cosmic-text (glyphon's text engine) and swash,
+//! The grid's glyphs drawn from a font file with cosmic-text and swash,
 //! the same code on both sides (0.22.7).
 //!
 //! Natively the fonts are this computer's own: the grid's font is the first monospace family the
@@ -18,8 +18,8 @@
 
 use std::collections::HashMap;
 
-use glyphon::fontdb;
-use glyphon::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
+use cosmic_text::fontdb;
+use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
 
 use crate::glyphs::FontSource;
@@ -113,6 +113,9 @@ pub struct FontGlyphs {
     fonts: FontSystem,
     swash: SwashCache,
     family: Option<String>,
+    grid: Option<fontdb::ID>,
+    grid_face: ([u8; 32], u32),
+    faces: HashMap<fontdb::ID, ([u8; 32], u32)>,
     powerline_faces: Vec<fontdb::ID>,
     font_px: f32,
     cell: CellSize,
@@ -130,6 +133,9 @@ impl FontGlyphs {
             fonts,
             swash: SwashCache::new(),
             family,
+            grid: None,
+            grid_face: (xiu_glyphs::face_hash(b"no grid face"), 0),
+            faces: HashMap::new(),
             powerline_faces: Vec::new(),
             font_px: font_px(scale),
             cell: CellSize {
@@ -141,51 +147,38 @@ impl FontGlyphs {
             colr: HashMap::new(),
         };
         glyphs.set_scale(scale);
-        let db = glyphs.fonts.db();
-        let query = |family| {
-            db.query(&fontdb::Query {
-                families: &[family],
-                ..Default::default()
-            })
-        };
-        let grid = query(
-            glyphs
-                .family
-                .as_deref()
-                .map_or(Family::Monospace, Family::Name),
-        );
-        let names: std::collections::BTreeSet<_> = db
+        if let Some(id) = glyphs.grid {
+            glyphs.grid_face = glyphs.face(id);
+            glyphs.powerline_faces.push(id);
+        }
+        let mut mono: Vec<_> = glyphs
+            .fonts
+            .db()
             .faces()
-            .flat_map(|f| &f.families)
-            .map(|(name, _)| name)
-            .filter(|name| {
-                let name = name.to_ascii_lowercase();
-                name.contains("mono")
-                    && !name.contains("propo")
-                    && (name.contains("nerd font")
-                        || name.contains("powerline")
-                        || name.ends_with(" nf")
-                        || name.ends_with(" pl")
-                        || name.ends_with(" nfm"))
+            .filter(|f| {
+                f.monospaced
+                    && f.families.iter().any(|(name, _)| {
+                        let name = name.to_ascii_lowercase();
+                        !name.contains("propo")
+                            && (name.contains("nerd font")
+                                || name.contains("powerline")
+                                || name.ends_with(" nf")
+                                || name.ends_with(" pl")
+                                || name.ends_with(" nfm"))
+                    })
+            })
+            .map(|f| {
+                (
+                    f.style != fontdb::Style::Normal,
+                    f.weight.0.abs_diff(400),
+                    f.post_script_name.clone(),
+                    f.id,
+                )
             })
             .collect();
-        let mono: Vec<_> = names
-            .into_iter()
-            .filter_map(|name| query(Family::Name(name)))
-            .collect();
-        // Generic monospace may be resolved by cosmic-text's own fallback.
-        let grid = grid.or_else(|| {
-            glyphs
-                .shaped("0")
-                .layout_runs()
-                .next()?
-                .glyphs
-                .first()
-                .map(|g| g.font_id)
-        });
-        glyphs.powerline_faces.extend(grid);
-        for id in mono {
-            if !glyphs.powerline_faces.contains(&id) {
+        mono.sort();
+        for (_, _, _, id) in mono {
+            if Some(id) != glyphs.grid {
                 glyphs.powerline_faces.push(id);
             }
         }
@@ -215,14 +208,9 @@ impl FontGlyphs {
         self.family.as_deref()
     }
 
-    /// The file the grid's family is drawn from at the normal weight (the face cosmic-text's
-    /// query picks), for the log: natively the login serves the same file to a browser.
+    /// File of the face cosmic-text shaped for the grid's zero, for the log.
     pub fn grid_file(&self) -> Option<String> {
-        let family = self.family.as_deref()?;
-        let id = self.fonts.db().query(&fontdb::Query {
-            families: &[Family::Name(family)],
-            ..fontdb::Query::default()
-        })?;
+        let id = self.grid?;
         match &self.fonts.db().face(id)?.source {
             fontdb::Source::File(path) => Some(path.display().to_string()),
             fontdb::Source::SharedFile(path, _) => Some(path.display().to_string()),
@@ -245,9 +233,22 @@ impl FontGlyphs {
         buffer
     }
 
+    fn face(&mut self, id: fontdb::ID) -> ([u8; 32], u32) {
+        *self.faces.entry(id).or_insert_with(|| {
+            let font = self
+                .fonts
+                .get_font(id, cosmic_text::Weight::NORMAL)
+                .expect("resolved face");
+            (
+                xiu_glyphs::face_hash(font.data()),
+                self.fonts.db().face(id).expect("resolved face").index,
+            )
+        })
+    }
+
     fn powerline_glyph(&mut self, ch: char) -> Option<(fontdb::ID, u16)> {
         self.powerline_faces.iter().find_map(|&id| {
-            let font = self.fonts.get_font(id, glyphon::Weight::NORMAL)?;
+            let font = self.fonts.get_font(id, cosmic_text::Weight::NORMAL)?;
             let glyph = font.as_swash().charmap().map(ch);
             (glyph != 0).then_some((id, glyph))
         })
@@ -255,13 +256,13 @@ impl FontGlyphs {
 
     fn draw_powerline(&mut self, ch: char, width: u16, height: u16) -> Option<Vec<u8>> {
         let (face, glyph) = self.powerline_glyph(ch)?;
-        let (key, _, _) = glyphon::CacheKey::new(
+        let (key, _, _) = cosmic_text::CacheKey::new(
             face,
             glyph,
             self.font_px,
             (0., 0.),
-            glyphon::Weight::NORMAL,
-            glyphon::cosmic_text::CacheKeyFlags::empty(),
+            cosmic_text::Weight::NORMAL,
+            cosmic_text::CacheKeyFlags::empty(),
         );
         let image = self.swash.get_image(&mut self.fonts, key).as_ref()?;
         let p = image.placement;
@@ -316,7 +317,7 @@ impl FontGlyphs {
     }
 }
 
-fn coverage(image: &glyphon::SwashImage, i: usize) -> u8 {
+fn coverage(image: &cosmic_text::SwashImage, i: usize) -> u8 {
     match image.content {
         SwashContent::Mask => image.data[i],
         SwashContent::Color => image.data[i * 4 + 3],
@@ -428,14 +429,48 @@ pub fn grid_metrics(font_px: f32, zero: Option<(f32, f32)>) -> (CellSize, i32) {
 }
 
 impl FontSource for FontGlyphs {
+    fn grid_face(&self) -> ([u8; 32], u32) {
+        self.grid_face
+    }
+
+    fn source(&mut self, grapheme: &str) -> Option<[u8; 32]> {
+        let ids = if crate::glyphs::is_powerline(grapheme) {
+            vec![self.powerline_glyph(grapheme.chars().next()?)?.0]
+        } else {
+            let buffer = self.shaped(grapheme);
+            let mut ids = Vec::new();
+            for glyph in buffer.layout_runs().flat_map(|run| run.glyphs) {
+                if glyph.glyph_id == 0 {
+                    return None;
+                }
+                if ids.last() != Some(&glyph.font_id) {
+                    ids.push(glyph.font_id);
+                }
+            }
+            ids
+        };
+        let mut signature = Vec::new();
+        for id in ids {
+            let (hash, index) = self.face(id);
+            signature.extend_from_slice(&hash);
+            signature.extend_from_slice(&index.to_le_bytes());
+        }
+        Some(xiu_glyphs::face_hash(&signature))
+    }
+
     fn cell(&self) -> CellSize {
         self.cell
     }
 
     fn set_scale(&mut self, scale: f64) {
         self.font_px = font_px(scale);
-        let zero = self
-            .shaped("0")
+        let shaped = self.shaped("0");
+        self.grid = shaped
+            .layout_runs()
+            .next()
+            .and_then(|r| r.glyphs.first())
+            .map(|g| g.font_id);
+        let zero = shaped
             .layout_runs()
             .next()
             .map(|run| (run.glyphs.iter().map(|g| g.w).sum::<f32>(), run.line_y));
@@ -1039,7 +1074,8 @@ mod tests {
         let maxp = be(&[&u32b(0x0000_5000), &u16b(2)]);
         let hmtx = be(&[&u16b(600), &i16b(0), &u16b(600), &i16b(0)]);
         // format 12 (Windows, full Unicode): one group mapping to glyph 1
-        let cmap = be(&[
+        let grid = family == "Grid" && codepoint != '0';
+        let mut cmap = be(&[
             &u16b(0),
             &u16b(1),
             &u16b(3),
@@ -1047,13 +1083,18 @@ mod tests {
             &u32b(12),
             &u16b(12),
             &u16b(0),
-            &u32b(28),
+            &u32b(if grid { 40 } else { 28 }),
             &u32b(0),
-            &u32b(1),
-            &u32b(codepoint.into()),
-            &u32b(codepoint.into()),
-            &u32b(1),
+            &u32b(if grid { 2 } else { 1 }),
         ]);
+        if grid {
+            cmap.extend(be(&[&u32b(48), &u32b(48), &u32b(1)]));
+        }
+        cmap.extend(be(&[
+            &u32b(codepoint.into()),
+            &u32b(codepoint.into()),
+            &u32b(1),
+        ]));
         // A triangle offset inside the glyph box, with three on-curve points.
         let mut glyf = Vec::new();
         if let Some(right) = right_tip {
@@ -1104,7 +1145,10 @@ mod tests {
             &u32b(0),
             &i16b(-100),
             &i16b(50),
-            &u32b(1),
+            &u32b(u32::from(!matches!(
+                family,
+                "Symbols Nerd Font" | "JetBrainsMono Nerd Font"
+            ))),
             &[0; 16],
         ]);
         let colr_table = be(&[&u16b(0), &u16b(0), &u32b(14), &u32b(14), &u16b(0)]);
@@ -1172,7 +1216,7 @@ mod tests {
         let mut db = fontdb::Database::new();
         for (name, codepoint, right) in [
             ("Symbols Nerd Font", '\u{e0b0}', false),
-            ("Other Symbols Nerd Font", '\u{e0b3}', true),
+            ("JetBrainsMono Nerd Font", '\u{e0b3}', true),
             ("JetBrainsMono Nerd Font Propo", '\u{e0b2}', false),
             ("A Mono PL", '\u{e0b0}', false),
             ("B Mono NF", '\u{e0b1}', false),
@@ -1215,6 +1259,34 @@ mod tests {
                 powerline("\u{e0b3}", w, h).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn changing_the_covering_symbol_face_invalidates_only_its_grapheme_key() {
+        use crate::glyphs::GlyphSource;
+        let system = |symbol| {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(test_font("Grid", '0', false, Some(true)));
+            if let Some(right) = symbol {
+                db.load_font_data(test_font("Installed NF", '\u{e0b1}', false, Some(right)));
+            }
+            Layered::new(
+                Some(FontGlyphs::new(
+                    FontSystem::new_with_locale_and_db("en-US".into(), db),
+                    Some("Grid".into()),
+                    1.,
+                    "fixtures",
+                )),
+                MissingBoxes::new(1.),
+            )
+        };
+        let mut absent = system(None);
+        let mut installed = system(Some(true));
+        let mut replaced = system(Some(false));
+        assert_eq!(absent.grid_face(), installed.grid_face());
+        assert_eq!(absent.source("0"), installed.source("0"));
+        assert_ne!(absent.source("\u{e0b1}"), installed.source("\u{e0b1}"));
+        assert_ne!(installed.source("\u{e0b1}"), replaced.source("\u{e0b1}"));
     }
 
     /// Fonts with a COLR table to draw emoji with: the files XIU_TEST_FONTS names (paths as the

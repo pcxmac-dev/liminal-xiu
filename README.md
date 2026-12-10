@@ -11,7 +11,7 @@ Python app in `src/`, which it replaces in time.
 `xiu/` is a Cargo workspace: `xiu-core` (where the window opens, where its place is kept, the renderer order, the
 title, and the text shell: its line editing, history, scrollback, commands and UTF-8 widths; tested without a window),
 `xiu-render` (the drawing surface and the shell's text on it: wgpu on Vulkan with OpenGL as the fallback, or in a
-browser WebGPU with WebGL as the fallback; no DirectX or Metal is compiled in; the text through glyphon), `xiu-scheme`
+browser WebGPU with WebGL as the fallback; no DirectX or Metal is compiled in; text through the shared xiu-glyphs atlas), `xiu-scheme`
 (what a background scheme drawn behind the text implements, the registry of those compiled in and the host that runs
 the one chosen; the schemes themselves come from plug-ins, plugin-xiu-demos first, as Cargo dependencies) and `xiu-app`
 (the executable, `liminal-xiu`, also built for a browser).
@@ -135,8 +135,7 @@ on Windows is a GUI program, so `--version`, `--help` and a snapshot's line are 
 terminal it was started from (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the
 line; piped or redirected, they go there).
 
-Building from the checkout, for checks (Rust 1.89 or newer, the workspace's `rust-version`: cosmic-text 0.19, which
-glyphon brings, needs it):
+Building from the checkout, for checks (Rust 1.89 or newer, the workspace's `rust-version`: cosmic-text 0.19 needs it):
 
 ```
 cd xiu

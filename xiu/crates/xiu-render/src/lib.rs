@@ -13,7 +13,11 @@
 //! the shell chooses among them (`scheme set`: [`Renderer::set_scheme`]), and xiu-scheme's host
 //! runs the one chosen ([`paint`]).
 
-use std::fmt;
+use std::{fmt, sync::Arc};
+use xiu_glyphs::{DEFAULT_GPU_BYTES, GlyphCache};
+#[cfg(not(target_arch = "wasm32"))]
+mod persistence;
+mod text;
 
 use xiu_core::RenderBackend;
 use xiu_core::controls::Chrome;
@@ -76,7 +80,8 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
 /// painter that draws the shell on it.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
-    device: wgpu::Device,
+    device: Arc<wgpu::Device>,
+    glyph_cache: GlyphCache,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     backend: RenderBackend,
@@ -151,10 +156,11 @@ impl Renderer {
         T: Into<wgpu::SurfaceTarget<'static>> + Clone,
         D: wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static,
     {
+        let preload = persistence::Preload::start(glyphs::strike(glyphs.as_ref(), scale));
         let mut failures = Vec::new();
         for &backend in order {
             match Self::try_backend(target.clone(), display(), size, backend) {
-                Ok(started) => return Ok(Self::finish(started, glyphs, scale)),
+                Ok(started) => return Ok(Self::finish(started, glyphs, scale, preload)),
                 Err(why) => {
                     log::warn!("{backend} could not draw: {why}");
                     failures.push((backend, why));
@@ -303,7 +309,12 @@ impl Renderer {
         })
     }
 
-    fn finish(started: Started, glyphs: Box<dyn glyphs::GlyphSource>, scale: f64) -> Renderer {
+    fn finish(
+        started: Started,
+        #[allow(unused_mut)] mut glyphs: Box<dyn glyphs::GlyphSource>,
+        scale: f64,
+        #[cfg(not(target_arch = "wasm32"))] preload: persistence::Preload,
+    ) -> Renderer {
         let Started {
             surface,
             device,
@@ -322,8 +333,15 @@ impl Renderer {
             config.width,
             config.height
         );
-        let painter = Painter::new(&device, &queue, config.format, glyphs, scale);
+        let device = Arc::new(device);
+        #[allow(unused_mut)]
+        let mut glyph_cache = GlyphCache::new(&device, &queue, DEFAULT_GPU_BYTES)
+            .expect("default atlas fits WebGL2 limits");
+        #[cfg(not(target_arch = "wasm32"))]
+        preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
+        let painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
         Renderer {
+            glyph_cache,
             surface,
             device,
             queue,
@@ -364,7 +382,7 @@ impl Renderer {
 
     /// The text at the monitor's new scale factor.
     pub fn set_scale(&mut self, scale: f64) {
-        self.painter.set_scale(&self.device, &self.queue, scale);
+        self.painter.set_scale(scale);
     }
 
     /// The schemes to draw behind the text (0.22.5: the app's registry): its first is drawn from the
@@ -422,9 +440,11 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let size = self.size();
+        self.glyph_cache.begin_frame();
         self.painter.paint(
             &self.device,
             &self.queue,
+            &mut self.glyph_cache,
             &target,
             size,
             view,

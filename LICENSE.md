@@ -44,8 +44,7 @@ unchanged it only needs its notice kept, a changed copy of its files would have 
 
 ### Xiu (Rust, `xiu/Cargo.lock`)
 
-Direct dependencies: winit 0.30.13 (Apache-2.0), wgpu 30.0.2 (MIT OR Apache-2.0), glyphon 0.12.0 (MIT OR Apache-2.0
-OR Zlib), log, env_logger, unicode-width, unicode-segmentation, png, arboard, windows-sys, wasm-bindgen, wasm-bindgen-
+Direct dependencies: winit 0.30.13 (Apache-2.0), wgpu 30.0.2 (MIT OR Apache-2.0), cosmic-text 0.19.0 (MIT OR Apache-2.0), log, env_logger, unicode-width, unicode-segmentation, png, arboard, windows-sys, wasm-bindgen, wasm-bindgen-
 futures, js-sys (in the browser build, since 0.22.7) and web-sys (all MIT OR Apache-2.0), pollster (Apache-2.0/MIT), and Liminal's own **plugin-xiu-demos**
 (pcxmac-dev/plugin-xiu-demos: the crate xiu-demos 0.1.1, fetched by git at commit f9003c3, 0BSD; the background schemes
 compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no third-party crate
@@ -85,6 +84,17 @@ and unicode-width 0.2.3, are xiu-term's own. Neither is in a build, a wheel or t
 `OpenConsole.exe`, MIT, © Microsoft Corporation) was downloaded only to record C1 against it, into a scratch folder
 outside the repository (question 7 (a)). Nothing of it is in this repository, a build or a wheel; shipping it would be
 asked first and would carry its MIT notice.
+
+T32C moves terminal rendering to Xiu's 0BSD instanced-quad pipeline. The locked dependency changes are:
+
+| Package | Role | Selected licence |
+| --- | --- | --- |
+| xiu-glyphs | Terminal and page atlas, now linked by the renderer on every target | 0BSD |
+| cosmic-text 0.19.0 | Direct font selection and shaping dependency | MIT |
+| swash 0.2.10 | Existing rasterizer through cosmic-text | MIT |
+| glyphon 0.12.0 and lru 0.16.4 | Removed from both release graphs and the lockfile | — |
+
+The T32C lockfile contains 326 packages, including the ten Liminal crates. No new third-party package, font or driver is included.
 
 T32B adds **xiu-glyphs** (0BSD). Its nine new third-party lock entries are **sha2** 0.10.9,
 **block-buffer** 0.10.4, **cpufeatures** 0.2.17, **crypto-common** 0.1.7, **digest** 0.10.7,

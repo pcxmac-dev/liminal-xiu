@@ -170,10 +170,11 @@ pub fn snapshot(
     size: (u32, u32),
     scale: f64,
     time: f64,
-    glyphs: Box<dyn GlyphSource>,
+    mut glyphs: Box<dyn GlyphSource>,
     view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, Chrome),
     bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
 ) -> Result<Picture, StartError> {
+    let preload = crate::persistence::Preload::start(crate::glyphs::strike(glyphs.as_ref(), scale));
     let mut failures = Vec::new();
     let mut found = None;
     for &backend in order {
@@ -197,7 +198,11 @@ pub fn snapshot(
         "a snapshot of {width}x{height} at scale {scale} with {backend} on {}",
         info.name
     );
-    let mut painter = Painter::new(&device, &queue, FORMAT, glyphs, scale);
+    let device = std::sync::Arc::new(device);
+    let mut cache = xiu_glyphs::GlyphCache::new(&device, &queue, xiu_glyphs::DEFAULT_GPU_BYTES)
+        .expect("default atlas fits WebGL2 limits");
+    preload.finish(&device, &mut cache, glyphs.as_mut());
+    let mut painter = Painter::new(&device, &queue, &cache, FORMAT, glyphs, scale);
     let (view, animated, chrome) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);
     // behind the text (0.22.5): the schemes' first, or the one `chosen` names now that the view
@@ -221,9 +226,11 @@ pub fn snapshot(
         view_formats: &[],
     });
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    cache.begin_frame();
     painter.paint(
         &device,
         &queue,
+        &mut cache,
         &target,
         (width, height),
         &view,
@@ -245,9 +252,11 @@ pub fn snapshot(
             let began = Instant::now();
             let t = time + (began - start).as_secs_f64();
             let view = next_view(frame_times.len(), grid);
+            cache.begin_frame();
             if painter.paint(
                 &device,
                 &queue,
+                &mut cache,
                 &target,
                 (width, height),
                 &view,

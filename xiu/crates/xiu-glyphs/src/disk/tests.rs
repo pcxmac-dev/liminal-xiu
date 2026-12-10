@@ -55,11 +55,12 @@ fn disk_round_trip_rejects_damage_foreign_versions_and_changed_faces() {
     *damaged.last_mut().unwrap() ^= 1;
     let mut foreign = original.clone();
     // Preserve both the checksumming and framing of a foreign pack format.
+    let field = format!("\"version\":{PACK_VERSION}");
     let at = foreign
-        .windows(11)
-        .position(|s| s == b"\"version\":2")
+        .windows(field.len())
+        .position(|s| s == field.as_bytes())
         .unwrap();
-    foreign[at + 10] = b'0';
+    foreign[at + field.len() - 1] = b'0';
     let digest = face_hash(&foreign[36..]);
     foreign[4..36].copy_from_slice(&digest);
     for broken in [damaged, original[..original.len() - 1].to_vec(), foreign] {
@@ -141,7 +142,7 @@ fn persistence_ranks_each_strike_and_bounds_file_and_preload() {
 }
 
 #[test]
-fn new_strike_warms_at_first_save_and_unused_residents_expire() {
+fn new_strike_warms_immediately_and_only_its_own_checkpoints_age_records() {
     let scratch = Scratch::new();
     let store = scratch.store();
     let mut old = Vec::new();
@@ -169,10 +170,18 @@ fn new_strike_warms_at_first_save_and_unused_residents_expire() {
     old.push(fresh.clone());
     store.save(old.clone()).unwrap();
     assert_eq!(store.load(&[strike]).unwrap().records.len(), 1);
+    let other_process = scratch.store();
+    for _ in 0..EXPIRE_AFTER {
+        fresh.pending.store(1, Ordering::Relaxed);
+        other_process.save(vec![fresh.clone()]).unwrap();
+    }
+    assert_eq!(store.load(&[first_strike]).unwrap().records[0].idle, 0);
     for idle in 1..=EXPIRE_AFTER {
+        old[0].pending.store(1, Ordering::Relaxed);
         fresh.pending.store(1, Ordering::Relaxed);
         store.save(old.clone()).unwrap();
-        let stale = store.load(&[first_strike]).unwrap().records;
+        let mut stale = store.load(&[first_strike]).unwrap().records;
+        stale.retain(|g| g.record.key != old[0].key);
         if idle < EXPIRE_AFTER {
             assert!(!stale.is_empty());
             assert_eq!(stale[0].idle, idle);
@@ -183,7 +192,7 @@ fn new_strike_warms_at_first_save_and_unused_residents_expire() {
     }
     assert_eq!(
         store.load(&[strike]).unwrap().records[0].count,
-        1 + u32::from(EXPIRE_AFTER)
+        1 + 2 * u32::from(EXPIRE_AFTER)
     );
 }
 
@@ -197,6 +206,7 @@ fn changing_one_rasterizer_only_invalidates_its_own_pixels() {
     let key = Arc::make_mut(&mut Arc::get_mut(&mut terminal).unwrap().key);
     key.strike.raster_version = Terminal(1);
     key.glyph = Glyph::Terminal {
+        source: [0; 32],
         grapheme: "$".into(),
         cell: [8, 8],
     };
