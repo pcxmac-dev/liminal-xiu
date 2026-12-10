@@ -113,7 +113,7 @@ pub struct FontGlyphs {
     fonts: FontSystem,
     swash: SwashCache,
     family: Option<String>,
-    powerline_family: Option<String>,
+    powerline_faces: Vec<fontdb::ID>,
     font_px: f32,
     cell: CellSize,
     baseline: i32,
@@ -126,24 +126,11 @@ impl FontGlyphs {
     /// Draws with `fonts` in `family` (or its generic monospace) at `scale`; `what` names the
     /// fonts for the log.
     pub fn new(fonts: FontSystem, family: Option<String>, scale: f64, what: &'static str) -> Self {
-        let powerline_family = fonts
-            .db()
-            .faces()
-            .flat_map(|face| &face.families)
-            .map(|(name, _)| name)
-            .find(|name| {
-                let name = name.to_ascii_lowercase();
-                name.contains("nerd font")
-                    || name.contains("powerline")
-                    || name.ends_with(" nf")
-                    || name.ends_with(" pl")
-            })
-            .cloned();
         let mut glyphs = FontGlyphs {
             fonts,
             swash: SwashCache::new(),
             family,
-            powerline_family,
+            powerline_faces: Vec::new(),
             font_px: font_px(scale),
             cell: CellSize {
                 width: 1,
@@ -154,6 +141,54 @@ impl FontGlyphs {
             colr: HashMap::new(),
         };
         glyphs.set_scale(scale);
+        let db = glyphs.fonts.db();
+        let query = |family| {
+            db.query(&fontdb::Query {
+                families: &[family],
+                ..Default::default()
+            })
+        };
+        let grid = query(
+            glyphs
+                .family
+                .as_deref()
+                .map_or(Family::Monospace, Family::Name),
+        );
+        let names: std::collections::BTreeSet<_> = db
+            .faces()
+            .flat_map(|f| &f.families)
+            .map(|(name, _)| name)
+            .filter(|name| {
+                let name = name.to_ascii_lowercase();
+                name.contains("mono")
+                    && !name.contains("propo")
+                    && (name.contains("nerd font")
+                        || name.contains("powerline")
+                        || name.ends_with(" nf")
+                        || name.ends_with(" pl")
+                        || name.ends_with(" nfm"))
+            })
+            .collect();
+        let mono: Vec<_> = names
+            .into_iter()
+            .filter_map(|name| query(Family::Name(name)))
+            .collect();
+        // Generic monospace may be resolved by cosmic-text's own fallback.
+        let grid = grid.or_else(|| {
+            glyphs
+                .shaped("0")
+                .layout_runs()
+                .next()?
+                .glyphs
+                .first()
+                .map(|g| g.font_id)
+        });
+        glyphs.powerline_faces.extend(grid);
+        for id in mono {
+            if !glyphs.powerline_faces.contains(&id) {
+                glyphs.powerline_faces.push(id);
+            }
+        }
         glyphs
     }
 
@@ -198,12 +233,7 @@ impl FontGlyphs {
     /// `text` shaped on one line at the current size, in the grid's font (and, for what it
     /// lacks, cosmic-text's fallback among the fonts it holds).
     fn shaped(&mut self, text: &str) -> Buffer {
-        let family = if crate::glyphs::is_powerline(text) {
-            self.powerline_family.as_ref().or(self.family.as_ref())
-        } else {
-            self.family.as_ref()
-        };
-        let attrs = match family {
+        let attrs = match &self.family {
             Some(name) => Attrs::new().family(Family::Name(name)),
             None => Attrs::new().family(Family::Monospace),
         };
@@ -213,6 +243,87 @@ impl FontGlyphs {
         buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.fonts, false);
         buffer
+    }
+
+    fn powerline_glyph(&mut self, ch: char) -> Option<(fontdb::ID, u16)> {
+        self.powerline_faces.iter().find_map(|&id| {
+            let font = self.fonts.get_font(id, glyphon::Weight::NORMAL)?;
+            let glyph = font.as_swash().charmap().map(ch);
+            (glyph != 0).then_some((id, glyph))
+        })
+    }
+
+    fn draw_powerline(&mut self, ch: char, width: u16, height: u16) -> Option<Vec<u8>> {
+        let (face, glyph) = self.powerline_glyph(ch)?;
+        let (key, _, _) = glyphon::CacheKey::new(
+            face,
+            glyph,
+            self.font_px,
+            (0., 0.),
+            glyphon::Weight::NORMAL,
+            glyphon::cosmic_text::CacheKeyFlags::empty(),
+        );
+        let image = self.swash.get_image(&mut self.fonts, key).as_ref()?;
+        let p = image.placement;
+        let (sw, sh) = (p.width as usize, p.height as usize);
+        let (w, h) = (usize::from(width), usize::from(height));
+        let mut out = vec![0; w * h];
+        let mut bounds = (sw, sh, 0, 0);
+        for y in 0..sh {
+            for x in 0..sw {
+                if coverage(image, y * sw + x) > 0 {
+                    bounds = (
+                        bounds.0.min(x),
+                        bounds.1.min(y),
+                        bounds.2.max(x + 1),
+                        bounds.3.max(y + 1),
+                    );
+                }
+            }
+        }
+        let (left, top, right, bottom) = bounds;
+        if right == 0 {
+            return None;
+        }
+        if ch >= '\u{e0b0}' {
+            // Fit the separator's ink to all four cell edges, including thin tips
+            // when reducing a larger source. Ignore its bearings and line gap.
+            let (iw, ih) = (right - left, bottom - top);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut peak = 0;
+                    for sy in top + y * ih / h..top + ((y + 1) * ih).div_ceil(h) {
+                        for sx in left + x * iw / w..left + ((x + 1) * iw).div_ceil(w) {
+                            peak = peak.max(coverage(image, sy * sw + sx));
+                        }
+                    }
+                    out[y * w + x] = peak;
+                }
+            }
+        } else {
+            let x0 = (w as i32 - sw as i32) / 2;
+            let y0 = self.baseline - p.top;
+            for y in top..bottom {
+                for x in left..right {
+                    let (tx, ty) = (x0 + x as i32, y0 + y as i32);
+                    if (0..w as i32).contains(&tx) && (0..h as i32).contains(&ty) {
+                        out[ty as usize * w + tx as usize] = coverage(image, y * sw + x);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}
+
+fn coverage(image: &glyphon::SwashImage, i: usize) -> u8 {
+    match image.content {
+        SwashContent::Mask => image.data[i],
+        SwashContent::Color => image.data[i * 4 + 3],
+        SwashContent::SubpixelMask => {
+            let px = &image.data[i * 4..i * 4 + 3];
+            ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8
+        }
     }
 }
 
@@ -345,6 +456,9 @@ impl FontSource for FontGlyphs {
     }
 
     fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
+        if crate::glyphs::is_powerline(grapheme) {
+            return self.draw_powerline(grapheme.chars().next()?, width, height);
+        }
         let (w, h) = (i32::from(width), i32::from(height));
         let mut out = vec![0u8; usize::from(width) * usize::from(height)];
         let buffer = self.shaped(grapheme);
@@ -417,15 +531,7 @@ impl FontSource for FontGlyphs {
                             continue;
                         }
                         let i = (y * p.width as i32 + x) as usize;
-                        let coverage = match image.content {
-                            SwashContent::Mask => image.data[i],
-                            // a colour glyph (an emoji) is drawn by its shape in the line's colour
-                            SwashContent::Color => image.data[i * 4 + 3],
-                            SwashContent::SubpixelMask => {
-                                let px = &image.data[i * 4..i * 4 + 3];
-                                ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8
-                            }
-                        };
+                        let coverage = coverage(&image, i);
                         let at = (ty * w + tx) as usize;
                         out[at] = out[at].max(coverage);
                     }
@@ -881,11 +987,9 @@ mod tests {
         }
     }
 
-    /// A font of two glyphs built here (0.22.8 review), so `draw`'s use of the COLR rule is tested
-    /// on every machine: .notdef and U+1F642 mapped to glyph 1, both without an outline, as a
-    /// COLRv1 emoji's base glyph is; with `colr` a COLR table (version 0, no records: swash finds
-    /// no layers in it and renders the empty outline) is in its directory.
-    fn inkless_font(colr: bool) -> Vec<u8> {
+    /// Original two-glyph fixture. Glyph 1 is either a triangle or an empty
+    /// outline. An optional COLR table has no layers for swash to render.
+    fn test_font(family: &str, codepoint: char, colr: bool, right_tip: Option<bool>) -> Vec<u8> {
         fn be(parts: &[&[u8]]) -> Vec<u8> {
             parts.concat()
         }
@@ -934,7 +1038,7 @@ mod tests {
         assert_eq!(hhea.len(), 36);
         let maxp = be(&[&u32b(0x0000_5000), &u16b(2)]);
         let hmtx = be(&[&u16b(600), &i16b(0), &u16b(600), &i16b(0)]);
-        // format 12 (Windows, full Unicode): one group, U+1F642 to glyph 1
+        // format 12 (Windows, full Unicode): one group mapping to glyph 1
         let cmap = be(&[
             &u16b(0),
             &u16b(1),
@@ -946,13 +1050,36 @@ mod tests {
             &u32b(28),
             &u32b(0),
             &u32b(1),
-            &u32b(0x1F642),
-            &u32b(0x1F642),
+            &u32b(codepoint.into()),
+            &u32b(codepoint.into()),
             &u32b(1),
         ]);
-        let loca = be(&[&u16b(0), &u16b(0), &u16b(0)]);
-        let glyf = vec![0u8; 4];
-        let names: [(u16, &str); 2] = [(1, "Xiu Inkless Test"), (6, "XiuInklessTest")];
+        // A triangle offset inside the glyph box, with three on-curve points.
+        let mut glyf = Vec::new();
+        if let Some(right) = right_tip {
+            let (start, dx) = if right { (100, 400) } else { (500, -400) };
+            glyf = be(&[
+                &i16b(1),
+                &i16b(100),
+                &i16b(0),
+                &i16b(500),
+                &i16b(500),
+                &u16b(2),
+                &u16b(0),
+                &[1, 1, 1],
+                &i16b(start),
+                &i16b(dx),
+                &i16b(-dx),
+                &i16b(0),
+                &i16b(250),
+                &i16b(250),
+                &[0],
+            ]);
+        }
+        let loca = be(&[&u16b(0), &u16b(0), &u16b((glyf.len() / 2) as u16)]);
+        glyf.resize(glyf.len().max(4), 0);
+        let postscript = family.replace(' ', "");
+        let names: [(u16, &str); 2] = [(1, family), (6, &postscript)];
         let strings: Vec<Vec<u8>> = names
             .iter()
             .map(|(_, s)| s.encode_utf16().flat_map(u16::to_be_bytes).collect())
@@ -1023,8 +1150,8 @@ mod tests {
         // swash could not paint (handed on, never a blank cell); from one without, the font's own
         // blank (drawn blank). Without the rule in `draw` the first would come out blank too.
         let text = "\u{1F642}";
-        let colour = inkless_font(true);
-        let plain = inkless_font(false);
+        let colour = test_font("Xiu Inkless Test", '🙂', true, None);
+        let plain = test_font("Xiu Inkless Test", '🙂', false, None);
         assert!(has_table(&colour, 0, *b"COLR") && !has_table(&plain, 0, *b"COLR"));
         let mut plain = FontGlyphs::from_bytes(plain, 1.25).expect("the plain font reads");
         let (w, h) = (plain.cell().width as u16 * 2, plain.cell().height as u16);
@@ -1037,6 +1164,57 @@ mod tests {
         let mut colour = FontGlyphs::from_bytes(colour, 1.25).expect("the colour font reads");
         assert_eq!(glyph_ids(&mut colour, text), vec![1]);
         assert_eq!(colour.draw(text, w, h), None, "handed on");
+    }
+
+    #[test]
+    fn powerline_uses_grid_then_covering_mono_then_procedure_and_fills_the_cell() {
+        use crate::glyphs::{GlyphSource, powerline};
+        let mut db = fontdb::Database::new();
+        for (name, codepoint, right) in [
+            ("Symbols Nerd Font", '\u{e0b0}', false),
+            ("Other Symbols Nerd Font", '\u{e0b3}', true),
+            ("JetBrainsMono Nerd Font Propo", '\u{e0b2}', false),
+            ("A Mono PL", '\u{e0b0}', false),
+            ("B Mono NF", '\u{e0b1}', false),
+            ("Grid", '\u{e0b0}', true),
+        ] {
+            db.load_font_data(test_font(name, codepoint, false, Some(right)));
+        }
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let font = FontGlyphs::new(fonts, Some("Grid".into()), 1., "fixtures");
+        let mut source = Layered::new(Some(font), MissingBoxes::new(1.));
+        for (w, h) in [(19, 27), (3, 3)] {
+            let right = source.rasterize("\u{e0b0}", w, h);
+            let left = source.rasterize("\u{e0b1}", w, h);
+            let width = usize::from(w);
+            for mask in [&right, &left] {
+                assert!(mask[..width].iter().any(|&p| p > 0));
+                assert!(mask[mask.len() - width..].iter().any(|&p| p > 0));
+                assert!(mask.chunks(width).any(|row| row[0] > 0));
+                assert!(mask.chunks(width).any(|row| row[width - 1] > 0));
+            }
+            let edge_ink = |mask: &[u8], col| {
+                mask.chunks(width)
+                    .map(|row| u32::from(row[col]))
+                    .sum::<u32>()
+            };
+            assert!(
+                edge_ink(&right, 0) > edge_ink(&right, width - 1),
+                "grid face"
+            );
+            assert!(
+                edge_ink(&left, 0) < edge_ink(&left, width - 1),
+                "covering Mono NF"
+            );
+            assert_eq!(
+                source.rasterize("\u{e0b2}", w, h),
+                powerline("\u{e0b2}", w, h).unwrap()
+            );
+            assert_eq!(
+                source.rasterize("\u{e0b3}", w, h),
+                powerline("\u{e0b3}", w, h).unwrap()
+            );
+        }
     }
 
     /// Fonts with a COLR table to draw emoji with: the files XIU_TEST_FONTS names (paths as the
