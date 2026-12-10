@@ -45,6 +45,9 @@ pub trait GlyphSource {
         }
     }
 
+    /// Budget source decisions for the visible grid before a changed frame.
+    fn prepare_cells(&mut self, _cells: usize) {}
+
     /// Stable identity of the grid, including the collection face index.
     fn grid_face(&self) -> ([u8; 32], u32) {
         (face_hash(std::any::type_name::<Self>().as_bytes()), 0)
@@ -86,7 +89,48 @@ pub struct Layered<F, B> {
     font: Option<F>,
     fallback: B,
     /// Bounded memo of shaping decisions. Warm validation and frame preparation use the same decision.
-    resolved: std::collections::HashMap<Box<str>, [u8; 32]>,
+    resolved: SourceMemo,
+}
+
+type Decisions = std::collections::HashMap<Box<[u8]>, [u8; 32]>;
+
+struct SourceMemo {
+    recent: Decisions,
+    previous: Decisions,
+    cells: usize,
+}
+
+impl Default for SourceMemo {
+    fn default() -> Self {
+        Self {
+            recent: Decisions::new(),
+            previous: Decisions::new(),
+            cells: 128,
+        }
+    }
+}
+
+impl SourceMemo {
+    fn resolve(&mut self, grapheme: &str, shape: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+        // 0xff cannot begin a UTF-8 label, keeping digests and literal keys disjoint.
+        let mut digest = [0xff; 33];
+        let key = if grapheme.len() > 256 {
+            digest[1..].copy_from_slice(&face_hash(grapheme.as_bytes()));
+            &digest[..]
+        } else {
+            grapheme.as_bytes()
+        };
+        if let Some(&source) = self.recent.get(key) {
+            return source;
+        }
+        let previous = self.previous.remove_entry(key);
+        if self.recent.len() >= self.cells {
+            self.previous = std::mem::take(&mut self.recent);
+        }
+        let (label, source) = previous.unwrap_or_else(|| (key.into(), shape()));
+        self.recent.insert(label, source);
+        source
+    }
 }
 
 impl<F: FontSource, B: Fallback> Layered<F, B> {
@@ -110,7 +154,7 @@ impl<F: FontSource, B: Fallback> Layered<F, B> {
     }
 
     pub fn font_mut(&mut self) -> Option<&mut F> {
-        self.resolved.clear();
+        self.resolved = SourceMemo::default();
         self.font.as_mut()
     }
 }
@@ -122,21 +166,19 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
             .map_or_else(|| self.fallback.grid_face(), FontSource::grid_face)
     }
     fn source(&mut self, grapheme: &str) -> [u8; 32] {
-        if let Some(source) = self.resolved.get(grapheme) {
-            return *source;
-        }
-        let source = self
-            .font
-            .as_mut()
-            .and_then(|f| f.source(grapheme))
-            .unwrap_or_else(|| self.fallback.source(grapheme));
-        if grapheme.len() <= 256 {
-            if self.resolved.len() == 1024 {
-                self.resolved.clear();
-            }
-            self.resolved.insert(grapheme.into(), source);
-        }
-        source
+        self.resolved.resolve(grapheme, || {
+            self.font
+                .as_mut()
+                .and_then(|f| f.source(grapheme))
+                .unwrap_or_else(|| self.fallback.source(grapheme))
+        })
+    }
+
+    fn prepare_cells(&mut self, cells: usize) {
+        // Keep the preceding prepare (including warm validation) available as
+        // the new grid is walked. Decisions unused for two prepares fall out.
+        self.resolved.previous = std::mem::take(&mut self.resolved.recent);
+        self.resolved.cells = cells.max(1);
     }
     fn cell(&self) -> CellSize {
         match &self.font {
@@ -146,7 +188,7 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
     }
 
     fn set_scale(&mut self, scale: f64) {
-        self.resolved.clear();
+        self.resolved = SourceMemo::default();
         if let Some(font) = &mut self.font {
             font.set_scale(scale);
         }
@@ -445,6 +487,7 @@ mod tests {
             Some(StubFont {
                 has: &["\u{e0b0}"],
                 scale: 1.0,
+                ..Default::default()
             }),
             MissingBoxes::new(1.0),
         );
@@ -467,7 +510,9 @@ mod tests {
     }
 
     /// A font with the graphemes `has`, each drawn as its first byte everywhere; its baseline 20.
+    #[derive(Default)]
     struct StubFont {
+        shapes: usize,
         has: &'static [&'static str],
         scale: f64,
     }
@@ -477,6 +522,7 @@ mod tests {
             ([0; 32], 0)
         }
         fn source(&mut self, _: &str) -> Option<[u8; 32]> {
+            self.shapes += 1;
             Some([0; 32])
         }
         fn cell(&self) -> CellSize {
@@ -499,6 +545,22 @@ mod tests {
         fn describe(&self) -> String {
             "the stub font".into()
         }
+    }
+
+    #[test]
+    fn two_prepares_of_a_large_grid_resolve_each_source_once() {
+        let mut glyphs = Layered::new(Some(StubFont::default()), MissingBoxes::new(2.));
+        let mut grid: Vec<_> = (0x4e00..0x5400)
+            .map(|n| char::from_u32(n).unwrap().to_string())
+            .collect();
+        grid.push("a".to_owned() + &"\u{301}".repeat(200));
+        for _ in 0..2 {
+            glyphs.prepare_cells(grid.len() * 2);
+            for g in &grid {
+                glyphs.source(g);
+            }
+        }
+        assert_eq!(glyphs.font().unwrap().shapes, grid.len());
     }
 
     /// The browser's canvas as the selection sees it: 7 everywhere, and the baseline it was given.
@@ -536,6 +598,7 @@ mod tests {
         let font = StubFont {
             has: &["a", "0", " "],
             scale: 1.25,
+            ..Default::default()
         };
         let mut glyphs = Layered::new(Some(font), StubCanvas::default());
         assert!(glyphs.has_font());
@@ -594,6 +657,7 @@ mod tests {
         let font = StubFont {
             has: &["a"],
             scale: 1.0,
+            ..Default::default()
         };
         let mut glyphs = Layered::new(Some(font), MissingBoxes::new(1.25));
         assert_eq!(glyphs.rasterize("a", 12, 20), vec![b'a'; 240]);

@@ -135,6 +135,10 @@ on Windows is a GUI program, so `--version`, `--help` and a snapshot's line are 
 terminal it was started from (cmd.exe and PowerShell do not wait for a GUI program: the prompt may come back before the
 line; piped or redirected, they go there).
 
+Snapshots and their benchmarks use only the GPU glyph cache by default. To measure cold and warm disk
+preloads, set `XIU_SNAPSHOT_CACHE_DIR` to an absolute scratch directory. Xiu reads and checkpoints the
+pack under `xiu/cache/glyphs` on Windows or `xiu/glyphs` on Unix within that directory.
+
 Building from the checkout, for checks (Rust 1.89 or newer, the workspace's `rust-version`: cosmic-text 0.19 needs it):
 
 ```

@@ -175,6 +175,18 @@ fn cached_quads_survive_eviction_and_warm_start() {
         })
     };
     let mut miss = |_: &GlyphKey| -> Option<Bitmap> { panic!("unexpected rasterization") };
+    let oversized = GlyphKey {
+        glyph: Glyph::Terminal {
+            source: [0; 32],
+            grapheme: "A".into(),
+            cell: [16, 9],
+        },
+        ..terminal.clone()
+    };
+    assert_eq!(
+        cache.get(&device, &oversized, &mut miss),
+        Err(CacheError::Full)
+    );
     let mask = cache.get(&device, &terminal, &mut raster).unwrap();
     let first = cache.get(&device, &page, &mut raster).unwrap();
     assert_eq!(
@@ -401,6 +413,50 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
         )
     };
     let cache = || GlyphCache::new(&device, &queue, 5 * 128 * 128).unwrap();
+    // Eleven distinct cells exceed this single page. Keep the leading cells.
+    let mut limited = GlyphCache::new(&device, &queue, 5 * 48 * 48).unwrap();
+    let mut partial = Painter::new(&device, &queue, &limited, FORMAT, source(), 1.);
+    let dense = View {
+        rows: vec![ViewRow {
+            text: "abcdefghijk".into(),
+            kind: LineKind::Input,
+        }],
+        ..view.clone()
+    };
+    let mut partial_frame = || {
+        limited.begin_frame();
+        partial.paint(
+            &device,
+            &queue,
+            &mut limited,
+            &target_view,
+            (w, h),
+            &dense,
+            None,
+            Chrome::at_start(true, Host::Native),
+        )
+    };
+    assert!(partial_frame());
+    let first_calls = calls.get();
+    assert!(first_calls > 1);
+    assert!(!partial_frame());
+    assert_eq!(calls.get(), first_calls);
+    let pixels = read_pixels(&device, &queue, &target, w, h, backend).unwrap();
+    assert!(pixels.as_chunks::<4>().0.contains(&[236, 236, 236, 255]));
+    let (x, y) = xiu_core::grid::cell_origin(0, 10, partial.cell(), partial.margins());
+    for row in y..y + partial.cell().height {
+        let start = ((row * w + x) * 4) as usize;
+        let end = start + partial.cell().width as usize * 4;
+        assert!(
+            pixels[start..end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
+    }
+    calls.set(0);
+
     let mut cold = cache();
     cold.enable_persistence(DiskStore::open(&base).unwrap())
         .unwrap();
@@ -410,9 +466,90 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
     assert!(pixels.as_chunks::<4>().0.contains(&[236, 236, 236, 255]));
     assert!(pixels.as_chunks::<4>().0.contains(&[32, 128, 192, 255]));
     assert_eq!(calls.get(), 2);
+    let long = "a".to_owned() + &"\u{301}".repeat(200);
+    let repeated = View {
+        rows: vec![ViewRow {
+            text: long.repeat(16),
+            kind: LineKind::Input,
+        }],
+        ..view.clone()
+    };
+    for _ in 0..3 {
+        cold.begin_frame();
+        painter.paint(
+            &device,
+            &queue,
+            &mut cold,
+            &target_view,
+            (w, h),
+            &repeated,
+            None,
+            Chrome::at_start(true, Host::Native),
+        );
+    }
+    assert_eq!(calls.get(), 3, "the long grapheme uses a resident bitmap");
     cold.finish_persistence().unwrap();
+    let pack_dir = if cfg!(windows) {
+        "xiu/cache/glyphs"
+    } else {
+        "xiu/glyphs"
+    };
+    let pack = std::fs::read(base.join(pack_dir).join("warm.pack")).unwrap();
+    let label = br#""grapheme":"""#;
+    assert!(!pack.windows(label.len()).any(|bytes| bytes == label));
     drop(painter);
     drop(cold);
+
+    // Force both prompt glyphs onto an overflow page. Compare every rendered
+    // pixel with the page-zero reference, including the following reused frame.
+    let mut growing = GlyphCache::for_renderer(&device, &queue);
+    let overflow_source = Counted {
+        boxes: MissingBoxes::new(1.),
+        calls: Rc::default(),
+    };
+    let mut overflow = Painter::new(
+        &device,
+        &queue,
+        &growing,
+        FORMAT,
+        Box::new(overflow_source),
+        1.,
+    );
+    growing.begin_frame();
+    for kind in [Kind::Mask, Kind::Colour] {
+        let mut key = crate::glyphs::terminal_key(prompt_strike, "blocker", [512, 256], [0; 32]);
+        key.kind = kind;
+        growing
+            .get(&device, &key, &mut |_: &GlyphKey| {
+                Some(Bitmap {
+                    width: 512,
+                    height: 256,
+                    left: 0,
+                    top: 0,
+                    pixels: vec![0; 512 * 256 * if kind == Kind::Mask { 1 } else { 4 }].into(),
+                })
+            })
+            .unwrap();
+    }
+    assert!(overflow.paint(
+        &device,
+        &queue,
+        &mut growing,
+        &target_view,
+        (w, h),
+        &view,
+        None,
+        Chrome::at_start(true, Host::Native)
+    ));
+    assert_eq!(
+        read_pixels(&device, &queue, &target, w, h, backend).unwrap(),
+        pixels
+    );
+    assert!(!frame(&mut overflow, &mut growing));
+    assert_eq!(
+        read_pixels(&device, &queue, &target, w, h, backend).unwrap(),
+        pixels
+    );
 
     let dir = base.clone();
     let preload = crate::persistence::Preload::read(prompt_strike, move || DiskStore::open(&dir));
@@ -421,7 +558,7 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
     preload.finish(&device, &mut warm, warm_source.as_mut());
     let mut painter = Painter::new(&device, &queue, &warm, FORMAT, warm_source, 1.);
     assert!(frame(&mut painter, &mut warm));
-    assert_eq!(calls.get(), 2, "warm first frame must not rasterize");
+    assert_eq!(calls.get(), 3, "warm first frame must not rasterize");
     let mut page = GlyphKey {
         strike: Strike {
             raster_version: RasterVersion::Page(PAGE_RASTER_VERSION),
@@ -456,10 +593,10 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
     );
     painter.set_scale(1.5);
     assert!(frame(&mut painter, &mut warm));
-    assert_eq!(calls.get(), 4);
+    assert_eq!(calls.get(), 5);
     painter.set_scale(1.);
     assert!(frame(&mut painter, &mut warm));
-    assert_eq!(calls.get(), 4, "the original strike survived the zoom");
+    assert_eq!(calls.get(), 5, "the original strike survived the zoom");
     assert_eq!(
         read_pixels(&device, &queue, &target, w, h, backend).unwrap(),
         pixels
@@ -485,7 +622,7 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
             "sRGB target encoded {rgb:?}"
         );
     }
-    assert_eq!(calls.get(), 4);
+    assert_eq!(calls.get(), 5);
     warm.finish_persistence().unwrap();
     std::fs::remove_dir_all(base).unwrap();
 }

@@ -174,7 +174,10 @@ pub fn snapshot(
     view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, Chrome),
     bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
 ) -> Result<Picture, StartError> {
-    let preload = crate::persistence::Preload::start(crate::glyphs::strike(glyphs.as_ref(), scale));
+    let preload = crate::persistence::Preload::snapshot(
+        crate::glyphs::strike(glyphs.as_ref(), scale),
+        std::env::var_os("XIU_SNAPSHOT_CACHE_DIR").map(Into::into),
+    );
     let mut failures = Vec::new();
     let mut found = None;
     for &backend in order {
@@ -199,9 +202,10 @@ pub fn snapshot(
         info.name
     );
     let device = std::sync::Arc::new(device);
-    let mut cache = xiu_glyphs::GlyphCache::new(&device, &queue, xiu_glyphs::DEFAULT_GPU_BYTES)
-        .expect("default atlas fits WebGL2 limits");
-    preload.finish(&device, &mut cache, glyphs.as_mut());
+    let mut cache = xiu_glyphs::GlyphCache::for_renderer(&device, &queue);
+    if let Some(preload) = preload {
+        preload.finish(&device, &mut cache, glyphs.as_mut());
+    }
     let mut painter = Painter::new(&device, &queue, &cache, FORMAT, glyphs, scale);
     let (view, animated, chrome) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);

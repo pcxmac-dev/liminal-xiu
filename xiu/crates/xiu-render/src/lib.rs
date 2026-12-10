@@ -14,7 +14,7 @@
 //! runs the one chosen ([`paint`]).
 
 use std::{fmt, sync::Arc};
-use xiu_glyphs::{DEFAULT_GPU_BYTES, GlyphCache};
+use xiu_glyphs::GlyphCache;
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
 mod text;
@@ -335,8 +335,7 @@ impl Renderer {
         );
         let device = Arc::new(device);
         #[allow(unused_mut)]
-        let mut glyph_cache = GlyphCache::new(&device, &queue, DEFAULT_GPU_BYTES)
-            .expect("default atlas fits WebGL2 limits");
+        let mut glyph_cache = GlyphCache::for_renderer(&device, &queue);
         #[cfg(not(target_arch = "wasm32"))]
         preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
         let painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);

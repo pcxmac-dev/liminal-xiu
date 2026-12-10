@@ -1,5 +1,6 @@
 //! Instanced terminal quads. Each instance carries clip-space geometry and an atlas texel rectangle.
 use crate::paint::CellQuad;
+use std::{collections::HashMap, ops::Range};
 use wgpu::util::DeviceExt;
 use xiu_glyphs::{GlyphCache, Kind, Placement};
 
@@ -7,7 +8,8 @@ const INSTANCE_BYTES: usize = 13 * 4;
 
 pub(crate) struct Text {
     pipeline: wgpu::RenderPipeline,
-    bindings: wgpu::BindGroup,
+    bindings: HashMap<(Kind, usize), wgpu::BindGroup>,
+    batches: Vec<((Kind, usize), Range<u32>)>,
     buffer: Option<wgpu::Buffer>,
     count: u32,
     srgb: bool,
@@ -52,32 +54,63 @@ impl Text {
             multiview_mask: None,
             cache: None,
         });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Xiu glyph atlases"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[Kind::Mask, Kind::Colour].map(|kind| wgpu::BindGroupEntry {
-                binding: u32::from(kind == Kind::Colour),
-                resource: wgpu::BindingResource::TextureView(
-                    cache.view(device, kind).expect("same renderer device"),
-                ),
-            }),
-        });
+        let bindings = HashMap::from([(
+            (Kind::Mask, 0),
+            Self::bind(device, cache, &pipeline, Kind::Mask, 0),
+        )]);
         Self {
             pipeline,
             bindings,
+            batches: Vec::new(),
             buffer: None,
             count: 0,
             srgb: format.is_srgb(),
         }
     }
 
+    fn bind(
+        device: &wgpu::Device,
+        cache: &GlyphCache,
+        pipeline: &wgpu::RenderPipeline,
+        selected: Kind,
+        page: usize,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Xiu glyph atlases"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[Kind::Mask, Kind::Colour].map(|kind| wgpu::BindGroupEntry {
+                binding: u32::from(kind == Kind::Colour),
+                resource: wgpu::BindingResource::TextureView(
+                    cache
+                        .page_view(device, kind, if selected == kind { page } else { 0 })
+                        .expect("same renderer device"),
+                ),
+            }),
+        })
+    }
+
+    pub(crate) fn begin_prepare(&mut self) {
+        self.batches.clear();
+    }
+
     pub(crate) fn instance(
-        &self,
+        &mut self,
         bytes: &mut Vec<u8>,
         q: &CellQuad,
         size: (u32, u32),
         placement: Option<Placement>,
     ) {
+        let binding = placement
+            .filter(|p| p.page > 0)
+            .map_or((Kind::Mask, 0), |p| (p.kind, p.page));
+        let index = (bytes.len() / INSTANCE_BYTES) as u32;
+        if let Some((last, range)) = self.batches.last_mut()
+            && *last == binding
+        {
+            range.end += 1;
+        } else {
+            self.batches.push((binding, index..index + 1));
+        }
         let (sx, sy) = (2. / size.0 as f32, -2. / size.1 as f32);
         let (origin, kind) = placement.map_or(([0, 0], 0u32), |p| {
             (p.origin, if p.kind == Kind::Mask { 1 } else { 2 })
@@ -110,7 +143,18 @@ impl Text {
         bytes.extend_from_slice(&kind.to_le_bytes());
     }
 
-    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
+    pub(crate) fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &GlyphCache,
+        bytes: &[u8],
+    ) {
+        for &((kind, page), _) in &self.batches {
+            self.bindings
+                .entry((kind, page))
+                .or_insert_with(|| Self::bind(device, cache, &self.pipeline, kind, page));
+        }
         self.count = (bytes.len() / INSTANCE_BYTES) as u32;
         if bytes.is_empty() {
             return;
@@ -135,8 +179,12 @@ impl Text {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bindings, &[]);
-        pass.set_vertex_buffer(0, self.buffer.as_ref().unwrap().slice(..));
-        pass.draw(0..4, 0..self.count);
+        let buffer = self.buffer.as_ref().unwrap();
+        for (binding, range) in &self.batches {
+            pass.set_bind_group(0, &self.bindings[binding], &[]);
+            let offset = u64::from(range.start) * INSTANCE_BYTES as u64;
+            pass.set_vertex_buffer(0, buffer.slice(offset..));
+            pass.draw(0..4, 0..range.end - range.start);
+        }
     }
 }

@@ -10,6 +10,10 @@ type ReadResult = io::Result<(DiskStore, io::Result<WarmSet>)>;
 pub(crate) struct Preload(io::Result<thread::JoinHandle<ReadResult>>);
 
 impl Preload {
+    pub(crate) fn snapshot(strike: Strike, base: Option<std::path::PathBuf>) -> Option<Self> {
+        base.map(|dir| Self::read(strike, move || DiskStore::open(&dir)))
+    }
+
     pub(crate) fn start(strike: Strike) -> Self {
         Self::read(strike, DiskStore::from_environment)
     }
@@ -79,5 +83,23 @@ impl Preload {
             Err(e) => log::warn!("glyph preload read: {e}"),
         }
         cache.enable_persistence(store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_opens_disk_only_with_an_explicit_cache_root() {
+        let strike = crate::glyphs::strike(&crate::glyphs::MissingBoxes::new(1.), 1.);
+        assert!(Preload::snapshot(strike, None).is_none());
+        let base = std::env::temp_dir().join(format!("xiu-snapshot-opt-in-{}", std::process::id()));
+        let preload = Preload::snapshot(strike, Some(base.clone())).unwrap();
+        let (store, warm) = preload.0.unwrap().join().unwrap().unwrap();
+        assert!(warm.is_ok());
+        drop(store);
+        assert!(base.join("xiu").is_dir());
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

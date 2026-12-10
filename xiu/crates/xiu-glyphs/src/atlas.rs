@@ -8,6 +8,8 @@ use std::{collections::HashMap, sync::Arc};
 
 /// Two 512-square textures (R8 + RGBA8), 1.25 MiB together.
 pub const DEFAULT_GPU_BYTES: usize = 5 * 512 * 512;
+// 64 pages of 512² R8 + RGBA8 together are at most 80 MiB.
+const MAX_RENDER_PAGES: usize = 64;
 const MAX_PER_REGION: usize = 1024;
 const HALF_LIFE_FRAMES: u64 = 64;
 
@@ -28,6 +30,8 @@ pub enum CacheError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Placement {
     pub kind: Kind,
+    /// Texture page to bind for this draw.
+    pub page: usize,
     pub origin: [u32; 2],
     pub size: [u16; 2],
     pub left: i32,
@@ -68,6 +72,8 @@ struct Region {
     width: u16,
     height: u16,
     top: u32,
+    pin_frame: u64,
+    pins: usize,
 }
 
 impl Region {
@@ -79,11 +85,15 @@ impl Region {
             width: side,
             height,
             top: top.into(),
+            pin_frame: 0,
+            pins: 0,
         }
     }
 
     fn hit(&mut self, key: &GlyphKey, frame: u64) -> Option<Placement> {
+        self.start_pins(frame);
         let entry = self.entries.get_mut(key)?;
+        self.pins += usize::from(entry.last_frame != frame);
         entry.frequency = entry.frequency_at(frame).saturating_add(1);
         entry.last_frame = frame;
         #[cfg(not(target_arch = "wasm32"))]
@@ -94,11 +104,21 @@ impl Region {
         Some(entry.placement)
     }
 
+    fn start_pins(&mut self, frame: u64) {
+        if self.pin_frame != frame {
+            self.pin_frame = frame;
+            self.pins = 0;
+        }
+    }
+
     fn allocate(&mut self, size: Size, frame: u64) -> Result<Allocation, CacheError> {
         if self.entries.len() < MAX_PER_REGION
             && let Some(allocation) = self.allocator.allocate(size)
         {
             return Ok(allocation);
+        }
+        if self.pins == self.entries.len() {
+            return Err(CacheError::Full);
         }
         let mut victims: Vec<_> = self
             .entries
@@ -144,10 +164,13 @@ impl Region {
             return Err(CacheError::Full);
         }
         let size = size2(bitmap.width.into(), bitmap.height.into());
+        self.start_pins(frame);
         let allocation = self.allocate(size, frame)?;
+        self.pins += 1;
         let min = allocation.rectangle.min;
         let placement = Placement {
             kind: key.kind,
+            page: 0,
             origin: [min.x as u32, self.top + min.y as u32],
             size: [bitmap.width, bitmap.height],
             left: bitmap.left,
@@ -169,9 +192,13 @@ impl Region {
 }
 
 struct Atlas {
+    textures: Vec<TexturePage>,
+    pages: Pages,
+}
+
+struct TexturePage {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
-    regions: Regions,
 }
 
 struct Regions {
@@ -180,7 +207,7 @@ struct Regions {
     page: Region,
 }
 
-impl Atlas {
+impl TexturePage {
     fn new(device: &wgpu::Device, side: u16, format: wgpu::TextureFormat) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Xiu glyph atlas"),
@@ -199,10 +226,81 @@ impl Atlas {
         Self {
             view: texture.create_view(&Default::default()),
             texture,
-            regions: Regions::new(side),
         }
     }
 }
+struct Pages {
+    regions: Vec<Regions>,
+    side: u16,
+    limit: usize,
+}
+
+impl Pages {
+    fn new(side: u16, limit: usize) -> Self {
+        Self {
+            regions: vec![Regions::new(side)],
+            side,
+            limit,
+        }
+    }
+
+    fn hit(&mut self, key: &GlyphKey, frame: u64) -> Option<Placement> {
+        self.regions
+            .iter_mut()
+            .enumerate()
+            .find_map(|(page, regions)| {
+                let placement = regions.region(&key.glyph).hit(key, frame)?;
+                Some(Placement { page, ..placement })
+            })
+    }
+
+    fn insert(
+        &mut self,
+        key: &Arc<GlyphKey>,
+        bitmap: &Bitmap,
+        #[cfg(not(target_arch = "wasm32"))] record: &Arc<Record>,
+        frequency: u32,
+        frame: u64,
+    ) -> Result<Placement, CacheError> {
+        if bitmap.width > self.side || bitmap.height > self.side / 2 {
+            return Err(CacheError::Full);
+        }
+        let insert = |page: usize, regions: &mut Regions| {
+            let placement = regions.region(&key.glyph).insert(
+                key.clone(),
+                bitmap,
+                #[cfg(not(target_arch = "wasm32"))]
+                record.clone(),
+                frequency,
+                frame,
+            )?;
+            Ok(Placement { page, ..placement })
+        };
+        for (page, regions) in self.regions.iter_mut().enumerate().rev() {
+            if let Ok(placement) = insert(page, regions) {
+                return Ok(placement);
+            }
+        }
+        let page = self.regions.len();
+        if page == self.limit {
+            return Err(CacheError::Full);
+        }
+        let mut regions = Regions::new(self.side);
+        let placement = insert(page, &mut regions)?;
+        self.regions.push(regions);
+        Ok(placement)
+    }
+}
+
+impl Atlas {
+    fn new(device: &wgpu::Device, side: u16, format: wgpu::TextureFormat) -> Self {
+        Self {
+            textures: vec![TexturePage::new(device, side, format)],
+            pages: Pages::new(side, 1),
+        }
+    }
+}
+
 impl Regions {
     fn new(side: u16) -> Self {
         Self {
@@ -255,6 +353,16 @@ impl GlyphCache {
         })
     }
 
+    /// Start with one page per kind and allocate additional pages under pin pressure.
+    /// Explicit-budget callers of `new` retain their single-page bound.
+    pub fn for_renderer(device: &Arc<wgpu::Device>, queue: &wgpu::Queue) -> Self {
+        let mut cache =
+            Self::new(device, queue, DEFAULT_GPU_BYTES).expect("512-square atlas fits WebGL2");
+        cache.mask.pages.limit = MAX_RENDER_PAGES;
+        cache.colour.pages.limit = MAX_RENDER_PAGES;
+        cache
+    }
+
     fn atlas(&mut self, kind: Kind) -> &mut Atlas {
         match kind {
             Kind::Mask => &mut self.mask,
@@ -271,16 +379,33 @@ impl GlyphCache {
             Err(CacheError::WrongDevice)
         }
     }
+    /// First-page view for fixed-budget callers of `new`.
     pub fn view(
         &self,
         device: &wgpu::Device,
         kind: Kind,
     ) -> Result<&wgpu::TextureView, CacheError> {
+        self.page_view(device, kind, 0)
+    }
+
+    /// Bind the page in the returned placement. Existing views and coordinates
+    /// remain valid when another page is allocated.
+    pub fn page_view(
+        &self,
+        device: &wgpu::Device,
+        kind: Kind,
+        page: usize,
+    ) -> Result<&wgpu::TextureView, CacheError> {
         self.check(device)?;
-        Ok(match kind {
-            Kind::Mask => &self.mask.view,
-            Kind::Colour => &self.colour.view,
-        })
+        let atlas = match kind {
+            Kind::Mask => &self.mask,
+            Kind::Colour => &self.colour,
+        };
+        atlas
+            .textures
+            .get(page)
+            .map(|p| &p.view)
+            .ok_or(CacheError::Full)
     }
     /// Call once across both consumers, after submitting all preceding draws.
     pub fn begin_frame(&mut self) {
@@ -299,11 +424,30 @@ impl GlyphCache {
             return Err(CacheError::InvalidKey);
         }
         let frame = self.frame;
-        Ok(self
-            .atlas(key.kind)
+        Ok(self.atlas(key.kind).pages.hit(key, frame))
+    }
+
+    /// Refresh a prepared draw directly on its page. A missing or moved glyph
+    /// means the caller must prepare its geometry again.
+    pub fn repin(
+        &mut self,
+        device: &wgpu::Device,
+        key: &GlyphKey,
+        expected: Placement,
+    ) -> Result<bool, CacheError> {
+        self.check(device)?;
+        let frame = self.frame;
+        let pages = &mut self.atlas(key.kind).pages;
+        Ok(pages
             .regions
-            .region(&key.glyph)
-            .hit(key, frame))
+            .get_mut(expected.page)
+            .and_then(|regions| regions.region(&key.glyph).hit(key, frame))
+            .is_some_and(|p| {
+                Placement {
+                    page: expected.page,
+                    ..p
+                } == expected
+            }))
     }
 
     pub fn get(
@@ -316,8 +460,8 @@ impl GlyphCache {
             return Ok(found);
         }
         if let Glyph::Terminal { cell: [w, h], .. } = key.glyph {
-            let region = &self.atlas(key.kind).regions.terminal;
-            if w > region.width || h > region.height {
+            let side = self.atlas(key.kind).pages.side;
+            if w > side || h > side / 2 {
                 return Err(CacheError::Full);
             }
         }
@@ -333,6 +477,17 @@ impl GlyphCache {
         if !bitmap.valid(&key) {
             return Err(CacheError::InvalidImage);
         }
+        // A warm set can be installed into an already populated cache.
+        if restored_count != 0 {
+            for (page, regions) in self.atlas(key.kind).pages.regions.iter_mut().enumerate() {
+                if let Some(entry) = regions.region(&key.glyph).entries.get(&key) {
+                    return Ok(Placement {
+                        page,
+                        ..entry.placement
+                    });
+                }
+            }
+        }
         let frame = self.frame;
         let key = Arc::new(key);
         #[cfg(not(target_arch = "wasm32"))]
@@ -346,22 +501,25 @@ impl GlyphCache {
         #[cfg(target_arch = "wasm32")]
         let bitmap = &bitmap;
         let queue = self.queue.clone();
+        let device = self.device.clone();
         let atlas = self.atlas(key.kind);
-        let region = atlas.regions.region(&key.glyph);
-        if let Some(entry) = region.entries.get(&key) {
-            return Ok(entry.placement);
-        }
-        let placement = region.insert(
-            key.clone(),
+        let placement = atlas.pages.insert(
+            &key,
             bitmap,
             #[cfg(not(target_arch = "wasm32"))]
-            record.clone(),
+            &record,
             restored_count,
             frame,
         )?;
+        if placement.page == atlas.textures.len() {
+            let format = atlas.textures[0].texture.format();
+            atlas
+                .textures
+                .push(TexturePage::new(&device, atlas.pages.side, format));
+        }
         let [x, y] = placement.origin;
         let destination = wgpu::TexelCopyTextureInfo {
-            texture: &atlas.texture,
+            texture: &atlas.textures[placement.page].texture,
             mip_level: 0,
             origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
@@ -389,14 +547,13 @@ impl GlyphCache {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn residents(&self) -> impl Iterator<Item = &Arc<Record>> {
-        [
-            &self.mask.regions.terminal,
-            &self.mask.regions.page,
-            &self.colour.regions.terminal,
-            &self.colour.regions.page,
-        ]
-        .into_iter()
-        .flat_map(|r| r.entries.values().map(|e| &e.record))
+        self.mask
+            .pages
+            .regions
+            .iter()
+            .chain(&self.colour.pages.regions)
+            .flat_map(|regions| [&regions.terminal, &regions.page])
+            .flat_map(|r| r.entries.values().map(|e| &e.record))
     }
 }
 
@@ -404,6 +561,34 @@ impl GlyphCache {
 mod tests {
     use super::*;
     use crate::tests::{key, record};
+
+    #[test]
+    fn scale_two_screen_of_distinct_wide_cjk_cells_fits_across_pages() {
+        let side = (DEFAULT_GPU_BYTES / 5).isqrt() as u16;
+        let mut pages = Pages::new(side, MAX_RENDER_PAGES);
+        let (width, height) = (40, 44); // two 20px columns at 2x
+        let visible = (2560 / u32::from(width)) * (1400 / u32::from(height));
+        let mut placed = Vec::new();
+        for i in 0..visible {
+            let mut r = record(i, 1, width, height);
+            let key = Arc::make_mut(&mut Arc::get_mut(&mut r).unwrap().key);
+            key.strike.scale_bits = 2f64.to_bits();
+            key.strike.raster_version = crate::RasterVersion::Terminal(1);
+            key.glyph = Glyph::Terminal {
+                grapheme: char::from_u32(0x4e00 + i).unwrap().to_string().into(),
+                cell: [width, height],
+                source: [0; 32],
+            };
+            let placement = pages.insert(&r.key, &r.bitmap, &r, 1, 1).unwrap();
+            assert!(placement.origin[1] + u32::from(height) <= u32::from(side / 2));
+            placed.push((r.key.clone(), placement));
+        }
+        assert_eq!(placed.len(), 1984);
+        assert!(pages.regions.len() > 1);
+        for (key, placement) in placed {
+            assert_eq!(pages.hit(&key, 2), Some(placement));
+        }
+    }
 
     #[test]
     fn page_churn_cannot_take_terminal_texels() {

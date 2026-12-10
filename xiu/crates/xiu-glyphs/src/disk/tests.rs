@@ -197,6 +197,59 @@ fn new_strike_warms_immediately_and_only_its_own_checkpoints_age_records() {
 }
 
 #[test]
+fn active_strikes_interleave_and_abandoned_strikes_expire_on_consumer_saves() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let group = |face, n: usize, count| -> Vec<_> {
+        (0..n)
+            .map(|id| {
+                let mut r = record(id as u32, count, 8, 8);
+                Arc::make_mut(&mut Arc::get_mut(&mut r).unwrap().key)
+                    .strike
+                    .face_index = face;
+                r
+            })
+            .collect()
+    };
+    let a = group(1, PER_STRIKE, 100_000);
+    let b = group(2, PER_STRIKE, 100_000);
+    let c = group(3, 10, 1);
+    let current = c[0].key.strike;
+    let abandoned = a[0].key.strike;
+    store.save([a, b, c].concat()).unwrap();
+    assert_eq!(store.load(&[current]).unwrap().records.len(), 10);
+
+    for age in 1..=STRIKE_EXPIRE_AFTER {
+        store.save(group(3, PER_STRIKE, 1)).unwrap();
+        assert_eq!(store.load(&[current]).unwrap().records.len(), PER_STRIKE);
+        let old = store.load(&[abandoned]).unwrap();
+        assert_eq!(old.records.is_empty(), age == STRIKE_EXPIRE_AFTER);
+    }
+}
+
+#[test]
+fn digest_only_terminal_keys_never_enter_the_writer_or_pack() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let mut digest = record(1, 50_000, 8, 8);
+    let k = Arc::make_mut(&mut Arc::get_mut(&mut digest).unwrap().key);
+    k.strike.raster_version = crate::RasterVersion::Terminal(1);
+    k.glyph = Glyph::Terminal {
+        grapheme: "".into(),
+        cell: [8, 8],
+        source: [7; 32],
+    };
+    let writer = Writer::start(scratch.store(), SAVE_PERIOD).unwrap();
+    writer.track(&digest);
+    assert!(writer.entries.lock().unwrap().is_empty());
+    writer.finish().unwrap();
+    store.save(vec![digest, record(2, 1, 8, 8)]).unwrap();
+    let records = store.records().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].record.key.glyph, Glyph::Font(2));
+}
+
+#[test]
 fn changing_one_rasterizer_only_invalidates_its_own_pixels() {
     use crate::RasterVersion::{Page, Terminal};
     let scratch = Scratch::new();

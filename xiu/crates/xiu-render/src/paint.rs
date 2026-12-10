@@ -12,7 +12,7 @@ use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
-use xiu_glyphs::{GlyphCache, GlyphKey, Placement};
+use xiu_glyphs::{CacheError, GlyphCache, GlyphKey, Placement};
 use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
 use crate::backdrop::Backdrop;
@@ -221,6 +221,7 @@ pub struct Painter {
     /// hands them over with its schemes ([`Painter::set_schemes`]).
     text_listeners: Vec<TextShown>,
     prepared: PrepareCache,
+    warned_full: bool,
 }
 
 impl Painter {
@@ -254,6 +255,7 @@ impl Painter {
             backdrop: Backdrop::new(device, format),
             text_listeners: Vec::new(),
             prepared: PrepareCache::default(),
+            warned_full: false,
         }
     }
 
@@ -317,8 +319,12 @@ impl Painter {
     ) -> Result<(), String> {
         self.drawn = lay_out(view, self.cell(), self.margins(), self.scale);
         self.placements.clear();
+        self.text.begin_prepare();
+        let (cols, rows) = self.grid(size);
+        self.glyphs.prepare_cells(cols.saturating_mul(rows));
         let strike = strike(self.glyphs.as_ref(), self.scale);
         let mut bytes = Vec::new();
+        let mut full = 0;
         let mut skipped = 0;
         for q in &self.drawn {
             if q.left >= size.0 as f32 || q.top >= size.1 as f32 {
@@ -336,6 +342,10 @@ impl Painter {
                         placement = Some(p);
                         self.placements.insert(key, p);
                     }
+                    Err(CacheError::Full) => {
+                        full += 1;
+                        continue;
+                    }
                     Err(_) => {
                         skipped += 1;
                         continue;
@@ -344,7 +354,11 @@ impl Painter {
             }
             self.text.instance(&mut bytes, q, size, placement);
         }
-        self.text.upload(device, queue, &bytes);
+        self.text.upload(device, queue, cache, &bytes);
+        if full > 0 && !self.warned_full {
+            log::warn!("terminal atlas capacity exceeded, skipped {full} cells");
+            self.warned_full = true;
+        }
         if skipped > 0 {
             return Err(format!("{skipped} glyphs could not be placed"));
         }
@@ -397,7 +411,7 @@ impl Painter {
             && !self
                 .placements
                 .iter()
-                .all(|(key, p)| glyph_cache.lookup(device, key) == Ok(Some(*p)))
+                .all(|(key, p)| glyph_cache.repin(device, key, *p) == Ok(true))
         {
             cache.forget();
         }

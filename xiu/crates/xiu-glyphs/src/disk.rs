@@ -32,6 +32,8 @@ mod tests;
 
 const PACK_VERSION: u32 = 3;
 const EXPIRE_AFTER: u8 = 4;
+// Checkpoints with uses by the same consumer at other strikes.
+const STRIKE_EXPIRE_AFTER: u8 = 8;
 const PACK: &str = "warm.pack";
 const TEMP: &str = "warm.tmp";
 const PACK_BYTES: usize = 2 << 20;
@@ -47,6 +49,8 @@ struct Header {
     key: GlyphKey,
     count: u32,
     idle: u8,
+    #[serde(default)]
+    strike_idle: u8,
     width: u16,
     height: u16,
     left: i32,
@@ -57,6 +61,11 @@ struct SavedGlyph {
     record: Arc<Record>,
     count: u32,
     idle: u8,
+    strike_idle: u8,
+}
+
+fn replayable(key: &GlyphKey) -> bool {
+    !matches!(&key.glyph, Glyph::Terminal { grapheme, .. } if grapheme.is_empty())
 }
 
 fn consumer(key: &GlyphKey) -> usize {
@@ -70,6 +79,7 @@ fn encode(glyph: &SavedGlyph) -> io::Result<Vec<u8>> {
         key: (*glyph.record.key).clone(),
         count: glyph.count,
         idle: glyph.idle,
+        strike_idle: glyph.strike_idle,
         width: b.width,
         height: b.height,
         left: b.left,
@@ -90,7 +100,13 @@ fn decode(payload: &[u8]) -> Option<SavedGlyph> {
     }
     let (meta, pixels) = rest.split_at_checked(len)?;
     let h: Header = serde_json::from_slice(meta).ok()?;
-    if h.version != PACK_VERSION || h.count == 0 || h.idle >= EXPIRE_AFTER || !h.key.valid() {
+    if h.version != PACK_VERSION
+        || h.count == 0
+        || h.idle >= EXPIRE_AFTER
+        || h.strike_idle >= STRIKE_EXPIRE_AFTER
+        || !h.key.valid()
+        || !replayable(&h.key)
+    {
         return None;
     }
     let bitmap = Bitmap {
@@ -103,6 +119,7 @@ fn decode(payload: &[u8]) -> Option<SavedGlyph> {
     bitmap.valid(&h.key).then(|| SavedGlyph {
         count: h.count,
         idle: h.idle,
+        strike_idle: h.strike_idle,
         record: Arc::new(Record {
             key: Arc::new(h.key),
             pending: AtomicU32::new(0),
@@ -217,7 +234,7 @@ impl DiskStore {
         let _lock = self.lock()?;
         let mut records = self.records()?;
         records.retain(|r| strikes.contains(&r.record.key.strike));
-        records.sort_by_key(|r| (r.idle, Reverse(r.count)));
+        records.sort_by_key(|r| (r.strike_idle, r.idle, Reverse(r.count)));
         let mixed = records.iter().any(|r| consumer(&r.record.key) == 1)
             && records.iter().any(|r| consumer(&r.record.key) == 0);
         let shares = if mixed { 2 } else { 1 };
@@ -248,24 +265,29 @@ impl DiskStore {
             .map(|g| (g.record.key.clone(), g))
             .collect();
         let mut active = std::collections::HashSet::new();
+        let mut used_consumer = [false; 2];
         let sampled: Vec<_> = live
             .into_iter()
             .filter_map(|record| {
                 let delta = record.pending.load(Ordering::Relaxed);
-                if delta == 0 {
+                if delta == 0 || !replayable(&record.key) {
                     return None;
                 }
                 active.insert(record.key.strike);
+                used_consumer[consumer(&record.key)] = true;
                 Some((record, delta))
             })
             .collect();
         if sampled.is_empty() {
             return Ok(());
         }
-        // Only a checkpoint with uses of this exact strike advances its clock.
+        // Age glyphs on their own strike's clock, abandoned strikes on their consumer's.
         for g in unique.values_mut() {
             if active.contains(&g.record.key.strike) {
                 g.idle += 1;
+                g.strike_idle = 0;
+            } else if used_consumer[consumer(&g.record.key)] {
+                g.strike_idle += 1;
             }
         }
         for (record, delta) in &sampled {
@@ -275,6 +297,7 @@ impl DiskStore {
                     record: record.clone(),
                     count: 0,
                     idle: 0,
+                    strike_idle: 0,
                 });
             g.idle = 0;
             g.count = g.count.saturating_add(*delta);
@@ -283,7 +306,7 @@ impl DiskStore {
             if g.idle != 0 && active.contains(&g.record.key.strike) {
                 g.count = g.count.div_ceil(2);
             }
-            g.idle < EXPIRE_AFTER
+            g.idle < EXPIRE_AFTER && g.strike_idle < STRIKE_EXPIRE_AFTER
         });
         let mut ranked: Vec<_> = unique.into_values().collect();
         ranked.sort_unstable_by(|a, b| {
@@ -295,14 +318,14 @@ impl DiskStore {
         });
         // Interleave each strike's ranked list. A second window's prompt keeps
         // its share even if the writer's own strike has much higher counts.
-        // At equal rank admit current uses first; all pack caps still apply.
+        // Admit all active rounds before the remaining inactive rounds.
         let mut ranks = HashMap::new();
         let mut rounds: Vec<_> = ranked
             .into_iter()
             .map(|g| {
                 let strike = g.record.key.strike;
                 let next = ranks.entry(strike).or_insert(0usize);
-                let priority = (*next, !active.contains(&strike));
+                let priority = (!active.contains(&strike), *next);
                 *next += 1;
                 (priority, g)
             })
@@ -438,9 +461,16 @@ impl Writer {
         })
     }
     pub(crate) fn track(&self, record: &Arc<Record>) {
+        if !replayable(&record.key) {
+            return;
+        }
         let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= 8192 {
+        if entries.len() >= 8192 && entries.len() == entries.capacity() {
             entries.retain(|r| r.strong_count() != 0);
+            // With many live pages, reclaiming just one dead entry would
+            // otherwise rescan the whole list on the next allocation.
+            let headroom = entries.len() / 2;
+            entries.reserve(headroom);
         }
         entries.push(Arc::downgrade(record));
     }
