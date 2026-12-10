@@ -237,7 +237,10 @@ impl Xiu {
         let size = window.inner_size();
         let display = event_loop.owned_display_handle();
         // the system's fonts, read once, at the scale of the monitor the window opens on
-        let glyphs = Box::new(system_glyphs(window.scale_factor()));
+        let mut glyphs = Box::new(system_glyphs(window.scale_factor()));
+        if let Some(font) = glyphs.font_mut() {
+            font.prefetch_banner_faces();
+        }
         match Renderer::start(
             window.clone(),
             || display.clone(),

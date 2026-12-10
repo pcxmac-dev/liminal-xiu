@@ -116,6 +116,8 @@ pub struct FontGlyphs {
     grid: Option<fontdb::ID>,
     grid_face: ([u8; 32], u32),
     faces: HashMap<fontdb::ID, ([u8; 32], u32)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_hashes: HashMap<fontdb::ID, std::thread::JoinHandle<[u8; 32]>>,
     powerline_faces: Vec<fontdb::ID>,
     font_px: f32,
     cell: CellSize,
@@ -136,6 +138,8 @@ impl FontGlyphs {
             grid: None,
             grid_face: (xiu_glyphs::face_hash(b"no grid face"), 0),
             faces: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_hashes: HashMap::new(),
             powerline_faces: Vec::new(),
             font_px: font_px(scale),
             cell: CellSize {
@@ -233,16 +237,40 @@ impl FontGlyphs {
         buffer
     }
 
+    /// Hash the banner's fallback faces while the native window requests its GPU.
+    /// The worker reads the same immutable font bytes used by the rasterizer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prefetch_banner_faces(&mut self) {
+        let banner = self.shaped(xiu_core::title::APP_TITLE);
+        for glyph in banner.layout_runs().flat_map(|run| run.glyphs) {
+            let id = glyph.font_id;
+            if self.faces.contains_key(&id) || self.pending_hashes.contains_key(&id) {
+                continue;
+            }
+            if let Some(font) = self.fonts.get_font(id, cosmic_text::Weight::NORMAL)
+                && let Ok(worker) = std::thread::Builder::new()
+                    .name("Xiu banner font hash".into())
+                    .spawn(move || xiu_glyphs::face_hash(font.data()))
+            {
+                self.pending_hashes.insert(id, worker);
+            }
+        }
+    }
+
     fn face(&mut self, id: fontdb::ID) -> ([u8; 32], u32) {
         *self.faces.entry(id).or_insert_with(|| {
+            let index = self.fonts.db().face(id).expect("resolved face").index;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(worker) = self.pending_hashes.remove(&id)
+                && let Ok(hash) = worker.join()
+            {
+                return (hash, index);
+            }
             let font = self
                 .fonts
                 .get_font(id, cosmic_text::Weight::NORMAL)
                 .expect("resolved face");
-            (
-                xiu_glyphs::face_hash(font.data()),
-                self.fonts.db().face(id).expect("resolved face").index,
-            )
+            (xiu_glyphs::face_hash(font.data()), index)
         })
     }
 
@@ -1186,6 +1214,26 @@ mod tests {
         }
         out.extend(data);
         out
+    }
+
+    #[test]
+    fn banner_prefetch_supplies_the_rasterizers_exact_face_hash() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(test_font("Grid", '0', false, Some(true)));
+        let cjk = test_font("Banner fallback", '修', false, Some(false));
+        let expected = xiu_glyphs::face_hash(&cjk);
+        db.load_font_data(cjk);
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut glyphs = FontGlyphs::new(fonts, Some("Grid".into()), 1., "fixtures");
+        glyphs.prefetch_banner_faces();
+        let id = *glyphs
+            .pending_hashes
+            .keys()
+            .next()
+            .expect("banner fallback queued");
+        assert_eq!(glyphs.face(id), (expected, 0));
+        glyphs.prefetch_banner_faces();
+        assert!(glyphs.pending_hashes.is_empty());
     }
 
     #[test]
