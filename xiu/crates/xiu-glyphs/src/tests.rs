@@ -2,6 +2,7 @@ use super::*;
 pub(super) fn key(id: u32) -> GlyphKey {
     GlyphKey {
         strike: Strike {
+            raster_version: RasterVersion::Page(1),
             face_hash: face_hash(b"fixture face"),
             face_index: 0,
             pixel_size_bits: 16f32.to_bits(),
@@ -30,6 +31,10 @@ fn sha256_and_every_raster_input_distinguish_keys() {
     let page = key(0x1_0000);
     assert_eq!(page, key(0x1_0000));
     let terminal = GlyphKey {
+        strike: Strike {
+            raster_version: RasterVersion::Terminal(1),
+            ..page.strike
+        },
         glyph: Glyph::Terminal {
             grapheme: "a".into(),
             cell: [8, 16],
@@ -126,6 +131,7 @@ fn reject_inconsistent_bitmaps_and_unbounded_metadata() {
     k.kind = Kind::Colour;
     assert!(!b.valid(&k));
     k.kind = Kind::Mask;
+    k.strike.raster_version = RasterVersion::Terminal(1);
     k.glyph = Glyph::Terminal {
         grapheme: "a".into(),
         cell: [2, 3],
@@ -145,8 +151,7 @@ fn reject_inconsistent_bitmaps_and_unbounded_metadata() {
 pub(super) fn record(id: u32, count: u32, w: u16, h: u16) -> std::sync::Arc<crate::atlas::Record> {
     std::sync::Arc::new(crate::atlas::Record {
         key: key(id).into(),
-        count: count.into(),
-        saved: 0.into(),
+        pending: count.into(),
         bitmap: Bitmap {
             width: w,
             height: h,

@@ -1,18 +1,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::disk;
 use crate::{Bitmap, Glyph, GlyphKey, Kind, Rasterizer};
-use etagere::{AllocId, AtlasAllocator, size2};
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use etagere::{AllocId, Allocation, AtlasAllocator, Size, size2};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{collections::HashMap, sync::Arc};
 
 /// Two 512-square textures (R8 + RGBA8), 1.25 MiB together.
 pub const DEFAULT_GPU_BYTES: usize = 5 * 512 * 512;
 const MAX_PER_REGION: usize = 1024;
+const HALF_LIFE_FRAMES: u64 = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheError {
@@ -37,22 +34,32 @@ pub struct Placement {
     pub top: i32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Record {
-    #[cfg(not(target_arch = "wasm32"))]
     pub key: Arc<GlyphKey>,
-    pub count: AtomicU32,
-    /// Checkpoint high-water mark for merging increments from independent sessions.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub saved: AtomicU32,
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Actual uses since the last successful checkpoint. Preloading adds none.
+    pub pending: AtomicU32,
     pub bitmap: Bitmap,
 }
 
 struct Resident {
     allocation: AllocId,
     placement: Placement,
+    #[cfg(not(target_arch = "wasm32"))]
     record: Arc<Record>,
+    frequency: u16,
     last_frame: u64,
+}
+
+impl Resident {
+    fn frequency_at(&self, frame: u64) -> u16 {
+        let epochs = frame / HALF_LIFE_FRAMES - self.last_frame / HALF_LIFE_FRAMES;
+        if epochs >= u64::from(u16::BITS) {
+            0
+        } else {
+            self.frequency >> epochs
+        }
+    }
 }
 
 struct Region {
@@ -77,43 +84,67 @@ impl Region {
 
     fn hit(&mut self, key: &GlyphKey, frame: u64) -> Option<Placement> {
         let entry = self.entries.get_mut(key)?;
+        entry.frequency = entry.frequency_at(frame).saturating_add(1);
         entry.last_frame = frame;
-        // Only the frame owner writes counts. The persistence worker samples them.
-        let count = entry.record.count.load(Ordering::Relaxed);
-        entry
-            .record
-            .count
-            .store(count.saturating_add(1), Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if entry.record.pending.load(Ordering::Relaxed) < u32::MAX {
+            // Only the frame owner increments. The checkpoint worker can subtract.
+            entry.record.pending.fetch_add(1, Ordering::Relaxed);
+        }
         Some(entry.placement)
+    }
+
+    fn allocate(&mut self, size: Size, frame: u64) -> Result<Allocation, CacheError> {
+        if self.entries.len() < MAX_PER_REGION
+            && let Some(allocation) = self.allocator.allocate(size)
+        {
+            return Ok(allocation);
+        }
+        let mut victims: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.last_frame != frame)
+            .map(|(key, e)| {
+                (
+                    (e.frequency_at(frame), e.last_frame),
+                    key.clone(),
+                    e.allocation,
+                )
+            })
+            .collect();
+        if victims.is_empty() {
+            return Err(CacheError::Full);
+        }
+        victims.sort_unstable_by_key(|v| v.0);
+        // Try each prefix against the actual shelf layout. Only commit a prefix
+        // once the request fits, preserving pins, placements and unsaved hits on failure.
+        let mut trial = self.allocator.clone();
+        for (i, (_, _, id)) in victims.iter().enumerate() {
+            trial.deallocate(*id);
+            if let Some(allocation) = trial.allocate(size) {
+                self.allocator = trial;
+                for (_, key, _) in &victims[..=i] {
+                    self.entries.remove(key);
+                }
+                return Ok(allocation);
+            }
+        }
+        Err(CacheError::Full)
     }
 
     fn insert(
         &mut self,
         key: Arc<GlyphKey>,
         bitmap: &Bitmap,
-        record: Arc<Record>,
+        #[cfg(not(target_arch = "wasm32"))] record: Arc<Record>,
+        frequency: u32,
         frame: u64,
     ) -> Result<Placement, CacheError> {
         if bitmap.width > self.width || bitmap.height > self.height {
             return Err(CacheError::Full);
         }
         let size = size2(bitmap.width.into(), bitmap.height.into());
-        let allocation = loop {
-            if self.entries.len() < MAX_PER_REGION
-                && let Some(a) = self.allocator.allocate(size)
-            {
-                break a;
-            }
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.last_frame != frame)
-                .min_by_key(|(_, e)| (e.record.count.load(Ordering::Relaxed), e.last_frame))
-                .map(|(key, _)| key.clone())
-                .ok_or(CacheError::Full)?;
-            self.allocator
-                .deallocate(self.entries.remove(&victim).unwrap().allocation);
-        };
+        let allocation = self.allocate(size, frame)?;
         let min = allocation.rectangle.min;
         let placement = Placement {
             kind: key.kind,
@@ -127,6 +158,8 @@ impl Region {
             Resident {
                 allocation: allocation.id,
                 placement,
+                frequency: frequency.clamp(1, u16::MAX.into()) as u16,
+                #[cfg(not(target_arch = "wasm32"))]
                 record,
                 last_frame: frame,
             },
@@ -296,13 +329,10 @@ impl GlyphCache {
         }
         let frame = self.frame;
         let key = Arc::new(key);
+        #[cfg(not(target_arch = "wasm32"))]
         let record = Arc::new(Record {
-            #[cfg(not(target_arch = "wasm32"))]
             key: key.clone(),
-            count: AtomicU32::new(restored_count.max(1)),
-            #[cfg(not(target_arch = "wasm32"))]
-            saved: AtomicU32::new(restored_count),
-            #[cfg(not(target_arch = "wasm32"))]
+            pending: AtomicU32::new(u32::from(restored_count == 0)),
             bitmap,
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -315,7 +345,14 @@ impl GlyphCache {
         if let Some(entry) = region.entries.get(&key) {
             return Ok(entry.placement);
         }
-        let placement = region.insert(key.clone(), bitmap, record.clone(), frame)?;
+        let placement = region.insert(
+            key.clone(),
+            bitmap,
+            #[cfg(not(target_arch = "wasm32"))]
+            record.clone(),
+            restored_count,
+            frame,
+        )?;
         let [x, y] = placement.origin;
         let destination = wgpu::TexelCopyTextureInfo {
             texture: &atlas.texture,
@@ -367,6 +404,10 @@ mod tests {
         let mut regions = Regions::new(16);
         let r = record(1, 1, 16, 8);
         let prompt = Arc::new(GlyphKey {
+            strike: crate::Strike {
+                raster_version: crate::RasterVersion::Terminal(1),
+                ..key(1).strike
+            },
             glyph: Glyph::Terminal {
                 grapheme: "$".into(),
                 cell: [16, 8],
@@ -375,13 +416,19 @@ mod tests {
         });
         let place = regions
             .region(&prompt.glyph)
-            .insert(prompt.clone(), &r.bitmap, r.clone(), 1)
+            .insert(prompt.clone(), &r.bitmap, r.clone(), 1, 1)
             .unwrap();
         for frame in 2..80 {
             let page = record(frame, 1, 16, 8);
             let pos = regions
                 .region(&page.key.glyph)
-                .insert(page.key.clone(), &page.bitmap, page.clone(), frame.into())
+                .insert(
+                    page.key.clone(),
+                    &page.bitmap,
+                    page.clone(),
+                    1,
+                    frame.into(),
+                )
                 .unwrap();
             assert!(pos.origin[1] >= place.origin[1] + 8);
         }
@@ -389,11 +436,76 @@ mod tests {
     }
 
     #[test]
+    fn pinned_obstacle_preserves_victims_and_their_hits_on_full() {
+        let mut region = Region::new(64, 0);
+        let mut placements = Vec::new();
+        for id in 0..4 {
+            let r = record(id, 1, 16, 32);
+            let place = region
+                .insert(r.key.clone(), &r.bitmap, r.clone(), 1, 1)
+                .unwrap();
+            placements.push(place);
+        }
+        region.hit(&key(1), 2);
+        region.hit(&key(2), 3);
+        let big = record(4, 1, 64, 32);
+        assert_eq!(
+            region.insert(big.key.clone(), &big.bitmap, big.clone(), 1, 3),
+            Err(CacheError::Full)
+        );
+        for (id, place) in placements.into_iter().enumerate() {
+            assert_eq!(region.entries[&key(id as u32)].placement, place);
+        }
+        assert_eq!(
+            region.entries[&key(1)]
+                .record
+                .pending
+                .load(Ordering::Relaxed),
+            2
+        );
+        // Once the obstacle is unpinned the same request can reclaim all four.
+        region
+            .insert(big.key.clone(), &big.bitmap, big.clone(), 1, 4)
+            .unwrap();
+        assert_eq!(region.entries.len(), 1);
+    }
+
+    #[test]
+    fn stale_restored_and_accumulated_hits_yield_to_recent_use() {
+        let mut region = Region::new(64, 0);
+        let add = |region: &mut Region, id, frequency, frame| {
+            let r = record(id, 1, 16, 32);
+            region
+                .insert(r.key.clone(), &r.bitmap, r.clone(), frequency, frame)
+                .unwrap()
+        };
+        add(&mut region, 1, u32::MAX, 1);
+        add(&mut region, 2, 1, 1);
+        for _ in 0..4096 {
+            region.hit(&key(2), 1);
+        }
+        // Revisiting an old glyph counts just the aged history plus this hit.
+        let frame = 16 * HALF_LIFE_FRAMES;
+        region.hit(&key(2), frame);
+        assert_eq!(region.entries[&key(2)].frequency, 1);
+        for id in 3..=5 {
+            add(&mut region, id, 1, frame);
+        }
+        assert!(!region.entries.contains_key(&key(1)));
+        // The formerly hot glyph is now tied with its contemporaries.
+        for id in 3..=5 {
+            region.hit(&key(id), frame + 1);
+        }
+        add(&mut region, 6, 1, frame + 2);
+        assert!(!region.entries.contains_key(&key(2)));
+    }
+
+    #[test]
     fn eviction_respects_frequency_then_recency_and_frame_pins() {
         let mut region = Region::new(64, 0);
         let insert = |region: &mut Region, id, count, frame| {
             let r = record(id, count, 16, 32);
-            region.insert(r.key.clone(), &r.bitmap, r.clone(), frame)
+            region.insert(r.key.clone(), &r.bitmap, r.clone(), count, frame)
         };
         for (id, count, frame) in [(1, 9, 1), (2, 2, 2), (3, 2, 3), (4, 1, 4)] {
             insert(&mut region, id, count, frame).unwrap();
@@ -401,10 +513,7 @@ mod tests {
         insert(&mut region, 5, 1, 4).unwrap();
         assert!(!region.entries.contains_key(&key(2)));
         assert!(region.hit(&key(3), 4).is_some());
-        assert_eq!(
-            region.entries[&key(3)].record.count.load(Ordering::Relaxed),
-            3
-        );
+        assert_eq!(region.entries[&key(3)].frequency, 3);
         // Even the hottest older entry yields to this frame's three pins.
         insert(&mut region, 6, 1, 4).unwrap();
         assert!(!region.entries.contains_key(&key(1)));

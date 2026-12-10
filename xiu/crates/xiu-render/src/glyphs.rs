@@ -16,6 +16,10 @@ use std::collections::HashMap;
 
 use xiu_core::grid::CellSize;
 
+/// Version of terminal bitmaps in the shared glyph cache. Bump for changes to
+/// font selection, rasterization, placement or procedural symbols.
+pub const TERMINAL_RASTER_VERSION: u32 = 1;
+
 /// What draws one grapheme into a cell's box.
 pub trait GlyphSource {
     /// The size of one cell at the current scale, in physical pixels.

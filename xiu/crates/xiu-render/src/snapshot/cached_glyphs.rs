@@ -130,6 +130,7 @@ fn cached_quads_survive_eviction_and_warm_start() {
         .unwrap();
     let terminal = GlyphKey {
         strike: Strike {
+            raster_version: RasterVersion::Terminal(crate::glyphs::TERMINAL_RASTER_VERSION),
             face_hash: face_hash(b"snapshot"),
             face_index: 0,
             pixel_size_bits: 16f32.to_bits(),
@@ -147,6 +148,10 @@ fn cached_quads_survive_eviction_and_warm_start() {
         variations: Box::default(),
     };
     let page = GlyphKey {
+        strike: Strike {
+            raster_version: RasterVersion::Page(1),
+            ..terminal.strike
+        },
         glyph: Glyph::Font(1),
         kind: Kind::Colour,
         ..terminal.clone()
@@ -197,7 +202,7 @@ fn cached_quads_survive_eviction_and_warm_start() {
     let mask = cache.get(&device, &terminal, &mut miss).unwrap();
     check(draw(backend, &device, &queue, &cache, [mask, second]), 2);
     drop(cache); // normal exit flushes on the persistence thread
-    let warm = store.load(&[terminal.strike]).unwrap();
+    let warm = store.load(&[terminal.strike, page.strike]).unwrap();
     let mut cold = GlyphCache::new(&device, &queue, 5 * 16 * 16).unwrap();
     let report = warm.upload(&device, &mut cold).unwrap();
     assert_eq!((report.loaded, report.full), (2, 0));
@@ -240,7 +245,13 @@ fn measure_full_preload(
             pixels: vec![210; 32 * 32 * if k.kind == Kind::Mask { 1 } else { 4 }].into(),
         })
     };
+    let terminal = key.strike;
+    let page = Strike {
+        raster_version: RasterVersion::Page(1),
+        ..terminal
+    };
     for id in 0..64 {
+        key.strike = terminal;
         key.kind = Kind::Mask;
         key.glyph = Glyph::Terminal {
             grapheme: char::from_u32(32 + id).unwrap().to_string().into(),
@@ -248,6 +259,7 @@ fn measure_full_preload(
         };
         cache.get(device, &key, &mut raster).unwrap();
         key.kind = Kind::Colour;
+        key.strike = page;
         key.glyph = Glyph::Font(id);
         cache.get(device, &key, &mut raster).unwrap();
     }
@@ -256,7 +268,7 @@ fn measure_full_preload(
         .unwrap();
     cache.finish_persistence().unwrap();
     drop(cache);
-    let warm = store.load(&[key.strike]).unwrap();
+    let warm = store.load(&[terminal, page]).unwrap();
     let mut cache = GlyphCache::new(device, queue, DEFAULT_GPU_BYTES).unwrap();
     let start = Instant::now();
     let report = warm.upload(device, &mut cache).unwrap();

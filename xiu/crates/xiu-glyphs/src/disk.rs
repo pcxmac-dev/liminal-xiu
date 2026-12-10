@@ -30,7 +30,8 @@ use windows as private;
 #[cfg(test)]
 mod tests;
 
-const VERSION: u32 = 1;
+const PACK_VERSION: u32 = 2;
+const EXPIRE_AFTER: u8 = 4;
 const PACK: &str = "warm.pack";
 const TEMP: &str = "warm.tmp";
 const PACK_BYTES: usize = 2 << 20;
@@ -45,18 +46,30 @@ struct Header {
     version: u32,
     key: GlyphKey,
     count: u32,
+    idle: u8,
     width: u16,
     height: u16,
     left: i32,
     top: i32,
 }
 
-fn encode(record: &Record, count: u32) -> io::Result<Vec<u8>> {
-    let b = &record.bitmap;
+struct SavedGlyph {
+    record: Arc<Record>,
+    count: u32,
+    idle: u8,
+}
+
+fn consumer(key: &GlyphKey) -> usize {
+    usize::from(matches!(key.glyph, Glyph::Terminal { .. }))
+}
+
+fn encode(glyph: &SavedGlyph) -> io::Result<Vec<u8>> {
+    let b = &glyph.record.bitmap;
     let meta = serde_json::to_vec(&Header {
-        version: VERSION,
-        key: (*record.key).clone(),
-        count,
+        version: PACK_VERSION,
+        key: (*glyph.record.key).clone(),
+        count: glyph.count,
+        idle: glyph.idle,
         width: b.width,
         height: b.height,
         left: b.left,
@@ -69,7 +82,7 @@ fn encode(record: &Record, count: u32) -> io::Result<Vec<u8>> {
     Ok(payload)
 }
 
-fn decode(payload: &[u8]) -> Option<Arc<Record>> {
+fn decode(payload: &[u8]) -> Option<SavedGlyph> {
     let (len, rest) = payload.split_at_checked(4)?;
     let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
     if len > 4096 {
@@ -77,7 +90,7 @@ fn decode(payload: &[u8]) -> Option<Arc<Record>> {
     }
     let (meta, pixels) = rest.split_at_checked(len)?;
     let h: Header = serde_json::from_slice(meta).ok()?;
-    if h.version != VERSION || h.count == 0 || !h.key.valid() {
+    if h.version != PACK_VERSION || h.count == 0 || h.idle >= EXPIRE_AFTER || !h.key.valid() {
         return None;
     }
     let bitmap = Bitmap {
@@ -87,13 +100,14 @@ fn decode(payload: &[u8]) -> Option<Arc<Record>> {
         left: h.left,
         pixels: pixels.into(),
     };
-    bitmap.valid(&h.key).then(|| {
-        Arc::new(Record {
+    bitmap.valid(&h.key).then(|| SavedGlyph {
+        count: h.count,
+        idle: h.idle,
+        record: Arc::new(Record {
             key: Arc::new(h.key),
-            count: AtomicU32::new(h.count),
-            saved: AtomicU32::new(h.count),
+            pending: AtomicU32::new(0),
             bitmap,
-        })
+        }),
     })
 }
 
@@ -165,7 +179,7 @@ impl DiskStore {
         }
     }
 
-    fn records(&self) -> io::Result<Vec<Arc<Record>>> {
+    fn records(&self) -> io::Result<Vec<SavedGlyph>> {
         let file = match private::open_file(&self.path.join(PACK), false) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             other => other?,
@@ -202,23 +216,22 @@ impl DiskStore {
         let start = Instant::now();
         let _lock = self.lock()?;
         let mut records = self.records()?;
-        records.retain(|r| strikes.contains(&r.key.strike));
-        records.sort_by_key(|r| Reverse(r.count.load(Ordering::Relaxed)));
-        let consumer = |r: &Record| usize::from(matches!(r.key.glyph, Glyph::Terminal { .. }));
-        let mixed =
-            records.iter().any(|r| consumer(r) == 1) && records.iter().any(|r| consumer(r) == 0);
+        records.retain(|r| strikes.contains(&r.record.key.strike));
+        records.sort_by_key(|r| (r.idle, Reverse(r.count)));
+        let mixed = records.iter().any(|r| consumer(&r.record.key) == 1)
+            && records.iter().any(|r| consumer(&r.record.key) == 0);
         let shares = if mixed { 2 } else { 1 };
         let mut bytes = [0; 2];
         let mut glyphs = [0; 2];
         records.retain(|r| {
-            let i = consumer(r);
+            let i = consumer(&r.record.key);
             if glyphs[i] >= PRELOAD_GLYPHS / shares
-                || r.bitmap.pixels.len() > PRELOAD_BYTES / shares - bytes[i]
+                || r.record.bitmap.pixels.len() > PRELOAD_BYTES / shares - bytes[i]
             {
                 return false;
             }
             glyphs[i] += 1;
-            bytes[i] += r.bitmap.pixels.len();
+            bytes[i] += r.record.bitmap.pixels.len();
             true
         });
         Ok(WarmSet {
@@ -229,31 +242,71 @@ impl DiskStore {
 
     fn save(&self, live: Vec<Arc<Record>>) -> io::Result<()> {
         let _lock = self.lock()?;
-        let mut unique = HashMap::new();
-        for record in self.records()? {
-            let count = record.count.load(Ordering::Relaxed);
-            unique.insert(record.key.clone(), (record, count));
+        let mut unique: HashMap<_, _> = self
+            .records()?
+            .into_iter()
+            .map(|g| (g.record.key.clone(), g))
+            .collect();
+        let mut active = [false; 2];
+        let sampled: Vec<_> = live
+            .into_iter()
+            .filter_map(|record| {
+                let delta = record.pending.load(Ordering::Relaxed);
+                if delta == 0 {
+                    return None;
+                }
+                active[consumer(&record.key)] = true;
+                Some((record, delta))
+            })
+            .collect();
+        if sampled.is_empty() {
+            return Ok(());
         }
-        let mut sampled = Vec::with_capacity(live.len());
-        for record in live {
-            let count = record.count.load(Ordering::Relaxed);
-            let delta = count.saturating_sub(record.saved.load(Ordering::Relaxed));
-            let merged = unique
-                .get(&record.key)
-                .map_or(count, |(_, disk)| disk.saturating_add(delta).max(count));
-            sampled.push((record.clone(), count));
-            unique.insert(record.key.clone(), (record, merged));
+        // Only tick the clock for a consumer that actually drew glyphs.
+        for g in unique.values_mut() {
+            if active[consumer(&g.record.key)] {
+                g.idle += 1;
+            }
         }
+        for (record, delta) in &sampled {
+            let g = unique
+                .entry(record.key.clone())
+                .or_insert_with(|| SavedGlyph {
+                    record: record.clone(),
+                    count: 0,
+                    idle: 0,
+                });
+            g.idle = 0;
+            g.count = g.count.saturating_add(*delta);
+        }
+        unique.retain(|_, g| {
+            if g.idle != 0 && active[consumer(&g.record.key)] {
+                g.count = g.count.div_ceil(2);
+            }
+            g.idle < EXPIRE_AFTER
+        });
         let mut ranked: Vec<_> = unique.into_values().collect();
-        ranked.sort_by(|(a, na), (b, nb)| nb.cmp(na).then_with(|| a.key.cmp(&b.key)));
+        ranked.sort_unstable_by(|a, b| {
+            (a.idle, Reverse(a.count), &a.record.key).cmp(&(
+                b.idle,
+                Reverse(b.count),
+                &b.record.key,
+            ))
+        });
+        // Give each active strike a first choice before filling the rest by rank.
+        let mut represented = std::collections::HashSet::new();
+        let (first, rest): (Vec<_>, Vec<_>) = ranked.into_iter().partition(|g| {
+            g.idle == 0 && represented.insert((consumer(&g.record.key), g.record.key.strike))
+        });
         let mut counts = HashMap::new();
         let mut sizes = [0; 2];
         let mut totals = [0; 2];
         let temp = self.path.join(TEMP);
         let mut file = private::create_cache_file(&temp)?;
         let result = (|| {
-            for (r, uses) in ranked {
-                let client = usize::from(matches!(r.key.glyph, Glyph::Terminal { .. }));
+            for glyph in first.into_iter().chain(rest) {
+                let r = &glyph.record;
+                let client = consumer(&r.key);
                 let count = counts.entry((r.key.strike, client)).or_insert(0);
                 if *count >= PER_STRIKE
                     || totals[client] >= PER_CONSUMER
@@ -261,7 +314,7 @@ impl DiskStore {
                 {
                     continue;
                 }
-                let payload = encode(&r, uses)?;
+                let payload = encode(&glyph)?;
                 let len = payload.len() + 36;
                 if len > PACK_BYTES / 2 - sizes[client] {
                     continue;
@@ -280,8 +333,8 @@ impl DiskStore {
         if result.is_err() {
             fs::remove_file(temp)?;
         } else {
-            for (record, count) in sampled {
-                record.saved.store(count, Ordering::Relaxed);
+            for (record, delta) in sampled {
+                record.pending.fetch_sub(delta, Ordering::Relaxed);
             }
         }
         result
@@ -289,7 +342,7 @@ impl DiskStore {
 }
 
 pub struct WarmSet {
-    records: Vec<Arc<Record>>,
+    records: Vec<SavedGlyph>,
     pub read_time: Duration,
 }
 pub struct PreloadReport {
@@ -309,11 +362,11 @@ impl WarmSet {
         cache.check(device)?;
         let start = Instant::now();
         let (mut loaded, mut full) = (0, 0);
-        for r in self.records {
-            let r = Arc::try_unwrap(r)
+        for glyph in self.records {
+            let r = Arc::try_unwrap(glyph.record)
                 .ok()
                 .expect("warm set owns the decoded record");
-            match cache.upload((*r.key).clone(), r.bitmap, r.count.into_inner()) {
+            match cache.upload((*r.key).clone(), r.bitmap, glyph.count) {
                 Ok(_) => loaded += 1,
                 Err(CacheError::Full) => full += 1,
                 Err(e) => return Err(e),

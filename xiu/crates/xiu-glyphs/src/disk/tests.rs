@@ -34,13 +34,13 @@ fn disk_round_trip_rejects_damage_foreign_versions_and_changed_faces() {
     let store = scratch.store();
     let source = record(15, 11, 13, 19);
     let strike = source.key.strike;
-    let save = || store.save(vec![source.clone()]).unwrap();
+    let save = || store.save(vec![record(15, 11, 13, 19)]).unwrap();
     let load = || store.load(&[strike]).unwrap().records;
     save();
     let path = store.path.join(PACK);
     let original = fs::read(&path).unwrap();
-    assert_eq!(load()[0].bitmap, source.bitmap);
-    assert_eq!(load()[0].count.load(Ordering::Relaxed), 11);
+    assert_eq!(load()[0].record.bitmap, source.bitmap);
+    assert_eq!(load()[0].count, 11);
     assert!(
         store
             .load(&[Strike {
@@ -54,10 +54,10 @@ fn disk_round_trip_rejects_damage_foreign_versions_and_changed_faces() {
     let mut damaged = original.clone();
     *damaged.last_mut().unwrap() ^= 1;
     let mut foreign = original.clone();
-    // Preserve both the checksumming and framing of a valid older renderer.
+    // Preserve both the checksumming and framing of a foreign pack format.
     let at = foreign
         .windows(11)
-        .position(|s| s == b"\"version\":1")
+        .position(|s| s == b"\"version\":2")
         .unwrap();
     foreign[at + 10] = b'0';
     let digest = face_hash(&foreign[36..]);
@@ -87,14 +87,13 @@ fn two_writers_merge_and_recover_an_interrupted_temp() {
         }
     });
     let loaded = store.load(&[key(0).strike]).unwrap();
-    assert_eq!(
-        loaded
-            .records
-            .iter()
-            .map(|r| r.count.load(Ordering::Relaxed))
-            .collect::<Vec<_>>(),
-        [2, 1]
-    );
+    let mut keys: Vec<_> = loaded
+        .records
+        .iter()
+        .map(|g| g.record.key.glyph.clone())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, [Glyph::Font(1), Glyph::Font(2)]);
     assert!(!store.path.join(TEMP).exists());
 }
 
@@ -117,17 +116,12 @@ fn persistence_ranks_each_strike_and_bounds_file_and_preload() {
     store.save(entries).unwrap();
     let loaded = store.load(&strikes).unwrap();
     assert_eq!(loaded.records.len(), 128);
+    assert!(loaded.records.iter().all(|r| r.count >= 58));
     assert!(
         loaded
             .records
             .iter()
-            .all(|r| r.count.load(Ordering::Relaxed) >= 58)
-    );
-    assert!(
-        loaded
-            .records
-            .iter()
-            .map(|r| r.bitmap.pixels.len())
+            .map(|r| r.record.bitmap.pixels.len())
             .sum::<usize>()
             <= PRELOAD_BYTES
     );
@@ -140,10 +134,86 @@ fn persistence_ranks_each_strike_and_bounds_file_and_preload() {
         loaded
             .records
             .iter()
-            .map(|r| r.bitmap.pixels.len())
+            .map(|r| r.record.bitmap.pixels.len())
             .sum::<usize>(),
         loaded.read_time
     );
+}
+
+#[test]
+fn new_strike_warms_at_first_save_and_unused_residents_expire() {
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let mut old = Vec::new();
+    for face in 0..2 {
+        for id in 0..PER_STRIKE {
+            let mut r = record(id as u32, 100_000, 8, 8);
+            Arc::make_mut(&mut Arc::get_mut(&mut r).unwrap().key)
+                .strike
+                .face_index = face;
+            old.push(r);
+        }
+    }
+    store.save(old.clone()).unwrap();
+    let first_strike = old[0].key.strike;
+    let mut fresh = record(1, 1, 8, 8);
+    Arc::make_mut(&mut Arc::get_mut(&mut fresh).unwrap().key)
+        .strike
+        .face_hash = face_hash(b"updated face");
+    let strike = fresh.key.strike;
+    // The old bitmaps are still resident. Unsampled hits from the old zoom
+    // compete with the first draw at the new zoom in this very checkpoint.
+    for r in &old {
+        r.pending.store(1, Ordering::Relaxed);
+    }
+    old.push(fresh.clone());
+    store.save(old.clone()).unwrap();
+    assert_eq!(store.load(&[strike]).unwrap().records.len(), 1);
+    for idle in 1..=EXPIRE_AFTER {
+        fresh.pending.store(1, Ordering::Relaxed);
+        store.save(old.clone()).unwrap();
+        let stale = store.load(&[first_strike]).unwrap().records;
+        if idle < EXPIRE_AFTER {
+            assert!(!stale.is_empty());
+            assert_eq!(stale[0].idle, idle);
+            assert_eq!(stale[0].count, 100_001u32.div_ceil(1 << idle));
+        } else {
+            assert!(stale.is_empty());
+        }
+    }
+    assert_eq!(
+        store.load(&[strike]).unwrap().records[0].count,
+        1 + u32::from(EXPIRE_AFTER)
+    );
+}
+
+#[test]
+fn changing_one_rasterizer_only_invalidates_its_own_pixels() {
+    use crate::RasterVersion::{Page, Terminal};
+    let scratch = Scratch::new();
+    let store = scratch.store();
+    let page = record(1, 1, 8, 8);
+    let mut terminal = record(1, 1, 8, 8);
+    let key = Arc::make_mut(&mut Arc::get_mut(&mut terminal).unwrap().key);
+    key.strike.raster_version = Terminal(1);
+    key.glyph = Glyph::Terminal {
+        grapheme: "$".into(),
+        cell: [8, 8],
+    };
+    let original = key.strike;
+    let strike = |raster_version| Strike {
+        raster_version,
+        ..original
+    };
+    store.save(vec![page, terminal]).unwrap();
+    for (requested, expected) in [
+        ([strike(Terminal(2)), strike(Page(1))], Page(1)),
+        ([strike(Terminal(1)), strike(Page(2))], Terminal(1)),
+    ] {
+        let warm = store.load(&requested).unwrap();
+        assert_eq!(warm.records.len(), 1);
+        assert_eq!(warm.records[0].record.key.strike.raster_version, expected);
+    }
 }
 
 #[test]
@@ -153,10 +223,10 @@ fn concurrent_sessions_only_add_uses_since_their_last_checkpoint() {
     let key = key(1);
     store.save(vec![record(1, 10, 8, 8)]).unwrap();
     let load = || store.load(&[key.strike]).unwrap().records.pop().unwrap();
-    let a = load();
-    let b = load();
-    a.count.store(13, Ordering::Relaxed);
-    b.count.store(18, Ordering::Relaxed);
+    let a = load().record;
+    let b = load().record;
+    a.pending.store(3, Ordering::Relaxed);
+    b.pending.store(8, Ordering::Relaxed);
     thread::scope(|s| {
         for r in [&a, &b] {
             let writer = scratch.store();
@@ -165,7 +235,7 @@ fn concurrent_sessions_only_add_uses_since_their_last_checkpoint() {
     });
     store.save(vec![a]).unwrap();
     store.save(vec![b]).unwrap();
-    assert_eq!(load().count.load(Ordering::Relaxed), 21);
+    assert_eq!(load().count, 21);
 }
 
 #[test]
@@ -177,10 +247,7 @@ fn one_strike_keeps_its_hottest_64_and_each_consumer_has_a_byte_limit() {
         .unwrap();
     let warm = store.load(&[key(0).strike]).unwrap();
     assert_eq!(warm.records.len(), 64);
-    assert_eq!(
-        warm.records.last().unwrap().count.load(Ordering::Relaxed),
-        27
-    );
+    assert_eq!(warm.records.last().unwrap().count, 27);
     store
         .save((100..110).map(|id| record(id, 999, 512, 512)).collect())
         .unwrap();
@@ -188,7 +255,7 @@ fn one_strike_keeps_its_hottest_64_and_each_consumer_has_a_byte_limit() {
     assert_eq!(
         warm.records
             .iter()
-            .filter(|r| r.bitmap.width == 512)
+            .filter(|r| r.record.bitmap.width == 512)
             .count(),
         3
     );
@@ -257,12 +324,7 @@ fn periodic_worker_saves_while_idle_and_joins_on_exit() {
         assert!(Instant::now() < timeout);
         thread::sleep(Duration::from_millis(5));
     }
-    r.count.store(42, Ordering::Relaxed);
+    r.pending.fetch_add(39, Ordering::Relaxed);
     worker.finish().unwrap();
-    assert_eq!(
-        store.load(&[r.key.strike]).unwrap().records[0]
-            .count
-            .load(Ordering::Relaxed),
-        42
-    );
+    assert_eq!(store.load(&[r.key.strike]).unwrap().records[0].count, 42);
 }

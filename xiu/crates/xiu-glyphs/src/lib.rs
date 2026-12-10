@@ -15,7 +15,15 @@ pub fn face_hash(bytes: &[u8]) -> [u8; 32] {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum RasterVersion {
+    Terminal(u32),
+    Page(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Strike {
+    /// Owned by the caller. Bump when its rasterized pixels or placement change.
+    pub raster_version: RasterVersion,
     pub face_hash: [u8; 32],
     pub face_index: u32,
     /// Exact IEEE-754 bits of the positive, finite raster size and scale.
@@ -68,9 +76,12 @@ impl GlyphKey {
             && scale > 0.0
             && f32::from_bits(self.oblique_degrees_bits).is_finite()
             && self.variations.len() <= 64
-            && match &self.glyph {
-                Glyph::Terminal { grapheme, cell } => grapheme.len() <= 256 && !cell.contains(&0),
-                Glyph::Font(_) => true,
+            && match (&self.glyph, self.strike.raster_version) {
+                (Glyph::Terminal { grapheme, cell }, RasterVersion::Terminal(_)) => {
+                    grapheme.len() <= 256 && !cell.contains(&0)
+                }
+                (Glyph::Font(_), RasterVersion::Page(_)) => true,
+                _ => false,
             }
     }
 }
