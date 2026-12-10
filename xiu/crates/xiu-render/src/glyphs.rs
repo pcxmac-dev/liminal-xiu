@@ -156,6 +156,9 @@ impl GlyphSource for MissingBoxes {
         if grapheme.trim().is_empty() {
             return vec![0; usize::from(width) * usize::from(height)];
         }
+        if let Some(mask) = powerline(grapheme, width, height) {
+            return mask;
+        }
         log::debug!("no font draws {grapheme:?}: a hollow box instead");
         missing_box(width, height, missing_line(self.font_px))
     }
@@ -247,6 +250,60 @@ pub fn solid(width: u16, height: u16) -> Vec<u8> {
     vec![255; usize::from(width) * usize::from(height)]
 }
 
+pub(crate) fn is_powerline(text: &str) -> bool {
+    matches!(
+        text,
+        "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0b0}" | "\u{e0b1}" | "\u{e0b2}" | "\u{e0b3}"
+    )
+}
+
+/// Branch, line number and lock pictograms, and separators spanning the physical cell.
+/// Called only after the available fonts have missed the grapheme.
+pub fn powerline(grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
+    // Each byte describes one row of an original eight-pixel pictogram.
+    let rows: Option<[u8; 8]> = match grapheme {
+        "\u{e0a0}" => Some([0x60, 0x60, 0x26, 0x26, 0x2c, 0x38, 0x60, 0x60]),
+        "\u{e0a1}" => Some([0, 0x88, 0x88, 0x8e, 0x8a, 0xea, 0, 0]),
+        "\u{e0a2}" => Some([0x18, 0x24, 0x24, 0x7e, 0x7e, 0x66, 0x7e, 0]),
+        _ => None,
+    };
+    if let Some(rows) = rows {
+        let (w, h) = (usize::from(width), usize::from(height));
+        let mut pixels = vec![0; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                if rows[y * 8 / h] & (0x80 >> (x * 8 / w)) != 0 {
+                    pixels[y * w + x] = 255;
+                }
+            }
+        }
+        return Some(pixels);
+    }
+    let (left, outline) = match grapheme {
+        "\u{e0b0}" => (false, false),
+        "\u{e0b1}" => (false, true),
+        "\u{e0b2}" => (true, false),
+        "\u{e0b3}" => (true, true),
+        _ => return None,
+    };
+    let (w, h) = (usize::from(width), usize::from(height));
+    let mut pixels = vec![0; w * h];
+    let half = h.saturating_sub(1) / 2;
+    let stroke = w.div_ceil(half.max(1)).max(w.div_ceil(10));
+    for y in 0..h {
+        let edge = (w.saturating_sub(1) * y.min(h - 1 - y) + half / 2)
+            .checked_div(half)
+            .unwrap_or(w.saturating_sub(1));
+        for x in 0..w {
+            let u = if left { w - 1 - x } else { x };
+            if u <= edge && (!outline || edge - u < stroke) {
+                pixels[y * w + x] = 255;
+            }
+        }
+    }
+    Some(pixels)
+}
+
 /// What is drawn for a character no font has: a hollow box inset in the cell, its lines `line`
 /// pixels thick, so a missing glyph is seen as missing rather than as a blank.
 pub fn missing_box(width: u16, height: u16, line: u16) -> Vec<u8> {
@@ -321,6 +378,43 @@ mod tests {
         // too small for a box: nothing, never a panic
         assert!(missing_box(2, 2, 1).iter().all(|&c| c == 0));
         assert!(missing_box(0, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn powerline_fallback_spans_the_cell_and_defers_to_an_installed_glyph() {
+        let icons = ["\u{e0a0}", "\u{e0a1}", "\u{e0a2}"].map(|s| powerline(s, 8, 8).unwrap());
+        assert_eq!(
+            icons.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+        assert!(
+            icons
+                .iter()
+                .all(|image| image.contains(&255) && image.contains(&0))
+        );
+        let mut source = Layered::new(
+            Some(StubFont {
+                has: &["\u{e0b0}"],
+                scale: 1.0,
+            }),
+            MissingBoxes::new(1.0),
+        );
+        assert_eq!(source.rasterize("\u{e0b0}", 5, 5), vec![0xee; 25]);
+        for (right, left, outline) in [
+            ("\u{e0b0}", "\u{e0b2}", false),
+            ("\u{e0b1}", "\u{e0b3}", true),
+        ] {
+            let a = powerline(right, 5, 5).unwrap();
+            let b = source.rasterize(left, 5, 5);
+            for y in 0..5 {
+                for x in 0..5 {
+                    assert_eq!(a[5 * y + x], b[5 * y + 4 - x]);
+                }
+            }
+            assert_eq!((a[0], a[4], a[14], a[20]), (255, 0, 255, 255));
+            assert_eq!(a[10], if outline { 0 } else { 255 });
+            assert!(powerline(right, 0, 0).unwrap().is_empty());
+        }
     }
 
     /// A font with the graphemes `has`, each drawn as its first byte everywhere; its baseline 20.

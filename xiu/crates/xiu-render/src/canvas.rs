@@ -17,7 +17,7 @@ use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
 
 use crate::fonts::{FontGlyphs, FontOs, css_families};
 use crate::glyphs::{
-    Fallback, GlyphSource, Layered, NOTDEF_PROBE, is_notdef, missing_box, missing_line,
+    Fallback, GlyphSource, Layered, NOTDEF_PROBE, is_notdef, missing_box, missing_line, powerline,
 };
 
 /// Where the login serves the grid's font, relative to the page (/xiu/grid-font, or
@@ -171,7 +171,7 @@ pub struct CanvasGlyphs {
     given_baseline: Option<i32>,
     baseline: f64,
     /// the browser's .notdef in each box size, drawn once per scale
-    notdef: HashMap<(u16, u16), Vec<u8>>,
+    notdef: HashMap<(u16, u16, bool), Vec<u8>>,
 }
 
 impl CanvasGlyphs {
@@ -208,15 +208,19 @@ impl CanvasGlyphs {
     }
 
     /// The context's state as each drawing needs it (a canvas resized loses it).
-    fn prepare_context(&self) {
-        self.context.set_font(&self.font);
+    fn prepare_context(&self, powerline: bool) {
+        if powerline {
+            self.context.set_font(&format!("{}px 'Symbols Nerd Font Mono', 'Symbols Nerd Font', 'Cascadia Mono NF', 'Cascadia Code NF', 'Cascadia Mono PL', 'Cascadia Code PL', {}", self.font_px, css_families(self.os)));
+        } else {
+            self.context.set_font(&self.font);
+        }
         self.context.set_text_baseline("alphabetic");
         self.context.set_fill_style_str("#fff");
     }
 
     /// `text` drawn by the browser into a box of `width` x `height`, centred across, on the
     /// baseline: the coverage (the alpha of white drawn on a clear canvas).
-    fn draw(&mut self, text: &str, width: u16, height: u16) -> Vec<u8> {
+    fn draw(&mut self, text: &str, width: u16, height: u16, powerline: bool) -> Vec<u8> {
         let (w, h) = (u32::from(width), u32::from(height));
         let size = usize::from(width) * usize::from(height);
         if w == 0 || h == 0 {
@@ -226,7 +230,7 @@ impl CanvasGlyphs {
             self.canvas.set_width(self.canvas.width().max(w));
             self.canvas.set_height(self.canvas.height().max(h));
         }
-        self.prepare_context();
+        self.prepare_context(powerline);
         self.context
             .clear_rect(0.0, 0.0, f64::from(w), f64::from(h));
         // centred across its box: 修 in two cells, a Latin letter in one
@@ -265,7 +269,7 @@ impl GlyphSource for CanvasGlyphs {
         let px = font_px(scale);
         self.font_px = px;
         self.font = format!("{px}px {}", css_families(self.os));
-        self.prepare_context();
+        self.prepare_context(false);
         let height = (px * LINE_HEIGHT).round().max(1.0);
         let (width, baseline) = match self.context.measure_text("0") {
             Ok(m) => {
@@ -295,21 +299,25 @@ impl GlyphSource for CanvasGlyphs {
     }
 
     fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
-        let coverage = self.draw(grapheme, width, height);
+        let use_powerline = crate::glyphs::is_powerline(grapheme);
+        let coverage = self.draw(grapheme, width, height, use_powerline);
         if grapheme.trim().is_empty() {
             return coverage;
         }
         let line = missing_line(self.font_px);
-        let missing = || missing_box(width, height, line);
+        let missing = || {
+            powerline(grapheme, width, height).unwrap_or_else(|| missing_box(width, height, line))
+        };
         // nothing drawn for a character that is not blank: no font has it, as natively
         if coverage.iter().all(|&c| c == 0) {
             return missing();
         }
-        if !self.notdef.contains_key(&(width, height)) {
-            let reference = self.draw(NOTDEF_PROBE, width, height);
-            self.notdef.insert((width, height), reference);
+        let probe = (width, height, use_powerline);
+        if !self.notdef.contains_key(&probe) {
+            let reference = self.draw(NOTDEF_PROBE, width, height, use_powerline);
+            self.notdef.insert(probe, reference);
         }
-        if is_notdef(&coverage, &self.notdef[&(width, height)]) {
+        if is_notdef(&coverage, &self.notdef[&probe]) {
             log::debug!("the browser has no glyph for {grapheme:?}: a hollow box instead");
             return missing();
         }

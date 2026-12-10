@@ -113,6 +113,7 @@ pub struct FontGlyphs {
     fonts: FontSystem,
     swash: SwashCache,
     family: Option<String>,
+    powerline_family: Option<String>,
     font_px: f32,
     cell: CellSize,
     baseline: i32,
@@ -125,10 +126,24 @@ impl FontGlyphs {
     /// Draws with `fonts` in `family` (or its generic monospace) at `scale`; `what` names the
     /// fonts for the log.
     pub fn new(fonts: FontSystem, family: Option<String>, scale: f64, what: &'static str) -> Self {
+        let powerline_family = fonts
+            .db()
+            .faces()
+            .flat_map(|face| &face.families)
+            .map(|(name, _)| name)
+            .find(|name| {
+                let name = name.to_ascii_lowercase();
+                name.contains("nerd font")
+                    || name.contains("powerline")
+                    || name.ends_with(" nf")
+                    || name.ends_with(" pl")
+            })
+            .cloned();
         let mut glyphs = FontGlyphs {
             fonts,
             swash: SwashCache::new(),
             family,
+            powerline_family,
             font_px: font_px(scale),
             cell: CellSize {
                 width: 1,
@@ -183,8 +198,12 @@ impl FontGlyphs {
     /// `text` shaped on one line at the current size, in the grid's font (and, for what it
     /// lacks, cosmic-text's fallback among the fonts it holds).
     fn shaped(&mut self, text: &str) -> Buffer {
-        let family = self.family.clone();
-        let attrs = match &family {
+        let family = if crate::glyphs::is_powerline(text) {
+            self.powerline_family.as_ref().or(self.family.as_ref())
+        } else {
+            self.family.as_ref()
+        };
+        let attrs = match family {
             Some(name) => Attrs::new().family(Family::Name(name)),
             None => Attrs::new().family(Family::Monospace),
         };
