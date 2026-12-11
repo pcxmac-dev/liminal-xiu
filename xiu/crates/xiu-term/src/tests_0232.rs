@@ -267,7 +267,7 @@ fn the_written_cells_mark_holds_after_generated_streams() {
             let end = (i + n).min(s.len());
             t.advance(&s[i..end]);
             for _ in 0..rng.below(6) {
-                feed(&mut t, rng.pick(&extra));
+                feed(&mut t, rng.pick::<&str>(&extra));
             }
             crate::tests::invariants(&t);
             if rng.below(15) == 0 {

@@ -13,7 +13,7 @@
 //! the shell chooses among them (`scheme set`: [`Renderer::set_scheme`]), and xiu-scheme's host
 //! runs the one chosen ([`paint`]).
 
-use std::{fmt, sync::Arc};
+use std::fmt;
 use xiu_glyphs::GlyphCache;
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
@@ -80,7 +80,7 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
 /// painter that draws the shell on it.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
-    device: Arc<wgpu::Device>,
+    device: xiu_glyphs::SharedDevice,
     glyph_cache: GlyphCache,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -333,7 +333,7 @@ impl Renderer {
             config.width,
             config.height
         );
-        let device = Arc::new(device);
+        let device = xiu_glyphs::SharedDevice::new(device);
         #[allow(unused_mut)]
         let mut glyph_cache = GlyphCache::for_renderer(&device, &queue);
         #[cfg(not(target_arch = "wasm32"))]

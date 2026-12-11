@@ -1042,7 +1042,7 @@ fn reflow_a_b_a_restores_every_logical_line() {
         });
         let mut s = String::new();
         for _ in 0..rng.below(60) {
-            s.push_str(rng.pick(&words));
+            s.push_str(rng.pick::<&str>(&words));
             if rng.below(6) == 0 {
                 s.push_str("\r\n");
             }

@@ -316,10 +316,19 @@ impl Regions {
     }
 }
 
+/// The device as the cache shares it: an `Arc` on native, where the disk
+/// preload may hand it across threads, and an `Rc` on the web, where wgpu's
+/// device is neither `Send` nor `Sync` and everything runs on one thread.
+/// The cache checks device identity by this allocation.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedDevice = Arc<wgpu::Device>;
+#[cfg(target_arch = "wasm32")]
+pub type SharedDevice = std::rc::Rc<wgpu::Device>;
+
 /// Share this object among all painters using the device/queue pair returned
 /// by request_device. Font keys are portable. Views and placements are local.
 pub struct GlyphCache {
-    device: Arc<wgpu::Device>,
+    device: SharedDevice,
     queue: wgpu::Queue,
     mask: Atlas,
     colour: Atlas,
@@ -330,7 +339,7 @@ pub struct GlyphCache {
 
 impl GlyphCache {
     pub fn new(
-        device: &Arc<wgpu::Device>,
+        device: &SharedDevice,
         queue: &wgpu::Queue,
         budget: usize,
     ) -> Result<Self, CacheError> {
@@ -355,7 +364,7 @@ impl GlyphCache {
 
     /// Start with one page per kind and allocate additional pages under pin pressure.
     /// Explicit-budget callers of `new` retain their single-page bound.
-    pub fn for_renderer(device: &Arc<wgpu::Device>, queue: &wgpu::Queue) -> Self {
+    pub fn for_renderer(device: &SharedDevice, queue: &wgpu::Queue) -> Self {
         let mut cache =
             Self::new(device, queue, DEFAULT_GPU_BYTES).expect("512-square atlas fits WebGL2");
         cache.mask.pages.limit = MAX_RENDER_PAGES;
