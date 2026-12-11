@@ -76,6 +76,12 @@ def served_mail(folder):
 
 
 @pytest.fixture(autouse=True)
+def _a_sealing_key_of_the_tests_own(tmp_path, monkeypatch):
+    """0.23.4 (G2): the kept passwords are sealed with a key in the test's own folder, never this account's."""
+    monkeypatch.setenv("LIMINAL_SEAL_DIR", str(tmp_path / "seal"))
+
+
+@pytest.fixture(autouse=True)
 def _not_this_machines_mail_account(monkeypatch):
     """The tests never read this machine's mail account: no saved user variables, no secret store, no SMTP
     variables in the environment (the stand-in mailers say what they are)."""

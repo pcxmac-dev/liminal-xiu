@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 from . import crypto
-from .users import CONTROL, now_iso
+from .users import CONTROL, now_iso, private_file
 
 PAIR_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")  # massive-account-api-key, claude-account-name
 # 0.17.7 (Monday list item 21; the user, 2026-11-19: "preferences, keys, licenses all get stored in the individual's
@@ -81,7 +81,7 @@ class KeyPairStore:
 
     def __init__(self, path: Path, vault_key: bytes):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        private_file(self.path)  # 0.23.4 (G2): this account's alone
         self._key = vault_key
         self._lock = threading.Lock()
         self._con = sqlite3.connect(str(self.path), check_same_thread=False)

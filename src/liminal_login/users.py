@@ -10,7 +10,9 @@ name and the password. Nothing in the file opens a vault without the password. T
 are each user's own store (vault.py)."""
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -179,17 +181,75 @@ def _material(name: str, password: str) -> tuple:
     return salt, kdf, crypto.verifier(unlock), nonce, wrapped, unlock, vault_key
 
 
+SEALED = "sealed1:"  # 0.23.4 (G2): a kept password sealed with this account's key, never in the clear
+SEAL_DIR = "LIMINAL_SEAL_DIR"  # where the sealing key is kept: ~/.liminal/seal by default, never beside users.db
+JOURNALS = ("-wal", "-shm", "-journal")  # SQLite's files beside a database, made with its mode
+
+
+def private_file(path: Path) -> None:
+    """0.23.4 (Grok Bot's G2): a database file of the login kept this account's alone, made so before SQLite opens it.
+    Its folder: off Windows 0700 (an older login's too); on Windows a new one gets the private list (SYSTEM,
+    Administrators and this account), an existing one keeps its own (the profile's, private already). The file and its
+    journals: 0600 off Windows, made so before anything is written."""
+    path = Path(path)
+    folder = path.parent
+    if not folder.exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            try:
+                from liminal_libs.logbook import winacl
+
+                winacl.make_private(folder)
+            except FileExistsError:
+                pass
+            except OSError:
+                folder.mkdir(exist_ok=True)
+        else:
+            folder.mkdir(exist_ok=True, mode=0o700)
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(folder, 0o700)
+    except OSError:  # a folder of another account's, given by a plugin: its own mode stays
+        pass
+    try:
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    except OSError:  # one SQLite cannot open either: it says so itself
+        return
+    for p in (path, *(path.with_name(path.name + j) for j in JOURNALS)):
+        try:
+            os.chmod(p, 0o600)
+        except OSError:  # not there (a journal), or not this account's
+            pass
+
+
+def _seal_key() -> bytes:
+    """This account's sealing key (G2): 32 bytes kept owner-only under LIMINAL_SEAL_DIR (~/.liminal/seal), apart from
+    the users' file, so a copy of users.db alone opens no vault."""
+    from liminal_libs import config, host
+
+    where = Path(config.setting(SEAL_DIR) or Path.home() / ".liminal" / "seal")
+    return bytes.fromhex(host.owner_key(where / "key").decode("ascii"))
+
+
+def kept_password(key: str) -> bool:
+    """Whether a value of the login's own (`key`) is a password it keeps: the secret user's, a passwordless user's."""
+    return key == SECRET_KEYS[1] or key.startswith(PASSWORDLESS)
+
+
 class UserStore:
     """The users' file. One connection, used from the server's threads under a lock."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        private_file(self.path)
         self._lock = threading.Lock()
+        self._key: bytes | None = None
         self._con = sqlite3.connect(str(self.path), check_same_thread=False)
         self._con.row_factory = sqlite3.Row
         with self._lock:
             self._con.executescript(SCHEMA)
+            self._seal_kept()
             have = {r["name"] for r in self._con.execute("PRAGMA table_info(users)")}
             for column, kind in ADDED_COLUMNS:
                 if column not in have:
@@ -336,7 +396,42 @@ class UserStore:
     def setting(self, key: str) -> str | None:
         with self._lock:
             row = self._con.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else None
+        return self._unsealed(key, row["value"]) if row else None
+
+    # 0.23.4 (Grok Bot's G2): the passwords kept here are sealed with this account's key (AES-GCM, the setting's key as
+    # its associated data, so a value moved to another key does not open), never in the clear --------------------------
+    def _sealing_key(self) -> bytes:
+        if self._key is None:
+            self._key = _seal_key()
+        return self._key
+
+    def _sealed(self, key: str, value: str) -> str:
+        if not kept_password(key) or str(value).startswith(SEALED):
+            return str(value)
+        nonce, sealed = crypto.seal(self._sealing_key(), str(value).encode("utf-8"), key.encode("utf-8"))
+        return SEALED + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+
+    def _unsealed(self, key: str, value):
+        """A value as kept, opened when it is a sealed password; None when it cannot be (another account's key, a
+        key lost): that user is then one with a password of their own, refused without it."""
+        if value is None or not kept_password(key) or not str(value).startswith(SEALED):
+            return value
+        try:
+            raw = base64.urlsafe_b64decode(str(value)[len(SEALED):].encode("ascii"))
+            n = crypto.NONCE_BYTES
+            return crypto.unseal(self._sealing_key(), raw[:n], raw[n:], key.encode("utf-8")).decode("utf-8")
+        except Exception:
+            return None
+
+    def _seal_kept(self) -> None:
+        """(under the lock, at the start) Every password an older login kept in the clear, sealed in place."""
+        rows = self._con.execute("SELECT key, value FROM settings WHERE key = ? OR key LIKE ?",
+                                 (SECRET_KEYS[1], PASSWORDLESS + "%")).fetchall()
+        clear = [(r["key"], r["value"]) for r in rows if r["value"] and not str(r["value"]).startswith(SEALED)]
+        for key, value in clear:
+            self._put_setting(key, value)
+        if clear:
+            self._con.commit()
 
     def setting_keys(self, prefix: str) -> list[str]:
         """The keys of the login's own values that begin with `prefix` (0.18.0: what its plugins keep), in order."""
@@ -354,7 +449,7 @@ class UserStore:
         """Under the lock, uncommitted: a value of the login's own."""
         self._con.execute("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
                           "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                          (key, str(value), now_iso()))
+                          (key, self._sealed(key, value), now_iso()))
 
     def _made_with(self, writes) -> None:
         """A user made (or moved onto a new password) and its password kept, all in one transaction (the review of
@@ -380,8 +475,8 @@ class UserStore:
         return kept[0] if kept else SECRET_NAME
 
     def make_secret(self, legacy: tuple[str, ...] = ()) -> tuple[str, str]:
-        """The secret user made, its name and a random password kept here (the password in the clear: anyone who has
-        this file can open that user's store; keep nothing of value there). A user of that name made with one of the
+        """The secret user made, its name and a random password kept here (0.23.4: sealed with this account's key,
+        G2; before, in the clear). A user of that name made with one of the
         `legacy` passwords (0.14.0 wrote one in its code) moves onto the new one, its pairs kept; one with a password of
         their own: ValueError, nothing kept."""
         import secrets as _secrets
@@ -428,14 +523,15 @@ class UserStore:
         taken = {n.lower() for n in out}
         for row in rows:
             name = row["name"] or row["key"][len(PASSWORDLESS):]
-            if name and row["value"] and name.lower() not in taken:
-                out[name] = row["value"]
+            value = self._unsealed(row["key"], row["value"])
+            if name and value and name.lower() not in taken:
+                out[name] = value
                 taken.add(name.lower())
         return out
 
     def make_passwordless(self, name: str = DEFAULT_NAME) -> tuple[str, str]:
         """A user in without a password, made as the secret user is: `name` created with a random password kept here
-        (in the clear, like the secret user's: keep nothing of value in its store). Made already: what is kept. A user
+        (sealed, like the secret user's, 0.23.4). Made already: what is kept. A user
         of that name with a password of their own: ValueError, nothing kept."""
         import secrets as _secrets
 

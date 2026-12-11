@@ -466,7 +466,7 @@ def test_the_floor_is_the_one_pip_is_asked_for():
 
     asked = re.search(r'"liminal-libs>=([0-9.]+)"', (Path(__file__).resolve().parents[1] / "pyproject.toml")
                       .read_text(encoding="utf-8"))
-    assert asked and asked.group(1) == app_mod.LIBS_FLOOR == "1.116.1"
+    assert asked and asked.group(1) == app_mod.LIBS_FLOOR == "1.119.0"
 
 
 def test_serve_stamps_its_own_records(tmp_path, monkeypatch, installed_logs):

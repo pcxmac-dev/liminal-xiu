@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.23.4 (2026-12-10)
+
+Grok Bot's G1 and G2 (high, audits/2026-12-06 core-a-01, core-a-02): the login is this OS account's alone.
+
+- G1: a sign-in without a password (the secret user, `default`, the other passwordless users) and every other "only
+  someone at this machine" step now also need the request's program to run as this OS account (liminal-libs 1.119.0
+  `web.this_account`: the socket table's owner of the connection's other end). Another account's program on
+  127.0.0.1 gets 403. The libs floor is now 1.119.0.
+- G2: the passwords the login keeps for its passwordless users are sealed (AES-GCM) with this account's key, kept
+  owner-only in `~/.liminal/seal/key` (LIMINAL_SEAL_DIR), apart from users.db; a copy of users.db alone opens no
+  vault. Passwords an older login kept in the clear are sealed the first time 0.23.4 opens the file.
+- G2: users.db, each vault and their folders are this account's alone: 0600/0700 off Windows (fixed on older
+  installs too); a new folder on Windows gets the private list. The same covers a place plugin-xiu-datastore gives.
+
 ## 0.23.3 (2026-12-08)
 
 The user's picks of 2026-12-07 for the symbols as the window's controls (answers.md beside the 0.23.2+controls logs):

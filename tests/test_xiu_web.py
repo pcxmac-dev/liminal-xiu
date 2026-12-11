@@ -248,7 +248,7 @@ def test_the_versions_agree():
     tomllib = pytest.importorskip("tomllib")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     cargo = tomllib.loads((ROOT / "xiu" / "Cargo.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.23.3"
+    assert project["project"]["version"] == __version__ == cargo["workspace"]["package"]["version"] == "0.23.4"
     assert "static/xiu/*" in project["tool"]["setuptools"]["package-data"]["liminal_login"]
     # the oldest Rust the workspace names is the one the README gives and the one CI's xiu-msrv job installs (read
     # from Cargo.toml there); cosmic-text 0.19, locked through glyphon 0.12, needs 1.89
