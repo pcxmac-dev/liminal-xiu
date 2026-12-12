@@ -1,0 +1,372 @@
+//! Damage is relative to the pixels in one persistent console, independent of its panel.
+
+use crate::CellLook;
+use std::ops::Range;
+use wgpu::util::DeviceExt;
+use xiu_term::{CursorShape, Term};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Repaint {
+    None,
+    Rows(Vec<usize>),
+    All,
+}
+
+impl Repaint {
+    pub(crate) fn rows(&self, count: usize) -> impl Iterator<Item = usize> + '_ {
+        let all = if *self == Self::All { 0..count } else { 0..0 };
+        let rows: &[usize] = match self {
+            Self::Rows(rows) => rows,
+            _ => &[],
+        };
+        all.chain(rows.iter().copied())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct SurfaceState {
+    identity: u64,
+    grid: (usize, usize),
+    size: (u32, u32),
+    scale: f64,
+    screen_damage: u32,
+    palette: [[u8; 3]; 256],
+    defaults: ([u8; 3], [u8; 3], [u8; 3]),
+    reverse: bool,
+}
+
+impl SurfaceState {
+    fn new(term: &Term, look: CellLook, size: (u32, u32), scale: f64) -> Self {
+        Self {
+            identity: look.identity,
+            grid: (term.cols(), term.rows()),
+            size,
+            scale,
+            screen_damage: term.screen_damage(),
+            palette: std::array::from_fn(|i| term.palette(i as u8)),
+            defaults: term.default_colors(),
+            reverse: term.modes().reverse,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Cursor {
+    row: usize,
+    col: usize,
+    style: (CursorShape, bool),
+    visible: bool,
+    look_visible: bool,
+    blink_on: bool,
+}
+
+impl Cursor {
+    fn new(term: &Term, look: CellLook) -> Self {
+        Self {
+            row: term.cursor().row,
+            col: term.cursor().col,
+            style: term.cursor_style(),
+            visible: term.modes().cursor_visible,
+            look_visible: look.cursor_visible,
+            blink_on: look.blink_on,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Painted {
+    surface: SurfaceState,
+    cursor: Cursor,
+    rows: Vec<u32>,
+}
+
+impl Painted {
+    pub(crate) fn capture(term: &Term, look: CellLook, size: (u32, u32), scale: f64) -> Self {
+        Self {
+            surface: SurfaceState::new(term, look, size, scale),
+            cursor: Cursor::new(term, look),
+            rows: (0..term.rows()).map(|r| term.row(r).damage).collect(),
+        }
+    }
+}
+
+pub(crate) fn damage_plan(
+    last: Option<&Painted>,
+    term: &Term,
+    look: CellLook,
+    size: (u32, u32),
+    scale: f64,
+) -> Repaint {
+    let Some(last) = last else {
+        return Repaint::All;
+    };
+    if last.surface != SurfaceState::new(term, look, size, scale) {
+        return Repaint::All;
+    }
+    let cursor = Cursor::new(term, look);
+    let moved = cursor != last.cursor;
+    let rows: Vec<_> = (0..term.rows())
+        .filter(|&r| {
+            term.row(r).damage != last.rows[r] || moved && (r == cursor.row || r == last.cursor.row)
+        })
+        .collect();
+    if rows.is_empty() {
+        Repaint::None
+    } else {
+        Repaint::Rows(rows)
+    }
+}
+
+pub(crate) fn row_band(row: usize, top: u32, cell_height: u32, height: u32) -> Range<u32> {
+    let y = top.saturating_add((row as u32).saturating_mul(cell_height));
+    y.min(height)..y.saturating_add(cell_height).min(height)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Panel {
+    /// Column-major, operating on a unit quad already mapped to clip space.
+    pub(crate) transform: [[f32; 4]; 4],
+}
+
+impl Panel {
+    pub(crate) const IDENTITY: Self = Self {
+        transform: [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ],
+    };
+    fn wants_mips(self) -> bool {
+        self.transform != Self::IDENTITY.transform
+    }
+
+    fn bytes(self) -> [u8; 64] {
+        let mut bytes = [0; 64];
+        for (word, value) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.transform.into_iter().flatten())
+        {
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+pub(crate) struct Console {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    bindings: wgpu::BindGroup,
+    mips: Vec<Mip>,
+}
+
+struct Mip {
+    target: wgpu::TextureView,
+    source: wgpu::BindGroup,
+}
+
+pub(crate) struct PanelPass {
+    pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    panel: Panel,
+    downsample: wgpu::RenderPipeline,
+    linear: wgpu::Sampler,
+}
+
+impl PanelPass {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let pipeline = |label, wgsl: &'static str, blend| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("panel transform"),
+            contents: &Panel::IDENTITY.bytes(),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Self {
+            pipeline: pipeline(
+                "console panel",
+                include_str!("panel.wgsl"),
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
+            uniform,
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor::default()),
+            panel: Panel::IDENTITY,
+            downsample: pipeline("console downsample", include_str!("console.wgsl"), None),
+            linear: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("console box average"),
+                min_filter: wgpu::FilterMode::Linear,
+                mag_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub(crate) fn create_console(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> Console {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("console pixels"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: size.0.max(size.1).ilog2() + 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | if cfg!(test) {
+                    wgpu::TextureUsages::COPY_SRC
+                } else {
+                    wgpu::TextureUsages::empty()
+                },
+            view_formats: &[],
+        });
+        let level = |base_mip_level| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let view = level(0);
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("panel pixels and transform"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        let mut mips = Vec::new();
+        for i in 1..texture.mip_level_count() {
+            let previous = mips.last().map_or(&view, |m: &Mip| &m.target);
+            let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("previous console mip"),
+                layout: &self.downsample.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(previous),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.linear),
+                    },
+                ],
+            });
+            mips.push(Mip {
+                target: level(i),
+                source,
+            });
+        }
+        Console {
+            texture,
+            view,
+            bindings,
+            mips,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, queue: &wgpu::Queue, panel: Panel) {
+        self.panel = panel;
+        queue.write_buffer(&self.uniform, 0, &panel.bytes());
+    }
+
+    /// Called after a repaint. Each pass reads exactly the preceding mip.
+    pub(crate) fn encode_mips(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        console: &Console,
+    ) -> usize {
+        if !self.panel.wants_mips() {
+            return 0;
+        }
+        for mip in &console.mips {
+            let attachment = wgpu::RenderPassColorAttachment {
+                view: &mip.target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("downsample console mip"),
+                color_attachments: &[Some(attachment)],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.downsample);
+            pass.set_bind_group(0, &mip.source, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        console.mips.len()
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, console: &Console) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &console.bindings, &[]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mips;

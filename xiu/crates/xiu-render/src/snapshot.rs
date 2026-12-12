@@ -358,6 +358,17 @@ fn read_pixels(
     height: u32,
     backend: RenderBackend,
 ) -> Result<Vec<u8>, StartError> {
+    read_level(device, queue, texture, (width, height), 0, backend)
+}
+
+pub(crate) fn read_level(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    (width, height): (u32, u32),
+    mip_level: u32,
+    backend: RenderBackend,
+) -> Result<Vec<u8>, StartError> {
     let padded = padded_row(width);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("liminal-xiu snapshot pixels"),
@@ -371,7 +382,7 @@ fn read_pixels(
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture,
-            mip_level: 0,
+            mip_level,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
@@ -463,6 +474,8 @@ mod tests {
 
 #[cfg(test)]
 mod cached_glyphs;
+#[cfg(test)]
+pub(crate) mod console_fixture;
 #[cfg(test)]
 mod mask_alpha;
 #[cfg(all(test, feature = "page"))]

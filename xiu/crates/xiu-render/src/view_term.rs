@@ -95,15 +95,33 @@ impl ViewTerm {
     }
 
     fn write_view(&mut self, view: &View, cols: usize, rows: usize) {
-        if (cols, rows) != (self.term.cols(), self.term.rows()) {
+        let resized = (cols, rows) != (self.term.cols(), self.term.rows());
+        if resized {
             self.term.resize(cols, rows);
         }
         let bytes = &mut self.bytes;
         bytes.clear();
-        bytes.push_str("\x1b[?7l\x1b[H\x1b[J");
+        let previous = self.last.as_ref().filter(|_| !resized);
+        if previous.is_none() {
+            bytes.push_str("\x1b[?7l\x1b[H\x1b[J");
+        }
         // Preedit can span adjacent graphemes and rows. Mark its actual columns once per row.
         let mut underline = [false; MAX_COLS];
-        for (r, row) in view.rows.iter().take(rows).enumerate() {
+        let last_len = previous.map_or(0, |v| v.rows.len());
+        for r in 0..rows.min(view.rows.len().max(last_len)) {
+            let row = view.rows.get(r);
+            if previous.is_some_and(|v| {
+                v.rows.get(r) == row
+                    && v.underlines
+                        .iter()
+                        .filter(|u| u.row == r)
+                        .eq(view.underlines.iter().filter(|u| u.row == r))
+            }) {
+                continue;
+            }
+            cup(bytes, r, 0);
+            bytes.push_str("\x1b[2K");
+            let Some(row) = row else { continue };
             let mut end = 0;
             for span in view.underlines.iter().filter(|span| span.row == r) {
                 let start = span.col.min(cols);
@@ -111,7 +129,6 @@ impl ViewTerm {
                 underline[start..stop].fill(true);
                 end = end.max(stop);
             }
-            cup(bytes, r, 0);
             let (red, green, blue) = line_colour(row.kind);
             write!(bytes, "\x1b[38;2;{red};{green};{blue}m").unwrap();
             let mut underlined = false;
@@ -207,6 +224,9 @@ fn write_grapheme(bytes: &mut String, grapheme: &str, width: usize, at_margin: b
 }
 
 #[cfg(test)]
+pub(crate) use tests::{corpus, cursor_positions};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cells::{CellLayers, CellLook, prepare_cells};
@@ -285,7 +305,7 @@ mod tests {
     }
 
     const COLS: usize = 12;
-    fn corpus(cursor: Option<Cursor>) -> View {
+    pub(crate) fn corpus(cursor: Option<Cursor>) -> View {
         let rows = [
             ("Xiu \u{e0b0}", LineKind::Banner),
             ("a修be\u{301}", LineKind::Input),
@@ -320,7 +340,7 @@ mod tests {
         }
     }
 
-    fn cursor_positions() -> [Option<Cursor>; 6] {
+    pub(crate) fn cursor_positions() -> [Option<Cursor>; 6] {
         [
             None,
             Some(Cursor {
@@ -408,6 +428,43 @@ mod tests {
             assert!(term.row_cells(4).iter().all(|c| c.is_plain_blank()));
             assert!(term.scrollback().is_empty());
         }
+    }
+
+    #[test]
+    fn typing_and_preedit_damage_only_the_changed_view_rows() {
+        let mut adapter = ViewTerm::default();
+        let mut v = corpus(Some(Cursor {
+            row: 2,
+            col: 1,
+            width: 1,
+        }));
+        v.rows.truncate(3);
+        adapter.lay(&v, 12, 3);
+        let damage = |a: &ViewTerm| -> [u32; 3] { std::array::from_fn(|r| a.term().row(r).damage) };
+        let before = damage(&adapter);
+        v.rows[2].text.push('q');
+        v.cursor.as_mut().unwrap().col += 1;
+        adapter.lay(&v, 12, 3);
+        let after = damage(&adapter);
+        assert_eq!(before[..2], after[..2]);
+        assert_ne!(before[2], after[2]);
+        v.underlines.retain(|u| u.row != 1);
+        adapter.lay_owned(v.clone(), 12, 3);
+        let underlined = damage(&adapter);
+        assert_ne!(after[1], underlined[1]);
+        assert_eq!((after[0], after[2]), (underlined[0], underlined[2]));
+        v.rows.pop();
+        adapter.lay(&v, 12, 3);
+        assert!(
+            adapter
+                .term()
+                .row_cells(2)
+                .iter()
+                .all(|c| c.is_plain_blank())
+        );
+        let before = damage(&adapter);
+        adapter.lay(&v, 13, 3);
+        assert!(damage(&adapter).iter().zip(before).all(|(&a, b)| a != b));
     }
 
     #[test]

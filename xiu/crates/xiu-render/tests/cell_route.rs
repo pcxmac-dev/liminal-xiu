@@ -44,8 +44,13 @@ fn only_the_adapter_reads_shell_rows_to_lay_out_text() {
 #[test]
 fn shell_pass_draws_background_then_text_then_decorations_and_cursor() {
     let submit = PAINT.split_once("fn submit_frame(").unwrap().1;
-    let mut pass = submit.split_once("queue.submit(").unwrap().0;
-    for call in ["self.back.draw(", "self.text.draw(", "self.front.draw("] {
+    let rows = submit.split_once("for r in repaint.rows(rows)").unwrap().1;
+    let mut pass = rows.split_once("self.panel.draw(").unwrap().0;
+    for call in [
+        "self.back.draw_row(",
+        "self.text.draw_row(",
+        "self.front.draw_row(",
+    ] {
         pass = pass.split_once(call).expect(call).1;
     }
 }

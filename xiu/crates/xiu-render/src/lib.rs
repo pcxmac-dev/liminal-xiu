@@ -31,6 +31,7 @@ mod builtin;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 mod cells;
+mod console;
 pub use cells::CellLook;
 pub mod fonts;
 pub mod glyphs;

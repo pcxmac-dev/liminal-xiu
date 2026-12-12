@@ -142,11 +142,11 @@ fn glyph(
 }
 
 #[derive(Clone, Copy)]
-struct Grid {
-    cell: CellSize,
-    margins: Margins,
-    scale: f64,
-    srgb: bool,
+pub(crate) struct Grid {
+    pub(crate) cell: CellSize,
+    pub(crate) margins: Margins,
+    pub(crate) scale: f64,
+    pub(crate) srgb: bool,
 }
 
 impl Grid {
@@ -342,6 +342,29 @@ fn prepare_cursor(
     }
 }
 
+impl Grid {
+    pub(crate) fn prepare(
+        self,
+        term: &Term,
+        row: usize,
+        look: CellLook,
+        cluster: &mut String,
+        out: &mut CellLayers,
+    ) {
+        out.back.clear();
+        out.text.clear();
+        out.front.clear();
+        if self.cell.width == 0 || self.cell.height == 0 {
+            return;
+        }
+        prepare_row(term, row, self, cluster, out);
+        if term.cursor().row == row {
+            prepare_cursor(term, look, self, cluster, &mut out.front);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn prepare_cells(
     term: &Term,
     look: CellLook,
@@ -365,6 +388,16 @@ pub(crate) fn prepare_cells(
     };
     let mut cluster = String::new();
     for row in 0..term.rows() {
+        // Check every row of every layout used by the R2 corpus against its scissor.
+        let mut single = CellLayers::default();
+        grid.prepare(term, row, look, &mut cluster, &mut single);
+        let top = (grid.margins.top + row as u32 * cell.height) as f32;
+        for instance in single.back.iter().chain(&single.text).chain(&single.front) {
+            assert!(
+                instance.rect[1] >= top
+                    && instance.rect[1] + instance.rect[3] <= top + cell.height as f32
+            );
+        }
         prepare_row(term, row, grid, &mut cluster, out);
     }
     prepare_cursor(term, look, grid, &mut cluster, &mut out.front);
