@@ -305,9 +305,8 @@ impl Term {
 
     /// Drops the trial, the scan and the composer. The saved layout stays.
     ///
-    /// The host calls this on PTY hangup or when the foreground process changes.
-    /// That call is not wired yet: it lands in R4. Until then, [`Self::keyboard_foreground`]
-    /// is what stops a departed scanner's `keep` and `renew` from extending the lease.
+    /// The native tab calls this on focus loss, output hangup, child exit and a
+    /// change of foreground job observed on a PTY wake or before a captured key.
     pub fn keyboard_release(&mut self) {
         self.core.keyboard.release();
     }
@@ -315,9 +314,8 @@ impl Term {
     /// Marks the foreground generation. `keep` and `renew` extend a scan only while
     /// this is still the generation that was marked when that scan started.
     ///
-    /// The host updates this when the foreground process changes, and calls
-    /// [`Self::keyboard_release`] on that change or on PTY hangup. The host call
-    /// itself lands in R4.
+    /// The native tab sets the first generation at startup. Its foreground probe
+    /// advances the generation and calls [`Self::keyboard_release`] when the job changes.
     pub fn keyboard_foreground(&mut self, generation: u64) {
         self.core.keyboard.foreground = Some(generation);
     }

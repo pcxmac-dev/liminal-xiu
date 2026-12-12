@@ -61,7 +61,7 @@ impl Stroke {
         }
     }
 
-    fn raw(&self) -> RawKey<'_> {
+    pub fn raw(&self) -> RawKey<'_> {
         RawKey {
             code: &self.code,
             scan: self.scan,
@@ -102,11 +102,33 @@ pub enum Route {
     Taken(Effect),
 }
 
+/// After a key finishes a scan or a trial, the rest of that press belongs to
+/// the capture. A fresh press also clears the mark if the host took its keyup.
+pub(crate) fn consume_closing_edge(
+    closing_key: &mut Option<String>,
+    code: &str,
+    pressed: bool,
+    repeat: bool,
+) -> bool {
+    if closing_key.as_deref() != Some(code) {
+        return false;
+    }
+    if repeat {
+        return true;
+    }
+    *closing_key = None;
+    !pressed
+}
+
 pub struct Keyboard {
     term: Term,
     pub page: KeyboardPage,
     output: VecDeque<String>,
-    caps: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    root_notices: VecDeque<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    tab_owns_input: bool,
+    caps: Option<bool>,
     right_alt: bool,
     os_altgr: bool,
     /// Count explicit commits (including reselecting System while a Login read is pending).
@@ -128,7 +150,11 @@ impl Default for Keyboard {
             term,
             page: KeyboardPage::default(),
             output: VecDeque::new(),
-            caps: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            root_notices: VecDeque::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            tab_owns_input: false,
+            caps: Some(false),
             right_alt: false,
             os_altgr: false,
             revision: 0,
@@ -139,11 +165,22 @@ impl Default for Keyboard {
 }
 
 impl Keyboard {
+    #[cfg(target_arch = "wasm32")]
     pub fn winit_stroke(
         &mut self,
         event: &KeyEvent,
         modifiers: ModifiersState,
         now: u64,
+    ) -> Stroke {
+        let layout = self.layout(now);
+        self.stroke_for_layout(event, modifiers, layout)
+    }
+
+    pub fn stroke_for_layout(
+        &mut self,
+        event: &KeyEvent,
+        modifiers: ModifiersState,
+        layout: Layout,
     ) -> Stroke {
         use winit::keyboard::KeyCode;
         let down = event.state == ElementState::Pressed;
@@ -156,13 +193,13 @@ impl Keyboard {
                 ) || (cfg!(windows) && modifiers.control_key()));
         }
         if event.physical_key == KeyCode::CapsLock && down && !event.repeat {
-            self.caps = !self.caps;
+            self.caps = self.caps.map(|caps| !caps);
         }
         #[cfg(windows)]
         {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
             // SAFETY: reads the calling thread's lock-key toggle bit.
-            self.caps = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
+            self.caps = Some(unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if down && !(modifiers.alt_key() || self.right_alt || modifiers.control_key()) {
@@ -173,10 +210,10 @@ impl Keyboard {
                 && base.chars().all(char::is_lowercase)
                 && (typed == &base || typed.as_str() == base.to_uppercase())
             {
-                self.caps = typed.chars().all(char::is_uppercase) ^ modifiers.shift_key();
+                self.caps = Some(typed.chars().all(char::is_uppercase) ^ modifiers.shift_key());
             }
         }
-        let altgr = if self.layout(now) == Layout::System {
+        let altgr = if layout == Layout::System {
             self.os_altgr
                 || (cfg!(windows)
                     && modifiers.control_key()
@@ -185,7 +222,7 @@ impl Keyboard {
         } else {
             self.right_alt
         };
-        Stroke::winit(event, modifiers, self.caps, altgr)
+        Stroke::winit(event, modifiers, self.caps.unwrap_or(false), altgr)
     }
 
     pub fn layout(&mut self, now: u64) -> Layout {
@@ -238,6 +275,45 @@ impl Keyboard {
         self.closing_key = None;
     }
 
+    /// A switch or a change in visibility transfers the saved layout. Revoke
+    /// first so neither a trial nor a scan can follow the user to another surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn transfer_owner(&mut self, tab: &mut Term, to_tab: bool) -> bool {
+        if self.tab_owns_input == to_tab {
+            return false;
+        }
+        let (old, new) = if to_tab {
+            (&mut self.term, tab)
+        } else {
+            (tab, &mut self.term)
+        };
+        old.keyboard_owner(false);
+        new.keyboard_restore(old.keyboard_saved_layout());
+        new.keyboard_owner(true);
+        self.closing_key = None;
+        self.tab_owns_input = to_tab;
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn focus_lost(&mut self, modifiers: &mut ModifiersState) {
+        self.dismiss();
+        *modifiers = ModifiersState::empty();
+        // Windows rereads the toggle on every edge. On Unix, the next cased
+        // letter supplies a fresh observation; unknown caps behaves as off.
+        self.caps = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn root_notice(&mut self, lines: &[String]) {
+        for line in lines {
+            if self.root_notices.len() == 64 {
+                self.root_notices.pop_front();
+            }
+            self.root_notices.push_back(line.clone());
+        }
+    }
+
     pub fn dismiss(&mut self) {
         self.release();
         self.page.dismiss();
@@ -280,12 +356,14 @@ impl Keyboard {
             return view;
         }
         let mut view = shell.view();
-        if !shell.overlay() || (self.output.is_empty() && self.notice.is_none()) {
+        let lines = self.output.iter();
+        #[cfg(not(target_arch = "wasm32"))]
+        let lines = lines.chain(&self.root_notices);
+        let mut lines = lines.peekable();
+        if !shell.overlay() || (lines.peek().is_none() && self.notice.is_none()) {
             return view;
         }
-        let mut report: Vec<_> = self
-            .output
-            .iter()
+        let mut report: Vec<_> = lines
             .flat_map(|line| {
                 xiu_core::text::wrap(line, grid.0)
                     .rows
@@ -320,9 +398,16 @@ impl Keyboard {
         if shell.scrolled() != 0 {
             return view;
         }
-        let Some(prompt) = view.rows.iter().rposition(|r| {
+        let prompt = view.rows.iter().rposition(|r| {
             r.kind == LineKind::Input && r.text.starts_with(xiu_core::shell::PROMPT)
-        }) else {
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(newest) = self.root_notices.back()
+            && prompt.is_none_or(|start| view.rows.len() - start >= grid.1)
+        {
+            return notice_above_draft(view, newest, grid);
+        }
+        let Some(prompt) = prompt else {
             return view;
         };
         let added = report.len();
@@ -344,6 +429,8 @@ impl Keyboard {
             return shell.key(key);
         }
         if key == EditorKey::Enter {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.root_notices.clear();
             let line = shell.input().0.trim();
             let menu = line == "xiu menu";
             let mut words = line.split_whitespace();
@@ -429,14 +516,8 @@ impl Keyboard {
 
     pub fn route(&mut self, shell: &mut Shell, key: &Stroke, now: u64) -> Route {
         self.tick(now);
-        if self.closing_key.as_deref() == Some(&key.code) {
-            if key.repeat {
-                return Route::Taken(Effect::None);
-            }
-            self.closing_key = None;
-            if !key.pressed {
-                return Route::Taken(Effect::None);
-            }
+        if consume_closing_edge(&mut self.closing_key, &key.code, key.pressed, key.repeat) {
+            return Route::Taken(Effect::None);
         }
         if !self.page.active() && (!shell.overlay() || shell.is_closed()) {
             return Route::Host;
@@ -496,6 +577,45 @@ impl Keyboard {
             }
         }
     }
+}
+
+/// A draft filling the viewport leaves no room above its prompt. Keep the start
+/// of the latest notice visible and show draft rows around the caret below it.
+/// A one-row grid shows the notice alone; the editor retains its entire draft.
+#[cfg(not(target_arch = "wasm32"))]
+fn notice_above_draft(mut view: View, notice: &str, (cols, rows): (usize, usize)) -> View {
+    let mut top: Vec<_> = xiu_core::text::wrap(notice, cols)
+        .rows
+        .into_iter()
+        .take(rows.saturating_sub(1).max(1))
+        .map(|text| ViewRow {
+            text,
+            kind: LineKind::Output,
+        })
+        .collect();
+    let offset = top.len();
+    let visible = (rows - offset).min(view.rows.len());
+    let bottom = view.rows.len() - visible;
+    let first = view.cursor.map_or(bottom, |c| c.row.min(bottom));
+    let span = first..first + visible;
+    let row = |r: usize| span.contains(&r).then(|| offset + (r - first));
+    view.cursor = view.cursor.and_then(|c| {
+        Some(xiu_core::shell::Cursor {
+            row: row(c.row)?,
+            ..c
+        })
+    });
+    view.underlines.retain_mut(|u| {
+        if let Some(at) = row(u.row) {
+            u.row = at;
+            true
+        } else {
+            false
+        }
+    });
+    top.extend(view.rows.drain(span));
+    view.rows = top;
+    view
 }
 
 #[cfg(test)]
@@ -635,5 +755,134 @@ mod tests {
         kb.dismiss();
         assert!(!kb.exclusive(20_004));
         assert_eq!(shell.input().0, "");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn switching_then_hiding_and_showing_moves_one_owner_and_its_saved_layout() {
+        let mut kb = Keyboard::default();
+        let mut tab = Term::new(Config::default());
+        kb.term.keyboard_restore(Layout::German);
+        let key = stroke("KeyY", "y");
+        assert_eq!(kb.term.pty_key(0, &key.raw()), b"z");
+        assert!(tab.pty_key(0, &key.raw()).is_empty());
+        assert!(kb.transfer_owner(&mut tab, true));
+        assert!(kb.term.pty_key(1, &key.raw()).is_empty());
+        assert_eq!(tab.pty_key(1, &key.raw()), b"z");
+        tab.keyboard_command(2, "keymap set french");
+        tab.keyboard_command(2, "keyscan");
+        assert!(!kb.transfer_owner(&mut tab, true));
+        assert_eq!(tab.keyboard_activity(2), Activity::Scan);
+        assert!(kb.transfer_owner(&mut tab, false));
+        assert_eq!(tab.keyboard_activity(3), Activity::Idle);
+        assert!(tab.pty_key(3, &key.raw()).is_empty());
+        assert_eq!(kb.saved(), Layout::French);
+        assert_eq!(kb.term.pty_key(3, &key.raw()), b"y");
+        kb.transfer_owner(&mut tab, true);
+        assert!(kb.term.pty_key(4, &key.raw()).is_empty());
+        assert_eq!(tab.pty_key(4, &key.raw()), b"y");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn focus_loss_drops_shift_and_control_before_the_next_german_key() {
+        for (mut mods, code, text) in [
+            (ModifiersState::SHIFT, "Digit2", "2"),
+            (ModifiersState::CONTROL, "KeyE", "e"),
+        ] {
+            let mut kb = Keyboard::default();
+            let mut shell = root();
+            kb.term.keyboard_restore(Layout::German);
+            kb.right_alt = true;
+            kb.os_altgr = true;
+            kb.focus_lost(&mut mods);
+            assert!(!kb.right_alt && !kb.os_altgr);
+            let mut key = stroke(code, text);
+            key.mods = mods; // No ModifiersChanged after regaining focus.
+            kb.route(&mut shell, &key, 1);
+            assert_eq!(shell.input().0, text);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unknown_caps_after_focus_loss_leaves_digit2_unshifted() {
+        let mut kb = Keyboard {
+            caps: Some(true),
+            ..Keyboard::default()
+        };
+        let mut mods = ModifiersState::empty();
+        kb.focus_lost(&mut mods);
+        assert_eq!(kb.caps, None);
+        let mut key = stroke("Digit2", "2");
+        key.caps = kb.caps.unwrap_or(false);
+        kb.term.keyboard_restore(Layout::German);
+        assert_eq!(kb.term.pty_key(0, &key.raw()), b"2");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn focus_loss_dismisses_the_keyboard_page_and_releases_its_capture() {
+        let mut kb = Keyboard::default();
+        kb.menu();
+        kb.term.keyboard_command(0, "keyscan");
+        assert!(kb.page.active());
+        assert_eq!(kb.term.keyboard_activity(0), Activity::Scan);
+        kb.focus_lost(&mut ModifiersState::empty());
+        assert!(!kb.page.active());
+        assert_eq!(kb.term.keyboard_activity(1), Activity::Idle);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn root_notices_survive_focus_loss_and_menu_until_root_enter() {
+        let mut kb = Keyboard::default();
+        let mut shell = root();
+        shell.resize(120, 16);
+        kb.root_notice(&["paste waiting for room".into()]);
+        kb.focus_lost(&mut ModifiersState::empty());
+        kb.menu();
+        kb.menu();
+        kb.editor(&mut shell, EditorKey::Text("help".into()), 2);
+        assert!(screen(&mut kb, &shell, 2).contains("paste waiting for room"));
+        kb.editor(&mut shell, EditorKey::Enter, 3);
+        assert!(!screen(&mut kb, &shell, 3).contains("paste waiting for room"));
+        let lines: Vec<_> = (0..65).map(|n| n.to_string()).collect();
+        kb.root_notice(&lines);
+        assert_eq!(kb.root_notices.len(), 64);
+        assert_eq!(kb.root_notices.front(), Some(&"1".to_owned()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_notice_stays_visible_above_a_full_draft_and_in_a_one_row_window() {
+        let mut kb = Keyboard::default();
+        let mut shell = root();
+        shell.resize(8, 3);
+        let draft = "0123456789abcdefghijklmnopqrstuvwxyz";
+        shell.key(EditorKey::Text(draft.into()));
+        shell.key(EditorKey::Left);
+        shell.set_preedit("x");
+        let before = shell.view();
+        let caret = before.cursor.unwrap();
+        kb.root_notice(&["older".into(), "close".into()]);
+
+        let view = kb.view(&shell, 0);
+        assert_eq!(view.rows[0].text, "close");
+        assert_eq!(view.rows.len(), 3);
+        let after = view.cursor.unwrap();
+        assert!(after.row > 0);
+        assert_eq!(after.col, caret.col);
+        assert_eq!(view.rows[after.row], before.rows[caret.row]);
+        assert!(!view.underlines.is_empty());
+        assert!(view.underlines.iter().all(|u| u.row > 0 && u.row < 3));
+
+        shell.resize(8, 1);
+        let view = kb.view(&shell, 0);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].text, "close");
+        assert!(view.cursor.is_none());
+        assert!(view.underlines.is_empty());
+        assert_eq!(shell.input(), (draft, draft.len() - 1));
     }
 }

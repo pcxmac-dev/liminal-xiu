@@ -27,6 +27,7 @@ log.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+xiu-pty = { path = "../xiu-pty" }
 xiu-render = { workspace = true, features = ["page"] }
 lhtml-engine.workspace = true
 lhtml-text.workspace = true

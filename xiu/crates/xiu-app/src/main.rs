@@ -33,6 +33,8 @@ mod page;
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
 #[cfg(not(target_arch = "wasm32"))]
+mod tab;
+#[cfg(not(target_arch = "wasm32"))]
 mod window;
 
 #[cfg(target_arch = "wasm32")]
@@ -46,8 +48,16 @@ const EXIT_USAGE: i32 = 64;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    #[cfg(windows)]
+    let dll_directories = xiu_pty::windows::default_dll_directories();
+
     use xiu_core::cli::{Command, help_text, parse, version_line};
 
+    let init = |level| {
+        init_log(level);
+        #[cfg(windows)]
+        log::info!("SetDefaultDllDirectories: {dll_directories}");
+    };
     let version = env!("CARGO_PKG_VERSION");
     let command = parse(std::env::args().skip(1));
     if !matches!(command, Ok(Command::Window { .. })) {
@@ -66,11 +76,11 @@ fn main() {
         Ok(Command::Snapshot(args)) => {
             // quiet: what went wrong, not the Vulkan loader's notes on this machine's layers
             // the snapshot's own time (xiu_core::timed, at info) shown among the warnings
-            init_log("warn,wgpu_hal::vulkan::instance=error,xiu_core::timed=info");
+            init("warn,wgpu_hal::vulkan::instance=error,xiu_core::timed=info");
             snapshot::run(&args)
         }
         Ok(Command::Window { animation, page }) => {
-            init_log("info");
+            init("info");
             match page.as_deref().map(page::load).transpose() {
                 Ok(source) => {
                     if let Some(source) = source {
@@ -272,7 +282,9 @@ let b = \"//\"; "
             "fn tell_refresh(&mut self) { self.refresh.rearm(); self.ask_refresh(); }",
             "self.window = Some(window); self.tell_refresh(); self.try_first_frame(event_loop);",
             "self.revealed = true; event_loop.set_control_flow(ControlFlow::Wait); if animation.is_some() { window.request_redraw(); } self.tell_refresh(); }",
-            "let outcome = renderer.render(&view, animation, chrome); if self.refresh.after_frame() { self.ask_refresh(); }",
+            "renderer.render_term(term, look, animation, chrome)",
+            "let outcome = renderer.render(&view, animation, chrome); self.place_ime(view.cursor); outcome",
+            "FrameInput::Tab((outcome, cursor)) => { self.place_ime(Some(cursor)); outcome } FrameInput::Hold => return, }; if self.refresh.after_frame() { self.ask_refresh(); }",
             "self.observe(); self.tell_refresh(); self.misses.rearm(); if self.revealed {",
             "self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0);",
             "log::debug!(\"scale factor now {scale_factor}\"); self.tell_refresh();",
@@ -284,6 +296,40 @@ let b = \"//\"; "
         let web = code(WEB);
         for never in ["tell_refresh", "set_refresh", "refresh_rate"] {
             assert!(!web.contains(never), "web.rs: {never}");
+        }
+    }
+
+    #[test]
+    fn the_native_window_receives_tab_wakes_and_releases_keys_on_focus_loss() {
+        let w = flat(&code(WINDOW));
+        assert!(w.contains("UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => { if let Some(target) = self.tab_wake(tab)"));
+        assert!(w.contains("WindowEvent::Focused(false) => { self.focus_lost();"));
+    }
+
+    #[test]
+    fn the_dll_search_is_set_before_the_first_startup_operation() {
+        let src = flat(&code(include_str!("main.rs")));
+        let main = src.split_once("fn main() {").unwrap().1;
+        assert!(main.starts_with(
+            " #[cfg(windows)] let dll_directories = xiu_pty::windows::default_dll_directories();"
+        ));
+        assert!(main.contains("init_log(level); #[cfg(windows)] log::info!(\"SetDefaultDllDirectories: {dll_directories}\");"));
+    }
+
+    #[test]
+    fn the_windows_system_menu_assumptions_match_the_audited_winit() {
+        assert!(
+            flat(include_str!("../../../Cargo.lock"))
+                .contains("name = \"winit\" version = \"0.30.13\"")
+        );
+        for source in [WINDOW, include_str!("os.rs")] {
+            let code = code(source);
+            for api in ["with_menu(", "SetMenu(", "CreateMenu("] {
+                assert!(
+                    !code.contains(api),
+                    "recheck F10 and Alt before attaching a menu"
+                );
+            }
         }
     }
 

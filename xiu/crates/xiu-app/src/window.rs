@@ -1,7 +1,8 @@
 //! Xiu's local window (O3·T5, 0.22.0): "Liminal 修", smaller than the screen, where it was last
 //! left (or 2/3 of the work area, centred), drawn with Vulkan or else OpenGL; its surface shows
-//! the text shell, typed at with the keyboard and an input method, scrolled with the wheel and
-//! PageUp/PageDown; it follows resizes and the monitor's scale, and keeps its place for the next
+//! a native terminal tab or the root line shell. The tab starts on first show. Root stays
+//! available through Ctrl+Tab and carries host notices. The window follows resizes and the
+//! monitor's scale, and keeps its place for the next
 //! run when closed (by its close button or `exit`). Behind the text the animation moves
 //! (`xiu_core::mystify`): while it runs each presented frame asks for the next, paced to the
 //! display by the surface's vsync; minimised or occluded, nothing is drawn. In the upper-left
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, WindowEvent};
+use winit::event::{Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
@@ -36,18 +37,25 @@ use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
 use xiu_core::overlay::{self, Follow};
 use xiu_core::redact::ImeDescription;
-use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
+use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::state::{PlaceStore, open_store, state_location};
-use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
+use xiu_core::title::{APP_TITLE, no_renderer_message, tab_window_title, window_title};
 use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
-use xiu_render::Renderer;
+use xiu_pty::Size;
 use xiu_render::fonts::system_glyphs;
+use xiu_render::{CellLook, Renderer};
+use xiu_term::keyboard::Activity;
 
 use crate::input::{
-    Wheel, direction, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_cursor,
+    KeyContext, TabKey, Wheel, direction, ime, is_paste, pointer, route_tab_key, shell_key,
+    show_cursor,
 };
-use crate::keyboard::{Keyboard, Route};
+use crate::keyboard::{Keyboard, Route, Stroke, consume_closing_edge};
+use crate::tab::{
+    StartError, Starter, SystemStarter, Tab,
+    io::{self, CloseAction, CloseTarget},
+};
 use crate::{account, monitors, notice, os};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
@@ -57,9 +65,103 @@ pub const EXIT_NO_WINDOW: i32 = 3;
 /// How soon the first frame is tried again while the window is still off the screen.
 const FIRST_FRAME_RETRY: Duration = Duration::from_millis(16);
 
-struct Xiu {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Front {
+    #[default]
+    Root,
+    Tab,
+}
+
+#[derive(Default)]
+pub(crate) struct Surfaces {
+    pub(crate) tab: Option<Tab>,
+    pub(crate) front: Front,
+    attempted: bool,
+}
+
+impl Surfaces {
+    pub(crate) fn show<P: Clone + Send + Sync + 'static>(
+        &mut self,
+        shown: bool,
+        size: Size,
+        starter: &dyn Starter,
+        wakes: WakeSender<P>,
+        epoch: Instant,
+        keyboard: &mut Keyboard,
+    ) -> Result<(), StartError> {
+        if shown && !self.attempted {
+            self.attempted = true;
+            self.tab = Some(Tab::start(1, size, starter, wakes, epoch, keyboard)?);
+            self.front = Front::Tab;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tab.as_mut().filter(|t| t.id == id)
+    }
+
+    fn frame<R>(
+        &mut self,
+        shown: bool,
+        now: u64,
+        draw: impl FnOnce(&xiu_term::Term, CellLook) -> R,
+    ) -> FrameInput<R> {
+        let Some(tab) = &mut self.tab else {
+            return FrameInput::Root;
+        };
+        let id = tab.id;
+        let mut hold = None;
+        let frame = tab.state.with(|s| {
+            let began = Instant::now();
+            let modes = s.term.modes();
+            let look = (!tab.io.held(now, modes.sync)).then_some(CellLook {
+                identity: id,
+                cursor_visible: modes.cursor_visible,
+                blink_on: true,
+            });
+            match frame_input(shown, self.front, look) {
+                FrameInput::Tab(look) => {
+                    let outcome = draw(&s.term, look);
+                    hold = Some(began.elapsed());
+                    FrameInput::Tab(outcome)
+                }
+                FrameInput::Root => FrameInput::Root,
+                FrameInput::Hold => FrameInput::Hold,
+            }
+        });
+        if let Some(hold) = hold {
+            log::trace!("term.hold tab={id} ms={:.3}", hold.as_secs_f64() * 1000.0);
+        }
+        frame
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum FrameInput<T> {
+    Root,
+    Tab(T),
+    Hold,
+}
+
+fn frame_input<T>(shown: bool, front: Front, tab: Option<T>) -> FrameInput<T> {
+    if shown && front == Front::Tab {
+        tab.map_or(FrameInput::Hold, FrameInput::Tab)
+    } else {
+        FrameInput::Root
+    }
+}
+
+fn change_title(last: &mut String, title: String, set: impl FnOnce(&str)) {
+    if *last != title {
+        set(&title);
+        *last = title;
+    }
+}
+
+struct Xiu<P = EventLoopProxy<UserEvent>> {
     /// Workers clone this handle when their tab or command queue is attached.
-    events: WakeSender<EventLoopProxy<UserEvent>>,
+    events: WakeSender<P>,
     store: Box<dyn PlaceStore>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
@@ -78,6 +180,13 @@ struct Xiu {
     misses: Misses,
     /// The shell the surface shows, made once the renderer is known (`backend` names it).
     shell: Option<Shell>,
+    surfaces: Surfaces,
+    focused: bool,
+    composing: bool,
+    discard_ime_commit: bool,
+    /// A tab paste can bring root forward before the physical key is released.
+    paste_key: Option<String>,
+    last_title: String,
     keyboard: Keyboard,
     wheel: Wheel,
     modifiers: ModifiersState,
@@ -98,15 +207,15 @@ struct Xiu {
     refresh: crate::schemes::RefreshAsk,
 }
 
-impl Xiu {
+impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn new(
-        proxy: EventLoopProxy<UserEvent>,
+        events: WakeSender<P>,
         store: Box<dyn PlaceStore>,
         order: Vec<RenderBackend>,
         animation: bool,
     ) -> Self {
         Xiu {
-            events: WakeSender::new(proxy, |p, event| p.send_event(event).is_ok()),
+            events,
             store,
             order,
             window: None,
@@ -119,6 +228,12 @@ impl Xiu {
             first_retry_at: None,
             misses: Misses::new(),
             shell: None,
+            surfaces: Surfaces::default(),
+            focused: false,
+            composing: false,
+            discard_ime_commit: false,
+            paste_key: None,
+            last_title: APP_TITLE.into(),
             keyboard: Keyboard::default(),
             wheel: Wheel::default(),
             modifiers: ModifiersState::empty(),
@@ -263,10 +378,11 @@ impl Xiu {
             window.scale_factor(),
         ) {
             Ok(mut renderer) => {
-                window.set_title(&window_title(Some((
-                    renderer.backend(),
-                    renderer.adapter_name(),
-                ))));
+                change_title(
+                    &mut self.last_title,
+                    window_title(Some((renderer.backend(), renderer.adapter_name()))),
+                    |title| window.set_title(title),
+                );
                 let mut shell = Shell::new(ShellInfo {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     renderer: renderer.backend().to_string(),
@@ -305,24 +421,22 @@ impl Xiu {
         let inner = window.inner_size();
         self.pointer.set_size((inner.width, inner.height));
         self.pointer.set_restore(os::is_maximised(&window));
+        self.focused = window.has_focus();
         self.window = Some(window);
         self.tell_refresh();
         self.try_first_frame(event_loop);
     }
 
-    /// The shell's view for the grid the surface holds now; the renderer draws the scheme the
-    /// shell has chosen (`scheme set`) from this frame on.
-    fn view(&mut self) -> Option<View> {
-        let (renderer, shell) = (self.renderer.as_mut()?, self.shell.as_mut()?);
+    /// Root's grid and scheme follow every frame, even while its editor is in the background.
+    fn size_root(&mut self) {
+        let (Some(renderer), Some(shell)) = (&mut self.renderer, &mut self.shell) else {
+            return;
+        };
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
         if let Some(name) = shell.scheme() {
             renderer.set_scheme(name);
         }
-        Some(
-            self.keyboard
-                .view(shell, self.started.elapsed().as_millis() as u64),
-        )
     }
 
     /// The animation's time now, in seconds, while the shell has it on.
@@ -332,9 +446,8 @@ impl Xiu {
     }
 
     /// Tells the input method where the cursor is, so its candidates open beside it.
-    fn place_ime(&self, view: &View) {
-        let (Some(window), Some(renderer), Some(cursor)) =
-            (&self.window, &self.renderer, view.cursor)
+    fn place_ime(&self, cursor: Option<xiu_core::shell::Cursor>) {
+        let (Some(window), Some(renderer), Some(cursor)) = (&self.window, &self.renderer, cursor)
         else {
             return;
         };
@@ -362,13 +475,133 @@ impl Xiu {
     /// `overlay` command).
     fn follow_overlay(&mut self) {
         let now = self.started.elapsed().as_millis() as u64;
-        let shown = self.shell.as_ref().is_none_or(Shell::overlay)
-            && !self.keyboard.exclusive(now)
-            && self.keyboard.layout(now) == xiu_term::layout::Layout::System;
+        let (layout, exclusive, _) = self.key_state(now);
+        let shown = self.shown()
+            && (!self.tab_visible() || self.focused)
+            && !exclusive
+            && layout == xiu_term::layout::Layout::System;
+        if !shown {
+            self.cancel_composition();
+        }
         if let Some(window) = &self.window
             && let Some(allowed) = self.ime.now(shown)
         {
             window.set_ime_allowed(allowed);
+        }
+    }
+
+    fn shown(&self) -> bool {
+        self.shell.as_ref().is_some_and(Shell::overlay)
+    }
+
+    fn tab_visible(&self) -> bool {
+        self.surfaces.front == Front::Tab && self.shown()
+    }
+
+    fn size(&self) -> Option<Size> {
+        let r = self.renderer.as_ref()?;
+        let size = self.window.as_ref()?.inner_size();
+        Some(io::grid_size(
+            (size.width, size.height),
+            r.cell(),
+            r.margins(),
+        ))
+    }
+
+    fn resize_tab(&mut self, size: Option<Size>) {
+        if let (Some(size), Some(tab)) = (size, &mut self.surfaces.tab) {
+            tab.resize(self.started.elapsed().as_millis() as u64, size);
+        }
+    }
+
+    fn sync_surfaces(&mut self) {
+        if !self.surfaces.attempted
+            && let Some(size) = self.size()
+            && let Err(e) = self.surfaces.show(
+                self.shown(),
+                size,
+                &SystemStarter,
+                self.events.clone(),
+                self.started,
+                &mut self.keyboard,
+            )
+        {
+            self.tell_in_root(&[e.notice()]);
+        }
+        self.transfer_owner();
+        self.update_title();
+        self.follow_overlay();
+    }
+
+    fn transfer_owner(&mut self) {
+        let active = self.tab_visible();
+        if let Some(tab) = &self.surfaces.tab
+            && tab
+                .state
+                .with(|s| self.keyboard.transfer_owner(&mut s.term, active))
+        {
+            self.cancel_composition();
+        }
+    }
+
+    fn cancel_composition(&mut self) {
+        if std::mem::take(&mut self.composing) {
+            self.discard_ime_commit = true;
+            if let Some(shell) = &mut self.shell {
+                shell.set_preedit("");
+            }
+            if let Some(window) = &self.window
+                && self.ime.now(false).is_some()
+            {
+                window.set_ime_allowed(false);
+            }
+        }
+    }
+
+    fn key_state(&mut self, now: u64) -> (xiu_term::layout::Layout, bool, bool) {
+        if self.tab_visible()
+            && let Some(tab) = &self.surfaces.tab
+        {
+            return tab.state.with(|s| {
+                (
+                    s.term.keyboard_layout(now),
+                    s.term.keyboard_activity(now) != Activity::Idle,
+                    s.term.alt_screen(),
+                )
+            });
+        }
+        (
+            self.keyboard.layout(now),
+            self.keyboard.exclusive(now),
+            false,
+        )
+    }
+
+    fn update_title(&mut self) {
+        let (Some(window), Some(renderer)) = (&self.window, &self.renderer) else {
+            return;
+        };
+        let title = match (self.surfaces.front, &self.surfaces.tab) {
+            (Front::Tab, Some(tab)) => tab_window_title(Some(&tab.title), &tab.profile),
+            _ => window_title(Some((renderer.backend(), renderer.adapter_name()))),
+        };
+        change_title(&mut self.last_title, title, |title| window.set_title(title));
+    }
+
+    fn tell_in_root(&mut self, lines: &[String]) {
+        self.surfaces.front = Front::Root;
+        self.transfer_owner();
+        self.keyboard.dismiss();
+        if let Some(shell) = &mut self.shell {
+            shell.scroll_by(-(shell.scrolled() as isize));
+        }
+        self.keyboard.root_notice(lines);
+        self.update_title();
+        self.follow_overlay();
+        if self.shown()
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 
@@ -391,7 +624,13 @@ impl Xiu {
         match action {
             Action::ToggleOverlay => self.toggle_overlay(event_loop),
             Action::Menu => {
+                if !self.shown() {
+                    self.toggle_overlay(event_loop);
+                }
+                self.surfaces.front = Front::Root;
+                self.transfer_owner();
                 self.keyboard.menu();
+                self.update_title();
                 self.follow_overlay();
                 window.request_redraw();
             }
@@ -426,6 +665,7 @@ impl Xiu {
         match effect {
             Effect::None => {}
             Effect::Redraw => {
+                self.sync_surfaces();
                 if let Some(window) = &self.window {
                     self.misses.rearm();
                     window.request_redraw();
@@ -441,7 +681,11 @@ impl Xiu {
     /// Draws the first frame while the window is off the screen; puts it on the screen once that
     /// frame was presented, else tries again shortly (or, after too many, says so and ends).
     fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(view) = self.view() else { return };
+        self.size_root();
+        let Some(shell) = &self.shell else { return };
+        let view = self
+            .keyboard
+            .view(shell, self.started.elapsed().as_millis() as u64);
         let animation = self.animation_time();
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
@@ -496,6 +740,7 @@ impl Xiu {
     /// Draws a frame now, unless the window is minimised or has no size; asks for another when
     /// it was not presented.
     fn draw(&mut self) {
+        self.resize_tab(self.size());
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
@@ -506,17 +751,38 @@ impl Xiu {
             return;
         }
         renderer.resize((size.width, size.height));
-        let Some(view) = self.view() else { return };
+        self.size_root();
         self.follow_overlay();
-        self.place_ime(&view);
         let animation = self.animation_time();
         let chrome = self
             .pointer
             .chrome(self.shell.as_ref().is_none_or(Shell::overlay));
-        let (Some(_), Some(renderer)) = (&self.window, &mut self.renderer) else {
-            return;
+        let shown = self.shown();
+        let now = self.started.elapsed().as_millis() as u64;
+        let renderer = self.renderer.as_mut().unwrap();
+        let frame = self.surfaces.frame(shown, now, |term, look| {
+            let cursor = term.cursor();
+            let area = xiu_core::shell::Cursor {
+                row: cursor.row,
+                col: cursor.col,
+                width: 1,
+            };
+            (renderer.render_term(term, look, animation, chrome), area)
+        });
+        let outcome = match frame {
+            FrameInput::Root => {
+                let Some(shell) = &self.shell else { return };
+                let view = self.keyboard.view(shell, now);
+                let outcome = renderer.render(&view, animation, chrome);
+                self.place_ime(view.cursor);
+                outcome
+            }
+            FrameInput::Tab((outcome, cursor)) => {
+                self.place_ime(Some(cursor));
+                outcome
+            }
+            FrameInput::Hold => return,
         };
-        let outcome = renderer.render(&view, animation, chrome);
         if self.refresh.after_frame() {
             self.ask_refresh();
         }
@@ -558,8 +824,42 @@ impl Xiu {
         });
     }
 
-    /// Keeps the place for the next run, and closes.
     fn close(&mut self, event_loop: &ActiveEventLoop) {
+        self.ask_close(event_loop, CloseTarget::Window);
+    }
+
+    fn ask_close(&mut self, event_loop: &ActiveEventLoop, target: CloseTarget) {
+        let now = self.started.elapsed().as_millis() as u64;
+        let action = self
+            .surfaces
+            .tab
+            .as_mut()
+            .map_or(CloseAction::Finish(target), |tab| {
+                tab.request_close(now, target)
+            });
+        match action {
+            CloseAction::Wait => {}
+            CloseAction::Notice(line) => {
+                if let Some(shell) = &mut self.shell {
+                    shell.set_overlay(true);
+                }
+                self.tell_in_root(&[line]);
+            }
+            CloseAction::Finish(target) => self.finish_close(event_loop, target),
+        }
+    }
+
+    fn finish_close(&mut self, event_loop: &ActiveEventLoop, target: CloseTarget) {
+        self.surfaces.front = Front::Root;
+        self.transfer_owner();
+        self.surfaces.tab = None;
+        if target == CloseTarget::Tab {
+            if let Some(shell) = &mut self.shell {
+                shell.set_overlay(true);
+            }
+            self.after(event_loop, Effect::Redraw);
+            return;
+        }
         if let Some(place) = self.tracker.to_keep() {
             match self.store.save(&place) {
                 Ok(()) => log::info!("kept the window place {place:?}"),
@@ -570,11 +870,211 @@ impl Xiu {
         self.window = None;
         event_loop.exit();
     }
+
+    fn focus_lost(&mut self) {
+        self.focused = false;
+        self.cancel_composition();
+        self.paste_key = None;
+        self.keyboard.focus_lost(&mut self.modifiers);
+        if self.surfaces.front == Front::Tab
+            && let Some(tab) = &mut self.surfaces.tab
+        {
+            tab.state.with(|s| s.term.keyboard_release());
+            tab.focus(false);
+        }
+    }
+
+    fn ime_event(&mut self, event: Ime) -> Effect {
+        match &event {
+            Ime::Preedit(text, _) => {
+                self.composing = !text.is_empty();
+                if self.composing {
+                    self.discard_ime_commit = false;
+                }
+            }
+            Ime::Commit(_) => {
+                self.composing = false;
+                if std::mem::take(&mut self.discard_ime_commit) {
+                    return Effect::None;
+                }
+            }
+            Ime::Enabled | Ime::Disabled => {
+                self.composing = false;
+                self.discard_ime_commit = false;
+            }
+        }
+        if self.tab_visible() {
+            if let Ime::Commit(text) = event
+                && let Some(tab) = &mut self.surfaces.tab
+            {
+                tab.ime_commit(&text);
+            }
+            Effect::None
+        } else {
+            self.shell
+                .as_mut()
+                .map_or(Effect::None, |shell| ime(shell, &event))
+        }
+    }
+
+    /// Returns true when Enter requests a fresh session for an ended tab.
+    fn program_stroke(&mut self, now: u64, stroke: &Stroke) -> bool {
+        let Some(tab) = &mut self.surfaces.tab else {
+            return false;
+        };
+        let enter = matches!(stroke.code.as_str(), "Enter" | "NumpadEnter");
+        if self.composing && enter {
+            return false;
+        }
+        if tab.ended() {
+            return enter && stroke.pressed && !stroke.repeat;
+        }
+        tab.program_key(now, &stroke.raw());
+        false
+    }
+
+    fn tab_wake(&mut self, id: u64) -> Option<CloseTarget> {
+        let now = self.started.elapsed().as_millis() as u64;
+        let visible = self.tab_visible();
+        let tab = self.surfaces.get_mut(id)?;
+        let mut update = tab.take_wake(now);
+        tab.observe_foreground(now, false);
+        let (expired, notice) = tab.poll_io(now, true);
+        update.notices.extend(notice);
+        if update.bell
+            && tab.ring_bell(now, self.focused)
+            && let Some(window) = &self.window
+        {
+            os::bell_attention(window);
+        }
+        if let Some(target) = tab.finish_close(now, update.close_ack) {
+            return Some(target);
+        }
+        let redraw = visible && (expired || !tab.held(now));
+        if !update.notices.is_empty() {
+            self.tell_in_root(&update.notices);
+        }
+        self.update_title();
+        self.follow_overlay();
+        if redraw && let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        None
+    }
+
+    fn route_stroke(
+        &mut self,
+        stroke: &Stroke,
+        now: u64,
+        exclusive: bool,
+        alternate: bool,
+    ) -> TabKey {
+        if consume_closing_edge(
+            &mut self.paste_key,
+            &stroke.code,
+            stroke.pressed,
+            stroke.repeat,
+        ) {
+            return TabKey::Consumed;
+        }
+        let ctx = KeyContext {
+            shown: self.shown(),
+            tab_exists: self.surfaces.tab.as_ref().is_some_and(|tab| !tab.failed),
+            tab_front: self.surfaces.front == Front::Tab,
+            page: self.keyboard.page.active(),
+            confirm_close: self
+                .surfaces
+                .tab
+                .as_ref()
+                .is_some_and(|t| t.awaiting_close(now)),
+            exclusive,
+            alternate,
+            platform: crate::input::Platform::native(),
+        };
+        let route = route_tab_key(stroke, ctx, None);
+        if route == TabKey::Paste {
+            self.paste_key = Some(stroke.code.clone());
+        }
+        route
+    }
+
+    fn paste_in_tab(&mut self, now: u64, text: &str) {
+        if let Some(tab) = &mut self.surfaces.tab
+            && let Some(line) = tab.paste(now, text)
+        {
+            self.tell_in_root(&[line]);
+        }
+    }
+
+    fn key(&mut self, event_loop: &ActiveEventLoop, event: KeyEvent) {
+        let now = self.started.elapsed().as_millis() as u64;
+        if self.tab_visible()
+            && let Some(tab) = &mut self.surfaces.tab
+        {
+            tab.observe_foreground(now, true);
+        }
+        let (layout, exclusive, alternate) = self.key_state(now);
+        if exclusive {
+            self.cancel_composition();
+        }
+        let stroke = self
+            .keyboard
+            .stroke_for_layout(&event, self.modifiers, layout);
+        match self.route_stroke(&stroke, now, exclusive, alternate) {
+            TabKey::Toggle => self.toggle_overlay(event_loop),
+            TabKey::Switch => {
+                self.surfaces.front = match self.surfaces.front {
+                    Front::Root => Front::Tab,
+                    Front::Tab => Front::Root,
+                };
+                self.after(event_loop, Effect::Redraw);
+            }
+            TabKey::Close => self.ask_close(event_loop, CloseTarget::Tab),
+            TabKey::Paste => {
+                if let Some(text) = clipboard_text() {
+                    self.paste_in_tab(now, &text);
+                }
+            }
+            TabKey::Copy | TabKey::Consumed => {}
+            TabKey::Program => {
+                if self.program_stroke(now, &stroke)
+                    && let (Some(size), Some(tab)) = (self.size(), &mut self.surfaces.tab)
+                {
+                    if let Err(e) = tab.restart(size, &SystemStarter, self.events.clone()) {
+                        self.tell_in_root(&[e.notice()]);
+                    }
+                    self.after(event_loop, Effect::Redraw);
+                }
+            }
+            TabKey::Page | TabKey::Root => {
+                let Some(shell) = &mut self.shell else { return };
+                let effect = match self.keyboard.route(shell, &stroke, now) {
+                    Route::Taken(effect) => effect,
+                    _ if !stroke.pressed => return,
+                    route
+                        if matches!(route, Route::Paste)
+                            || is_paste(&event.logical_key, event.physical_key, self.modifiers) =>
+                    {
+                        clipboard_text()
+                            .map_or(Effect::None, |text| self.keyboard.paste(shell, &text, now))
+                    }
+                    _ => shell_key(&event.logical_key, event.text.as_deref(), self.modifiers)
+                        .map_or(Effect::None, |key| self.keyboard.editor(shell, key, now)),
+                };
+                self.after(event_loop, effect);
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for Xiu {
-    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => {
+                if let Some(target) = self.tab_wake(tab) {
+                    self.finish_close(event_loop, target);
+                }
+            }
             UserEvent::Wake => {
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -599,13 +1099,41 @@ impl ApplicationHandler<UserEvent> for Xiu {
             self.try_first_frame(event_loop);
         }
         if self.revealed {
-            if self
-                .keyboard
-                .tick(self.started.elapsed().as_millis() as u64)
-            {
+            let now = self.started.elapsed().as_millis() as u64;
+            let mut redraw = self.keyboard.tick(now);
+            let mut deadline = self.keyboard.deadline();
+            let visible = self.tab_visible();
+            if let Some(tab) = &mut self.surfaces.tab {
+                if let Some(target) = tab.finish_close(now, false) {
+                    self.finish_close(event_loop, target);
+                    return;
+                }
+                let (changed, notice) = tab.poll_io(now, false);
+                let (tick, keyboard_at) = tab.state.with(|s| {
+                    (
+                        s.term.keyboard_tick(now).is_some(),
+                        s.term.keyboard_deadline(),
+                    )
+                });
+                redraw |= visible && (changed || tick);
+                let orphan_notice = tab.poll_left_behind(now);
+                deadline = [
+                    deadline,
+                    keyboard_at,
+                    tab.io_deadline(),
+                    tab.left_behind_deadline(),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                for line in notice.into_iter().chain(orphan_notice) {
+                    self.tell_in_root(&[line]);
+                }
+            }
+            if redraw {
                 self.after(event_loop, Effect::Redraw);
             }
-            event_loop.set_control_flow(self.keyboard.deadline().map_or(ControlFlow::Wait, |ms| {
+            event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, |ms| {
                 ControlFlow::WaitUntil(self.started + Duration::from_millis(ms))
             }));
         }
@@ -624,6 +1152,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     let now = window.inner_size();
                     renderer.resize((now.width, now.height));
                 }
+                self.resize_tab(self.size());
                 // the border follows the edges; maximised, there is none
                 if let Some(window) = self.window.clone() {
                     let now = window.inner_size();
@@ -660,6 +1189,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_scale(scale_factor);
                 }
+                self.resize_tab(self.size());
                 let outcome = self.pointer.set_scale(scale_factor);
                 if let Some(window) = &self.window {
                     show_cursor(window, outcome);
@@ -678,56 +1208,27 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 }
             }
             WindowEvent::Focused(false) => {
-                self.keyboard.dismiss();
+                self.focus_lost();
                 self.after(event_loop, Effect::Redraw);
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let now = self.started.elapsed().as_millis() as u64;
-                let stroke = self.keyboard.winit_stroke(&event, self.modifiers, now);
-                if event.state == ElementState::Pressed
-                    && !self.keyboard.exclusive(now)
-                    && is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers)
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                self.follow_overlay();
+                if self.surfaces.front == Front::Tab
+                    && let Some(tab) = &mut self.surfaces.tab
                 {
-                    // held down, it does not flicker: a repeat does nothing
-                    if !event.repeat {
-                        self.toggle_overlay(event_loop);
-                    }
-                    return;
-                }
-                let Some(shell) = &mut self.shell else { return };
-                let route = self.keyboard.route(shell, &stroke, now);
-                if let Route::Taken(effect) = route {
-                    self.after(event_loop, effect);
-                    return;
-                }
-                if !stroke.pressed {
-                    return;
-                }
-                if matches!(route, Route::Paste)
-                    || is_paste(&event.logical_key, event.physical_key, self.modifiers)
-                {
-                    let effect = match (clipboard_text(), &mut self.shell) {
-                        (Some(text), Some(shell)) => self.keyboard.paste(shell, &text, now),
-                        _ => Effect::None,
-                    };
-                    self.after(event_loop, effect);
-                    return;
-                }
-                let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);
-                if let (Some(key), Some(shell)) = (key, &mut self.shell) {
-                    let effect = self.keyboard.editor(shell, key, now);
-                    self.after(event_loop, effect);
+                    tab.focus(true);
                 }
             }
+            WindowEvent::KeyboardInput { event, .. } => self.key(event_loop, event),
             WindowEvent::ModifiersChanged(m) => {
                 log::debug!("modifiers {:?}", m.state());
                 self.modifiers = m.state();
             }
             WindowEvent::Ime(event) => {
-                if self
-                    .keyboard
-                    .exclusive(self.started.elapsed().as_millis() as u64)
-                {
+                let now = self.started.elapsed().as_millis() as u64;
+                let (layout, exclusive, _) = self.key_state(now);
+                if !self.shown() || exclusive || layout != xiu_term::layout::Layout::System {
                     return;
                 }
                 let description = match &event {
@@ -737,10 +1238,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     Ime::Disabled => ImeDescription::Disabled,
                 };
                 log::debug!("ime {description}");
-                if let Some(shell) = &mut self.shell {
-                    let effect = ime(shell, &event);
-                    self.after(event_loop, effect);
-                }
+                let effect = self.ime_event(event);
+                self.after(event_loop, effect);
             }
             WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorLeft { .. }
@@ -776,6 +1275,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
+                if self.tab_visible() {
+                    return;
+                }
                 log::debug!("wheel {delta:?} {phase:?}");
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
                 let rows = self.wheel.rows(delta, row);
@@ -794,8 +1296,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
 fn clipboard_text() -> Option<String> {
     match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
         Ok(text) => Some(text),
-        Err(e) => {
-            log::info!("nothing pasted: {e}");
+        Err(_) => {
+            log::info!("term.cap: nothing pasted");
             None
         }
     }
@@ -825,7 +1327,10 @@ pub fn run(animation: bool) -> i32 {
             return EXIT_NO_WINDOW;
         }
     };
-    let mut xiu = Xiu::new(event_loop.create_proxy(), store, order, animation);
+    let events = WakeSender::new(event_loop.create_proxy(), |p, event| {
+        p.send_event(event).is_ok()
+    });
+    let mut xiu = Xiu::new(events, store, order, animation);
     if let Err(e) = event_loop.run_app(&mut xiu) {
         log::error!("the event loop ended with an error: {e}");
         if xiu.exit_code == 0 {
@@ -838,4 +1343,221 @@ pub fn run(animation: bool) -> i32 {
     }
     log::info!("closed (exit code {})", xiu.exit_code);
     xiu.exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tab::tests::Harness;
+    use std::sync::mpsc::Receiver;
+    use xiu_pty::lifecycle::Kind;
+    use xiu_term::layout::Layout as KeyLayout;
+
+    fn ui(tab: Tab) -> Xiu<()> {
+        let mut x = Xiu::new(
+            WakeSender::new((), |_, _| true),
+            open_store(None),
+            vec![],
+            false,
+        );
+        let mut shell = Shell::new(ShellInfo {
+            version: String::new(),
+            renderer: String::new(),
+            adapter: String::new(),
+            account: String::new(),
+            platform: Platform::Native,
+        });
+        shell.set_overlay(true);
+        shell.resize(120, 20);
+        x.shell = Some(shell);
+        x.focused = true;
+        x.surfaces = Surfaces {
+            attempted: true,
+            front: Front::Tab,
+            tab: Some(tab),
+        };
+        x.transfer_owner();
+        x
+    }
+
+    fn stroke(code: &str, logical: &str) -> Stroke {
+        Stroke {
+            code: code.into(),
+            scan: None,
+            logical: logical.into(),
+            text: None,
+            pressed: true,
+            repeat: false,
+            mods: ModifiersState::empty(),
+            altgr: false,
+            caps: false,
+            numlock: None,
+        }
+    }
+
+    fn recv<T>(rx: &Receiver<T>) -> T {
+        rx.recv_timeout(Duration::from_secs(4))
+            .expect("stand-in event")
+    }
+
+    #[test]
+    fn the_frame_uses_only_the_visible_surface_and_the_tabs_cursor_and_id() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        for front in [Front::Root, Front::Tab] {
+            assert_eq!(frame_input(false, front, Some(())), FrameInput::<()>::Root);
+        }
+        assert_eq!(
+            frame_input(true, Front::Root, Some(())),
+            FrameInput::<()>::Root
+        );
+        for (bytes, expected) in [
+            (
+                b"first".as_slice(),
+                FrameInput::Tab(CellLook {
+                    identity: 1,
+                    cursor_visible: true,
+                    blink_on: true,
+                }),
+            ),
+            (
+                b"\x1b[?25l",
+                FrameInput::Tab(CellLook {
+                    identity: 1,
+                    cursor_visible: false,
+                    blink_on: true,
+                }),
+            ),
+            (b"\x1b[?2026h", FrameInput::Hold),
+        ] {
+            h.output.send(bytes.to_vec()).unwrap();
+            recv(&h.wakes);
+            x.tab_wake(1);
+            let frame = x.surfaces.frame(x.shown(), 0, |_, look| look);
+            assert_eq!(frame, expected);
+        }
+    }
+
+    #[test]
+    fn window_focus_loss_releases_a_tab_dead_key_and_dismisses_the_keyboard_page() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        x.surfaces
+            .tab
+            .as_ref()
+            .unwrap()
+            .state
+            .with(|s| s.term.keyboard_restore(KeyLayout::UsInternational));
+        x.program_stroke(0, &stroke("Quote", "'"));
+        x.keyboard.menu();
+        x.modifiers = ModifiersState::SHIFT;
+        x.focus_lost();
+        assert!(!x.keyboard.page.active());
+        assert!(x.modifiers.is_empty());
+        x.program_stroke(1, &stroke("KeyE", "e"));
+        assert_eq!(recv(&h.writes), b"e");
+    }
+
+    #[test]
+    fn preedit_and_its_enter_send_only_the_commit_then_enter_works_again() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        let enter = stroke("Enter", "Enter");
+        x.ime_event(Ime::Preedit("word".into(), Some((4, 4))));
+        x.program_stroke(0, &enter);
+        x.ime_event(Ime::Preedit(String::new(), None));
+        x.ime_event(Ime::Commit("語".into()));
+        assert_eq!(recv(&h.writes), "語".as_bytes());
+        x.program_stroke(1, &enter);
+        assert_eq!(recv(&h.writes), b"\r");
+    }
+
+    #[test]
+    fn a_write_failure_brings_the_notice_to_root_only_on_its_own_wake() {
+        let h = Harness::new(Kind::Linux);
+        drop(h.writes); // The stand-in writer returns BrokenPipe.
+        let mut x = ui(h.tab);
+        x.ime_event(Ime::Commit("sample".into()));
+        recv(&h.wakes);
+        x.tab_wake(2);
+        assert_eq!(x.surfaces.front, Front::Tab);
+        x.tab_wake(1);
+        assert_eq!(x.surfaces.front, Front::Root);
+        x.focus_lost();
+        let view = x.keyboard.view(x.shell.as_ref().unwrap(), 2);
+        assert_eq!(
+            view.rows
+                .iter()
+                .filter(|r| r.text.contains("writer failed"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_transferred_composition_cannot_commit_into_root() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        x.ime_event(Ime::Preedit("old".into(), None));
+        x.tell_in_root(&["notice".into()]);
+        x.ime_event(Ime::Preedit(String::new(), None));
+        x.ime_event(Ime::Commit("old".into()));
+        assert_eq!(x.shell.as_ref().unwrap().input().0, "");
+        x.ime_event(Ime::Preedit("new".into(), None));
+        x.ime_event(Ime::Commit("new".into()));
+        assert_eq!(x.shell.as_ref().unwrap().input().0, "new");
+    }
+
+    #[test]
+    fn a_refused_paste_cannot_repeat_into_the_line_shell() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        let mut insert = stroke("Insert", "Insert");
+        insert.mods = ModifiersState::SHIFT;
+        assert_eq!(x.route_stroke(&insert, 0, false, false), TabKey::Paste);
+        x.paste_in_tab(0, "exit\n");
+        assert_eq!(x.surfaces.front, Front::Root);
+        insert.repeat = true;
+        assert_eq!(x.route_stroke(&insert, 1, false, false), TabKey::Consumed);
+        insert.repeat = false;
+        insert.pressed = false;
+        assert_eq!(x.route_stroke(&insert, 2, false, false), TabKey::Consumed);
+        insert.pressed = true;
+        assert_eq!(x.route_stroke(&insert, 3, false, false), TabKey::Root);
+    }
+
+    #[test]
+    fn repeated_titles_do_not_call_the_window() {
+        let mut last = APP_TITLE.to_string();
+        let mut calls = vec![];
+        for name in [APP_TITLE, "one", "one", "two"] {
+            change_title(&mut last, name.into(), |value| calls.push(value.to_owned()));
+        }
+        assert_eq!(calls, ["one", "two"]);
+    }
+
+    #[test]
+    fn hiding_transfers_input_to_root_but_the_tab_keeps_its_new_grid() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        let key = stroke("KeyA", "a");
+        x.shell.as_mut().unwrap().set_overlay(false);
+        x.sync_surfaces();
+        x.resize_tab(Some(Size::cells(59, 12)));
+        let tab = x.surfaces.tab.as_ref().unwrap();
+        tab.state.with(|s| {
+            assert_eq!((s.term.cols(), s.term.rows()), (59, 12));
+            assert!(s.term.pty_key(1, &key.raw()).is_empty());
+        });
+        x.shell.as_mut().unwrap().set_overlay(true);
+        x.sync_surfaces();
+        assert_eq!(
+            x.surfaces
+                .tab
+                .unwrap()
+                .state
+                .with(|s| s.term.pty_key(2, &key.raw())),
+            b"a"
+        );
+    }
 }

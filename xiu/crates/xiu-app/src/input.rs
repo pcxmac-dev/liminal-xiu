@@ -6,8 +6,24 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase,
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, ResizeDirection, Window};
 use xiu_core::controls::{Cursor, Edge, Outcome, Pointer};
+#[cfg(any(test, target_arch = "wasm32"))]
 use xiu_core::overlay;
 use xiu_core::shell::{Effect, Key, Shell};
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tab/route.rs"]
+mod tab_keys;
+#[cfg(not(target_arch = "wasm32"))]
+pub use tab_keys::{KeyContext, Platform, TabKey, route_tab_key};
+
+/// A Latin layout may move a shortcut's letter. Use the physical position
+/// only when the host did not supply an ASCII character for this key.
+fn shortcut_letter(logical: Option<&str>, physical_matches: bool, letter: &str) -> bool {
+    match logical {
+        Some(s) if s.is_ascii() => s.eq_ignore_ascii_case(letter),
+        _ => physical_matches,
+    }
+}
 
 /// How many rows one notch of the wheel scrolls.
 pub const ROWS_PER_NOTCH: f64 = 3.0;
@@ -58,10 +74,14 @@ pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersS
     let only = |held: ModifiersState| modifiers == held;
     // a Latin layout's own V wherever it is (Dvorak's V is not on the V key); the V key only
     // when the layout gives no ASCII letter there (Cyrillic, Greek...)
-    let v = match logical {
-        WinitKey::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case("v"),
-        _ => physical == PhysicalKey::Code(KeyCode::KeyV),
-    };
+    let v = shortcut_letter(
+        match logical {
+            WinitKey::Character(s) => Some(s),
+            _ => None,
+        },
+        physical == PhysicalKey::Code(KeyCode::KeyV),
+        "v",
+    );
     (v && only(ModifiersState::CONTROL))
         || (matches!(logical, WinitKey::Named(NamedKey::Insert)) && only(ModifiersState::SHIFT))
 }
@@ -69,6 +89,7 @@ pub fn is_paste(logical: &WinitKey, physical: PhysicalKey, modifiers: ModifiersS
 /// Whether a key pressed is the overlay's shortcut, Ctrl+Shift+` (0.22.4): by its physical key,
 /// the key left of 1 whatever the layout puts there ([`overlay::is_shortcut`]). A key the OS's
 /// input method has (`logical` is Process) is not, as in a browser (keyCode 229, "Process").
+#[cfg(any(test, target_arch = "wasm32"))]
 pub fn is_overlay_shortcut(
     physical: PhysicalKey,
     logical: &WinitKey,

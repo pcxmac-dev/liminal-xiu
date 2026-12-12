@@ -26,6 +26,12 @@ pub fn window_title(running: Option<(RenderBackend, &str)>) -> String {
     }
 }
 
+/// A native tab's program title, falling back to the profile before the program supplies one.
+pub fn tab_window_title(title: Option<&str>, profile: &str) -> String {
+    let name = title.filter(|s| !s.is_empty()).unwrap_or(profile);
+    format!("{APP_TITLE}{SEPARATOR}{name}")
+}
+
 /// The words shown when no renderer could draw (natively Vulkan and OpenGL, in a browser WebGPU
 /// and WebGL): what was tried and why each failed.
 pub fn no_renderer_message(failures: &[(RenderBackend, String)]) -> String {
@@ -53,6 +59,17 @@ pub fn no_renderer_message(failures: &[(RenderBackend, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_uses_the_program_title_or_the_profile() {
+        for title in [None, Some("")] {
+            assert_eq!(tab_window_title(title, "zsh"), "Liminal 修 · zsh");
+        }
+        assert_eq!(
+            tab_window_title(Some("editor"), "zsh"),
+            "Liminal 修 · editor"
+        );
+    }
 
     #[test]
     fn the_title_is_liminal_xiu_in_utf8() {

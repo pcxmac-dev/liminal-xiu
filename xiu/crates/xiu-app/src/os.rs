@@ -7,6 +7,63 @@ use winit::window::Window;
 use xiu_core::Frame;
 use xiu_core::controls::DoubleClick;
 
+/// The identity of the foreground job. A lost or newly readable snapshot is a
+/// change too. Tests supply a sequence of identities without touching a process.
+pub(crate) trait ForegroundProbe {
+    fn sample(&self, session: &xiu_pty::session::Session) -> Option<Vec<u32>>;
+}
+
+pub(crate) struct SystemForeground;
+
+#[cfg(any(target_os = "linux", test))]
+fn foreground_group(read: impl FnOnce() -> std::io::Result<Vec<u8>>) -> Option<Vec<u32>> {
+    let stat = xiu_pty::procs::stat_of(&read().ok()?)?;
+    u32::try_from(stat.tpgid)
+        .ok()
+        .filter(|&id| id > 0)
+        .map(|id| vec![id])
+}
+
+impl ForegroundProbe for SystemForeground {
+    #[cfg(target_os = "linux")]
+    fn sample(&self, session: &xiu_pty::session::Session) -> Option<Vec<u32>> {
+        let pid = session.pid();
+        foreground_group(|| std::fs::read(format!("/proc/{pid}/stat")))
+    }
+
+    #[cfg(windows)]
+    fn sample(&self, session: &xiu_pty::session::Session) -> Option<Vec<u32>> {
+        let mut ids: Vec<_> = session.running()?.into_iter().map(|p| p.pid).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    fn sample(&self, _: &xiu_pty::session::Session) -> Option<Vec<u32>> {
+        None
+    }
+}
+
+pub(crate) fn bell_attention(window: &Window) {
+    window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+}
+
+#[cfg(test)]
+#[test]
+fn the_linux_probe_reads_the_foreground_group_from_the_shell_stat() {
+    let read = || Ok(b"71 (name with ) here) S 12 71 71 7 89".to_vec());
+    assert_eq!(foreground_group(read), Some(vec![89]));
+    assert_eq!(
+        foreground_group(|| Ok(b"71 (sh) S 12 71 71 7 -1".to_vec())),
+        None
+    );
+    assert_eq!(
+        foreground_group(|| Err(std::io::ErrorKind::NotFound.into())),
+        None
+    );
+}
+
 #[cfg(windows)]
 fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};

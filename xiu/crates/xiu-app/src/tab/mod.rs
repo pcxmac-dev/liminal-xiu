@@ -1,0 +1,361 @@
+//! The window owns the tab's lifecycle; its session workers only parse, queue, and wake.
+pub(crate) mod io;
+mod start;
+#[cfg(test)]
+pub(super) mod tests;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use xiu_core::wake::{UserEvent, WakeSender};
+use xiu_pty::lifecycle::{Do, Kind, Life, Phase, ended_hint, ended_line};
+use xiu_pty::rules::FairLock;
+use xiu_pty::session::{Event, Feed, Notify, Session};
+use xiu_pty::{Ended, Size, running};
+use xiu_term::{Config, TabKind, Term};
+
+use start::Started;
+pub(crate) use start::{StartError, Starter, SystemStarter};
+
+pub(crate) struct TabState {
+    pub term: Term,
+    epoch: Instant,
+    clipboard_discarded: u64,
+}
+
+impl Feed for TabState {
+    fn feed(&mut self, chunk: &[u8], replies: &mut Vec<Vec<u8>>) {
+        // advance_at calls advance with the window's clock, including for private OSC leases.
+        self.term
+            .advance_at(self.epoch.elapsed().as_millis() as u64, chunk);
+        let reply = self.term.take_replies();
+        if !reply.is_empty() {
+            replies.push(reply);
+        }
+    }
+}
+
+type Events = Arc<Mutex<VecDeque<Event>>>;
+
+// Only once-per-worker events enter this queue. The unbounded stream of Output events uses
+// Session's wake flag and never occupies a slot. Allocate before any worker can call notify.
+const EVENT_CAP: usize = 64;
+
+fn status_hint(kind: Kind, how: Ended) -> i32 {
+    match (kind, how) {
+        (Kind::Conpty, Ended::Exit(code)) => code,
+        (Kind::Conpty, Ended::Status(status)) => status as i32,
+        (_, Ended::Exit(code)) => code << 8,
+        (_, Ended::Signal(signal)) => signal,
+        _ => 0, // Unknown is carried intact in the queue.
+    }
+}
+
+fn notify<P: Send + Sync + 'static>(
+    tab: u64,
+    kind: Kind,
+    events: Events,
+    wakes: WakeSender<P>,
+) -> Notify {
+    Arc::new(move |event| {
+        if event != Event::Output {
+            let mut queue = events.lock().unwrap();
+            if queue.len() < EVENT_CAP {
+                queue.push_back(event);
+            }
+        }
+        wakes.send(match event {
+            Event::Exited(how) => UserEvent::ChildExited {
+                tab,
+                status: status_hint(kind, how),
+            },
+            _ => UserEvent::PtyOutput { tab },
+        });
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Update {
+    pub notices: Vec<String>,
+    pub bell: bool,
+    pub close_ack: bool,
+    pub failed: bool,
+}
+
+pub(crate) struct Tab {
+    pub id: u64,
+    pub profile: String,
+    pub title: String,
+    pub state: Arc<FairLock<TabState>>,
+    pub session: Session,
+    kind: Kind,
+    life: Life,
+    pub(crate) io: io::TabIo,
+    events: Events,
+    pub failed: bool,
+    folder: Option<String>,
+    poll_left_at: Option<u64>,
+}
+
+impl Tab {
+    pub(crate) fn start<P: Send + Sync + 'static>(
+        id: u64,
+        size: Size,
+        starter: &dyn Starter,
+        wakes: WakeSender<P>,
+        epoch: Instant,
+        keyboard: &mut crate::keyboard::Keyboard,
+    ) -> Result<Self, StartError> {
+        assert_ne!(id, 0, "the line shell owns id zero");
+        let started = starter.start(size)?;
+        let kind = started.kind;
+        let mut term = Term::new(Config {
+            cols: size.cols.into(),
+            rows: size.rows.into(),
+            kind: if kind == Kind::Conpty {
+                TabKind::ConptyInbox
+            } else {
+                TabKind::Program
+            },
+            ..Default::default()
+        });
+        term.keyboard_foreground(1);
+        keyboard.transfer_owner(&mut term, true);
+        let state = Arc::new(FairLock::new(TabState {
+            term,
+            epoch,
+            clipboard_discarded: 0,
+        }));
+        let events = Arc::new(Mutex::new(VecDeque::with_capacity(EVENT_CAP)));
+        let session = starter
+            .connect(
+                started.spawned,
+                state.clone(),
+                notify(id, kind, events.clone(), wakes),
+            )
+            .map_err(|e| {
+                state.with(|s| keyboard.transfer_owner(&mut s.term, false));
+                StartError::io(&started.profile, e)
+            })?;
+        let mut life = Life::new(kind);
+        life.spawned();
+        log::info!(
+            "term.open: tab {id} pid {} {}",
+            session.pid(),
+            started.profile
+        );
+        Ok(Self {
+            id,
+            profile: started.profile,
+            title: String::new(),
+            state,
+            session,
+            kind,
+            life,
+            io: io::TabIo::new(size),
+            events,
+            failed: false,
+            folder: None,
+            poll_left_at: None,
+        })
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.life.phase() == Phase::Ended
+    }
+
+    pub(crate) fn accepts_input(&self) -> bool {
+        !self.failed && matches!(self.life.phase(), Phase::Running | Phase::Draining)
+    }
+
+    pub(crate) fn take_wake(&mut self, now: u64) -> Update {
+        let mut update = Update::default();
+        let session_events = self.state.with(|s| {
+            for event in s.term.take_events() {
+                match event {
+                    xiu_term::Event::Title(value) => self.title = value,
+                    xiu_term::Event::Bell => update.bell = true,
+                    xiu_term::Event::Clipboard(_) => s.clipboard_discarded += 1,
+                    xiu_term::Event::Folder(value) => self.folder = Some(value),
+                }
+            }
+            // RIS can clear the title after the last OSC title event, even in the same read.
+            if self.title != s.term.title() {
+                s.term.title().clone_into(&mut self.title);
+            }
+            let queued: Vec<_> = self.events.lock().unwrap().drain(..).collect();
+            // Lower the flag before releasing the Term: a subsequent read can't go unwoken.
+            self.session.frame_taken();
+            queued
+        });
+        for event in session_events {
+            match event {
+                Event::Exited(how) => {
+                    self.release_keyboard();
+                    update.close_ack = true;
+                    let action = self.life.exited(
+                        how,
+                        running::besides_shell(
+                            self.session.running().as_deref(),
+                            self.session.pid(),
+                        ),
+                    );
+                    self.act(action, now, &mut update);
+                }
+                Event::OutputEnded => {
+                    self.release_keyboard();
+                    let action = self.life.output_ended();
+                    self.act(action, now, &mut update);
+                }
+                Event::Closed => update.close_ack = true,
+                Event::CloseIgnored => update
+                    .notices
+                    .push("The program is still running after the tab's graceful close.".into()),
+                Event::FeedFailed | Event::WriteFailed if !self.failed => {
+                    self.failed = true;
+                    self.release_keyboard();
+                    update.failed = true;
+                    let failure = if event == Event::FeedFailed {
+                        "reader"
+                    } else {
+                        "writer"
+                    };
+                    log::warn!("term.end: tab {} {failure}", self.id);
+                    update.notices.push(format!(
+                        "The {} tab's {failure} failed. The line shell is available here.",
+                        self.profile
+                    ));
+                }
+                Event::Output | Event::FeedFailed | Event::WriteFailed => {}
+            }
+        }
+        update
+    }
+
+    fn release_keyboard(&self) {
+        self.state.with(|s| s.term.keyboard_release());
+    }
+
+    fn act(&mut self, action: Do, now: u64, update: &mut Update) {
+        match action {
+            Do::ClosePty => {
+                if let Err(e) = self.session.close() {
+                    update
+                        .notices
+                        .push(format!("The tab could not close ({}).", e.kind()));
+                }
+            }
+            Do::AskLeftBehind(names) => {
+                self.poll_left_at = Some(now.saturating_add(500));
+                self.arm_close(now);
+                update.notices.push(format!("The shell ended with programs still in the tab: {}. Close again within 10 s to send the console's graceful close.", names.join(", ")));
+            }
+            Do::Ended(how) => {
+                let time = xiu_core::stamp::now();
+                let at = time
+                    .split_once('T')
+                    .and_then(|(_, clock)| clock.split('.').next())
+                    .unwrap_or("??:??:??");
+                let line = ended_line(how, at);
+                let hint = ended_hint(true);
+                self.state.with(|s| {
+                    // Leave an unfinished escape string and the alternate screen. Restore text
+                    // attributes, margins and ordinary wrapping before writing Xiu's last line.
+                    s.term
+                        .advance(b"\x18\x1b\\\x1b[?1049l\x1b[!p\x1b[?2026l\r\n");
+                    s.term
+                        .advance(format!("\x1b[2;3m{line} · {hint}\x1b[0m").as_bytes());
+                    s.term.keyboard_release();
+                });
+                self.poll_left_at = None;
+                log::info!("term.end: tab {} {}", self.id, how.kind());
+            }
+            Do::Nothing | Do::StartAgain => {}
+        }
+    }
+
+    pub(crate) fn left_behind_deadline(&self) -> Option<u64> {
+        self.poll_left_at
+    }
+
+    pub(crate) fn poll_left_behind(&mut self, now: u64) -> Option<String> {
+        if now < self.poll_left_at? {
+            return None;
+        }
+        let left = running::besides_shell(self.session.running().as_deref(), self.session.pid());
+        if left.is_some_and(|names| names.is_empty()) {
+            self.poll_left_at = None;
+            return self
+                .session
+                .close()
+                .err()
+                .map(|e| format!("The tab could not close ({}).", e.kind()));
+        }
+        self.poll_left_at = Some(now.saturating_add(500));
+        None
+    }
+
+    pub(crate) fn restart<P: Send + Sync + 'static>(
+        &mut self,
+        size: Size,
+        starter: &dyn Starter,
+        wakes: WakeSender<P>,
+    ) -> Result<(), StartError> {
+        // Tentatively stage the next lifecycle. If the new shell cannot start the old tab is
+        // still ended and root can explain the error.
+        let mut life = self.life.clone();
+        if life.enter() != Do::StartAgain {
+            return Ok(());
+        }
+        let Started {
+            spawned,
+            kind,
+            profile,
+        } = starter.start(size)?;
+        let events = Arc::new(Mutex::new(VecDeque::with_capacity(EVENT_CAP)));
+        // Registration can fail after the new reader has already started. Give it separate
+        // state so such a reader can never touch the ended screen. On success transfer the
+        // old screen, archive it (ED 2), and home (RIS), before the reader's first chunk.
+        let state = Arc::new(FairLock::new(TabState {
+            term: Term::new(Config {
+                cols: 2,
+                rows: 1,
+                ..Default::default()
+            }),
+            epoch: self.state.with(|s| s.epoch),
+            clipboard_discarded: 0,
+        }));
+        let session = state.with(|s| {
+            let session = starter
+                .connect(
+                    spawned,
+                    state.clone(),
+                    notify(self.id, kind, events.clone(), wakes),
+                )
+                .map_err(|e| StartError::io(&profile, e))?;
+            self.state.with(|old| std::mem::swap(s, old));
+            s.term.advance(b"\x1b[2J\x1bc");
+            s.term.keyboard_foreground(1);
+            s.term.resize(size.cols.into(), size.rows.into());
+            Ok(session)
+        })?;
+        self.state = state;
+        self.session = session;
+        self.events = events;
+        self.kind = kind;
+        self.profile = profile;
+        self.folder = None;
+        self.title.clear();
+        self.io = io::TabIo::new(size);
+        self.failed = false;
+        life.spawned();
+        self.life = life;
+        log::info!(
+            "term.open: tab {} pid {} {}",
+            self.id,
+            self.session.pid(),
+            self.profile
+        );
+        Ok(())
+    }
+}

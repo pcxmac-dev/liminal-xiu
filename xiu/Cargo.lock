@@ -3398,6 +3398,7 @@ dependencies = [
  "winit",
  "xiu-core",
  "xiu-demos",
+ "xiu-pty",
  "xiu-render",
  "xiu-scheme",
  "xiu-term",

@@ -224,6 +224,7 @@ fn log_macros_do_not_carry_private_fields() {
         "web_input.rs",
         "input.rs",
         "keyboard.rs",
+        "os.rs",
         "keyboard_page.rs",
         "web_keys.rs",
         "web_keyboard_settings.rs",
@@ -231,6 +232,7 @@ fn log_macros_do_not_carry_private_fields() {
     .iter()
     .map(|f| app.join("src").join(f))
     .collect();
+    rust_files(&app.join("src/tab"), &mut files);
     for name in ["xiu-term", "xiu-pty", "xiu-pty-host"] {
         rust_files(&crates.join(name).join("src"), &mut files);
     }
