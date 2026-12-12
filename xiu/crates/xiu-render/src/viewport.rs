@@ -33,10 +33,19 @@ impl Default for TermExtras<'_> {
     }
 }
 
+impl TermExtras<'_> {
+    /// Freeze the same absolute origin for painting and native pointing.
+    pub fn first_line(&self, term: &Term) -> u64 {
+        Viewport::new(term, *self).first_line
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Viewport<'a> {
     pub extras: TermExtras<'a>,
     pub top: Option<u64>,
+    /// Absolute line at row zero, including when the live screen fills the panel.
+    pub first_line: u64,
     pub history_rows: usize,
 }
 
@@ -52,6 +61,7 @@ impl<'a> Viewport<'a> {
         Self {
             extras,
             top,
+            first_line: top.unwrap_or_else(|| term.line_of(0, 0)),
             history_rows,
         }
     }
@@ -175,7 +185,7 @@ impl RowCache {
         if let Some(screen) = view.screen_row(row) {
             return Row::screen(term, screen);
         }
-        let abs = view.top.unwrap() + row as u64;
+        let abs = view.first_line + row as u64;
         let key = (
             identity,
             view.extras.history_epoch,

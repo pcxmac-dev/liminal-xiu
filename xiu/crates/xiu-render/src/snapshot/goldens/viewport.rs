@@ -2,6 +2,64 @@ use super::{Picture, TestConsole, compare::pending_reference, headless_device, t
 use crate::TermExtras;
 
 #[test]
+fn selection_highlight_spans_history_and_ink_below_the_cursor_then_clears() {
+    use xiu_term::select::{Point, SelKind};
+
+    let Some(gpu) = headless_device() else { return };
+    let mut t = term(20, 5);
+    t.advance(
+        concat!(
+            "\x1b[?2027hbefore\r\n   👩‍💻 history\r\n",
+            "\x1b[4;38;2;250;200;150;48;2;10;20;30mlive row\x1b[0m\r\n",
+            "after\r\nfour\r\nfive\r\nsix\x1b[1;5H\x1b[2 q",
+        )
+        .as_bytes(),
+    );
+    assert_eq!(t.scrollback().len(), 2);
+    let extras = TermExtras {
+        scroll_top: Some(t.first_line()),
+        ..Default::default()
+    };
+    let mut scene = TestConsole::new(&gpu, &t, 1., 5 * 512 * 512);
+    scene.viewport_frame(&gpu, &t, &extras, Default::default());
+    let original = scene.pixels(&gpu, false);
+    let start = t.selection_point(t.first_line() + 1, 4).unwrap();
+    assert_eq!(start.col, 3);
+    t.select_start(start, SelKind::Chars);
+    t.select_extend(Point {
+        line: start.line + 2,
+        col: 2,
+    });
+    scene.viewport_frame(&gpu, &t, &extras, Default::default());
+    assert_eq!(scene.painter.recorded.row_uploads, 3 * 3);
+    let pic = Picture {
+        scene: &scene,
+        pixels: scene.pixels(&gpu, false),
+    };
+    let accent = [50, 80, 102, 255];
+    pic.probe(2, 1, 0, 0, super::BLACK);
+    for col in [3, 4, 19] {
+        pic.probe(col, 1, 0, 0, accent);
+    }
+    pic.probe(0, 2, 0, 0, [56, 92, 120, 255]); // coloured background
+    for y in [7, 13] {
+        // glyph and underline
+        pic.probe(0, 2, 5, y, [200, 200, 192, 255]);
+    }
+    pic.probe(4, 2, 0, 0, [220, 220, 220, 255]); // block cursor
+    pic.probe(2, 3, 0, 0, accent);
+    pic.probe(3, 3, 0, 0, super::BLACK);
+    pending_reference(&gpu, "selection-highlight", scene.size, &pic.pixels);
+
+    scene.viewport_frame(&gpu, &t, &extras, Default::default());
+    assert_eq!(scene.painter.recorded.row_uploads, 0);
+    t.clear_selection();
+    scene.viewport_frame(&gpu, &t, &extras, Default::default());
+    assert_eq!(scene.painter.recorded.row_uploads, 3 * 3);
+    assert!(scene.pixels(&gpu, false) == original, "stale highlight");
+}
+
+#[test]
 fn absolute_history_preserves_its_colours_as_output_arrives() {
     let Some(gpu) = headless_device() else { return };
     let mut t = term(8, 3);

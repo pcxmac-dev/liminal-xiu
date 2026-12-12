@@ -380,6 +380,19 @@ fn prepare_cursor(
 }
 
 impl Grid {
+    /// One translucent accent per selected row, above ink and below the cursor.
+    fn highlight(self, term: &Term, view: Viewport, row: usize, front: &mut Vec<CellInstance>) {
+        if let Some(mut cols) = term.selected_columns(view.first_line + row as u64) {
+            cols.end = cols.end.min(term.cols());
+            if !cols.is_empty() {
+                let mut quad =
+                    self.instance(self.rect(row, cols), crate::paint::theme().accent, None);
+                quad.tint[3] = 0.4;
+                front.push(quad);
+            }
+        }
+    }
+
     fn preedit(
         self,
         term: &Term,
@@ -451,6 +464,7 @@ impl Grid {
             return;
         }
         prepare_row(term, source, row, self, cluster, out);
+        self.highlight(term, view, row, &mut out.front);
         if view.cursor_row(term) == Some(row) {
             prepare_cursor(term, look, view, self, cluster, &mut out.front);
             self.preedit(term, row, source, view.extras.preedit, &mut out.front);
@@ -511,6 +525,7 @@ pub(crate) fn prepare_cells(
             );
         }
         prepare_row(term, source, row, grid, &mut cluster, out);
+        grid.highlight(term, view, row, &mut out.front);
     }
     prepare_cursor(term, look, view, grid, &mut cluster, &mut out.front);
 }
@@ -562,6 +577,27 @@ mod tests {
 
     fn rects(quads: &[CellInstance]) -> Vec<[f32; 4]> {
         quads.iter().map(|q| q.rect).collect()
+    }
+
+    #[test]
+    fn block_highlight_at_live_bottom_includes_both_halves_of_intersected_cells() {
+        use xiu_term::select::{Point, SelKind};
+
+        let mut t = screen(8, 4, "\x1b[?25lold\r\nfirst\r\nab界x\r\nabcx界\r\nlast");
+        assert_eq!(t.line_of(0, 0), 1);
+        t.select_start(Point { line: 1, col: 3 }, SelKind::Block);
+        t.select_extend(Point { line: 4, col: 4 });
+        let front = frame(&t).front;
+        assert_eq!(
+            rects(&front),
+            [
+                [21., 3., 12., 10.],
+                [15., 13., 18., 10.],
+                [21., 23., 18., 10.],
+                [21., 33., 12., 10.],
+            ]
+        );
+        assert!(front.iter().all(|q| q.glyph.is_none() && q.tint[3] == 0.4));
     }
 
     #[test]

@@ -43,6 +43,47 @@ fn unchanged_rows_skip_and_wrapping_damage_uses_inequality() {
 }
 
 #[test]
+fn selection_damage_follows_only_changed_spans_across_history_and_live_rows() {
+    use crate::TermExtras;
+    use xiu_term::select::{Point, SelKind};
+
+    let mut t = term();
+    t.advance(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+    let view = Viewport::new(
+        &t,
+        TermExtras {
+            scroll_top: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(view.history_rows, 1);
+    let snapshot = |t: &Term| Painted::capture_view(t, LOOK, SIZE, 1., view);
+    let changed = |last: &Painted, t: &Term| {
+        view_damage(
+            Some(last),
+            t,
+            LOOK,
+            SIZE,
+            1.,
+            view,
+            &mut RowCache::default(),
+        )
+    };
+    let before = snapshot(&t);
+    t.select_start(Point { line: 1, col: 1 }, SelKind::Chars);
+    t.select_extend(Point { line: 2, col: 1 });
+    assert_eq!(changed(&before, &t), Repaint::Rows(vec![0, 1]));
+    let selected = snapshot(&t);
+    assert_eq!(changed(&selected, &t), Repaint::None);
+    t.select_extend(Point { line: 2, col: 3 });
+    assert_eq!(changed(&selected, &t), Repaint::Rows(vec![1]));
+    t.select_start(Point { line: 3, col: 1 }, SelKind::Chars);
+    assert_eq!(changed(&selected, &t), Repaint::Rows(vec![0, 1, 2]));
+    t.clear_selection();
+    assert_eq!(changed(&selected, &t), Repaint::Rows(vec![0, 1]));
+}
+
+#[test]
 fn cursor_damages_old_and_new_rows_for_each_visible_change() {
     let mut t = term();
     t.advance(b"\x1b[3;5H");

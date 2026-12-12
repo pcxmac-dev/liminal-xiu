@@ -6,6 +6,7 @@ use crate::viewport::{Row, RowCache, Viewport};
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 use xiu_core::scene::{Camera, Pose};
+use xiu_term::select::Selection;
 use xiu_term::{CursorShape, Term};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -92,6 +93,8 @@ impl Cursor {
 pub(crate) struct Painted {
     surface: SurfaceState,
     cursor: Cursor,
+    first_line: u64,
+    selection: Option<Selection>,
     rows: Vec<u32>,
     screen_damage: u32,
     /// A history row is immutable. Keep a visual key only for the live suffix of
@@ -122,6 +125,8 @@ impl Painted {
         Self {
             surface: SurfaceState::new(term, look, size, scale, view),
             cursor: Cursor::new(term, look, view),
+            first_line: view.first_line,
+            selection: term.selection().copied(),
             rows: (0..term.rows()).map(|r| term.row(r).damage).collect(),
             screen_damage: term.screen_damage(),
             live: if view.top.is_some() {
@@ -174,9 +179,20 @@ pub(crate) fn view_damage(
     let moved = cursor != last.cursor;
     let mark = last.new_output != (view.top.is_some() && view.extras.new_output);
     let old_history = term.rows() - last.live.len();
+    // Selection changes no cells. Compare row spans even on immutable history,
+    // leaving wide-cell expansion to the rows that actually need painting.
+    let selection = term.selection();
     let rows: Vec<_> = (0..term.rows())
         .filter(|&r| {
             if moved && (r == cursor.row || r == last.cursor.row) || mark && r + 1 == term.rows() {
+                return true;
+            }
+            if last
+                .selection
+                .as_ref()
+                .and_then(|s| s.columns(last.first_line + r as u64))
+                != selection.and_then(|s| s.columns(view.first_line + r as u64))
+            {
                 return true;
             }
             if view.top.is_none() {
