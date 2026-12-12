@@ -112,8 +112,9 @@ fn draw_axis(mask: &mut Mask, along: [u8; 2], across: [u8; 2], t: i32, vertical:
         let rails: &[i32] = if double { &[-1, 1] } else { &[0] };
         for &rail in rails {
             let stripe = centre_band.start + rail * t..centre_band.end + rail * t;
-            // Follow the nearest rail at an inside corner, the furthest at an
-            // outside corner. At a tee the uninterrupted rail runs through.
+            // A continuing rail (its opposite arm is present) runs straight
+            // through the centre band. A rail that ends here mitres: the nearest
+            // rail at an inside corner, the furthest at an outside corner (╔).
             let join = if join_weight == 0 {
                 let centre = (length + 1) / 2;
                 centre..centre
@@ -124,12 +125,12 @@ fn draw_axis(mask: &mut Mask, along: [u8; 2], across: [u8; 2], t: i32, vertical:
                     let toward_double =
                         (rail < 0 && across[0] == 3) || (rail > 0 && across[1] == 3);
                     let near = toward_double || (rail == 0 && across == [3, 3]);
-                    let step = if near {
-                        t
-                    } else if along[1 - direction] == 0 {
-                        -t
-                    } else {
+                    let step = if along[1 - direction] != 0 {
                         0
+                    } else if near {
+                        t
+                    } else {
+                        -t
                     };
                     let offset = if direction == 1 { step } else { -step };
                     join = join.start + offset..join.end + offset;
@@ -406,7 +407,23 @@ mod tests {
         );
         let tee = render('╦');
         assert!(tee[9 * 21..10 * 21].iter().all(|&p| p == 255));
-        assert_eq!(tee[11 * 21 + 10], 0);
+        // Both horizontal strokes of ╦ stay continuous through the centre.
+        assert_eq!(tee[11 * 21 + 10], 255);
+        // ╬: each double rail crosses the centre band. (10, 10) is the gap between the rails.
+        let cross = render('╬');
+        let px = |img: &[u8], x: usize, y: usize| img[21 * y + x];
+        assert_eq!(
+            [
+                px(&cross, 10, 9),
+                px(&cross, 10, 11),
+                px(&cross, 9, 10),
+                px(&cross, 11, 10),
+                px(&cross, 10, 10),
+            ],
+            [255, 255, 255, 255, 0]
+        );
+        // ╠: the inner vertical stem is continuous through the centre.
+        assert_eq!(px(&render('╠'), 11, 10), 255);
         for (ch, n) in [('╌', 2), ('┄', 3), ('┈', 4)] {
             let img = render(ch);
             assert_eq!(

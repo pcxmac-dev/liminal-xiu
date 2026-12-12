@@ -258,6 +258,9 @@ impl Core {
                 self.clear_pair_at(row, cols - 1);
             }
             self.grid_mut().row_mut_upto_narrow(row, cols).cells[cols - 1] = lead;
+            // The wide character is written after the wrap, on the next row. This lead and a
+            // pair cleared above do not store damage, and wrap_line only sets WRAPPED.
+            self.touch(row);
             self.wrap_line();
         }
         if self.modes.insert {
@@ -1157,5 +1160,58 @@ impl Core {
             || before - self.links.bytes() >= crate::tables::LINK_BYTES_MAX / 8;
         self.link_gate.scanned(paid);
         self.links.intern(link).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cell::flags;
+    use crate::{Config, Term};
+
+    /// Two paints through the damage marks. 4×3, autowrap on: `abcd` then the cursor on row 2,
+    /// then U+754C (界) in the one column left on row 0. That cell becomes LEADING and the
+    /// character wraps onto row 1. Row 0 is neither cursor row, so the next paint redraws it
+    /// only when the lead write touched it.
+    #[test]
+    fn wrapped_wide_character_marks_the_row_it_cleared() {
+        let mut term = Term::new(Config {
+            cols: 4,
+            rows: 3,
+            ..Config::default()
+        });
+        term.advance(b"abcd\x1b[3;1H");
+        assert_eq!((term.cursor().row, term.cursor().col), (2, 0));
+        assert_eq!(
+            term.screen_lines(),
+            vec!["abcd".to_string(), String::new(), String::new()]
+        );
+        let screen_damage = term.screen_damage();
+        let marks: Vec<u32> = (0..term.rows()).map(|r| term.row(r).damage).collect();
+        let cursor_was = term.cursor().row;
+
+        term.advance("\x1b[1;4H\u{754c}".as_bytes());
+
+        assert_eq!(term.screen_damage(), screen_damage);
+        assert_eq!(
+            term.screen_lines(),
+            vec!["abc".to_string(), "界".to_string(), String::new()]
+        );
+        assert!(term.row_cells(0)[3].flags & flags::LEADING != 0);
+        assert!(term.row(0).wrapped());
+        assert_eq!((term.cursor().row, term.cursor().col), (1, 2));
+        assert_ne!(cursor_was, 0);
+        assert_ne!(term.cursor().row, 0);
+        assert_eq!(term.row(0).damage, term.generation());
+
+        let cursor_now = term.cursor().row;
+        let repaint: Vec<usize> = (0..term.rows())
+            .filter(|&row| {
+                term.row(row).damage != marks[row] || row == cursor_now || row == cursor_was
+            })
+            .collect();
+        assert!(
+            repaint.contains(&0),
+            "the LEADING cell is on row 0, which the next paint skipped: {repaint:?}"
+        );
     }
 }
