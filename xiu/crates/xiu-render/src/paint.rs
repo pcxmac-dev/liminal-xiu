@@ -106,6 +106,15 @@ impl<'a> From<&'a View> for PaintInput<'a> {
     }
 }
 
+/// A console repaint recorded for this frame. All glyphs, row instances and damage
+/// are renderer-owned. Consume it before preparing another frame on this painter.
+#[must_use]
+pub struct Prepared {
+    console: Option<wgpu::CommandBuffer>,
+    changed: bool,
+    painted: Option<Painted>,
+}
+
 #[derive(Debug)]
 enum CacheKey {
     View(View),
@@ -648,9 +657,11 @@ impl Painter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
-        repaint: &Repaint,
-        rows: usize,
+        prepared: Prepared,
     ) {
+        if prepared.changed {
+            self.painted = prepared.painted;
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
@@ -693,9 +704,41 @@ impl Painter {
                 return;
             }
         }
+        // Submit the recorded console repaint between the background and panel in the
+        // same queue submission. With no damage both target passes share one encoder.
+        let preceding = prepared.console.map(|console| {
+            #[cfg(test)]
+            self.recorded.passes.push("console");
+            let background = std::mem::replace(
+                &mut encoder,
+                device.create_command_encoder(&Default::default()),
+            );
+            [background.finish(), console]
+        });
+        self.draw_panel(&mut encoder, target);
+        queue.submit(preceding.into_iter().flatten().chain([encoder.finish()]));
+        log::debug!("the frame is submitted");
+    }
+
+    fn record_console(
+        &mut self,
+        device: &wgpu::Device,
+        repaint: &Repaint,
+        rows: usize,
+    ) -> Option<wgpu::CommandBuffer> {
+        if *repaint == Repaint::None {
+            return None;
+        }
+        #[cfg(test)]
+        if self.path != TestPath::Console {
+            return None;
+        }
         let console = self.console.as_ref().unwrap();
         let size = (console.texture.width(), console.texture.height());
-        if *repaint != Repaint::None {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("prepared terminal rows"),
+        });
+        {
             let partial = matches!(repaint, Repaint::Rows(_));
             let load = if partial {
                 wgpu::LoadOp::Load
@@ -703,8 +746,6 @@ impl Painter {
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
             };
             let mut pass = colour_pass(&mut encoder, "console rows", &console.view, load);
-            #[cfg(test)]
-            self.recorded.passes.push("console");
             let top = self.margins().top;
             let cell_height = self.cell().height;
             for r in repaint.rows(rows) {
@@ -731,14 +772,14 @@ impl Painter {
                 self.recorded.mip_passes = _mips;
             }
         }
-        {
-            let mut pass = colour_pass(&mut encoder, "console panel", target, wgpu::LoadOp::Load);
-            self.panel.draw(&mut pass, console);
-            #[cfg(test)]
-            self.recorded.passes.push("panel");
-        }
-        queue.submit([encoder.finish()]);
-        log::debug!("the frame is submitted");
+        Some(encoder.finish())
+    }
+
+    fn draw_panel(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mut pass = colour_pass(encoder, "console panel", target, wgpu::LoadOp::Load);
+        self.panel.draw(&mut pass, self.console.as_ref().unwrap());
+        #[cfg(test)]
+        self.recorded.passes.push("panel");
     }
 
     /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
@@ -806,7 +847,36 @@ impl Painter {
         animation: Option<f64>,
         chrome: Chrome,
     ) -> bool {
+        let prepared = self.prepare_term(device, queue, glyph_cache, size, term, look);
+        let changed = prepared.changed;
+        self.paint_prepared(device, queue, target, size, prepared, animation, chrome);
+        changed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_prepared(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        prepared: Prepared,
+        animation: Option<f64>,
+        chrome: Chrome,
+    ) {
         self.prepare_backdrop(device, queue, size, animation, chrome);
+        self.submit_frame(device, queue, target, prepared);
+    }
+
+    pub(crate) fn prepare_term(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        glyph_cache: &mut GlyphCache,
+        size: (u32, u32),
+        term: &Term,
+        look: CellLook,
+    ) -> Prepared {
         if self
             .console
             .as_ref()
@@ -820,13 +890,21 @@ impl Painter {
             self.recorded = RecordedFrame::default();
         }
         let repaint = damage_plan(self.painted.as_ref(), term, look, size, self.scale);
-        if repaint != Repaint::None {
-            self.painted = self
-                .prepare(device, queue, glyph_cache, size, term, look, &repaint)
-                .then(|| Painted::capture(term, look, size, self.scale));
+        let changed = repaint != Repaint::None;
+        let painted = if changed {
+            // Only submit_frame can certify this damage reached the console texture.
+            // If surface acquisition misses, the next prepare rebuilds the console.
+            self.painted = None;
+            self.prepare(device, queue, glyph_cache, size, term, look, &repaint)
+                .then(|| Painted::capture(term, look, size, self.scale))
+        } else {
+            None
+        };
+        Prepared {
+            console: self.record_console(device, &repaint, term.rows()),
+            changed,
+            painted,
         }
-        self.submit_frame(device, queue, target, &repaint, term.rows());
-        repaint != Repaint::None
     }
 
     /// Fetches a new View only when the shell generation or grid changes. A scale change

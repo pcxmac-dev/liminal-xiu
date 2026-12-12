@@ -7,6 +7,48 @@ use xiu_draw::{HeadlessDevice, headless_device};
 const BUDGET: usize = 5 * 256 * 256;
 
 #[test]
+fn a_prepared_frame_keeps_its_pixels_and_a_missed_frame_keeps_its_damage() {
+    use xiu_core::controls::{Chrome, Host};
+
+    let Some(gpu) = headless_device() else { return };
+    let mut term = term(8, 3);
+    term.advance(b"first");
+    let mut reference = TestConsole::new(&gpu, &term, 1., BUDGET);
+    reference.paint(&gpu, &term);
+    let mut scene = TestConsole::new(&gpu, &term, 1., BUDGET);
+    let prepare = |scene: &mut TestConsole, term: &Term| {
+        scene.cache.begin_frame();
+        scene.painter.prepare_term(
+            &gpu.device,
+            &gpu.queue,
+            &mut scene.cache,
+            scene.size,
+            term,
+            CellLook {
+                identity: 1,
+                ..CellLook::LINE_SHELL
+            },
+        )
+    };
+    let prepared = prepare(&mut scene, &term);
+    term.advance(b"\r\x1b[44mnext!");
+    scene.painter.paint_prepared(
+        &gpu.device,
+        &gpu.queue,
+        &scene.target.create_view(&Default::default()),
+        scene.size,
+        prepared,
+        None,
+        Chrome::at_start(true, Host::Native),
+    );
+    assert_eq!(scene.pixels(&gpu, false), reference.pixels(&gpu, false));
+    drop(prepare(&mut scene, &term)); // Surface acquisition missed both attempts.
+    scene.paint(&gpu, &term);
+    reference.paint(&gpu, &term);
+    assert_eq!(scene.pixels(&gpu, false), reference.pixels(&gpu, false));
+}
+
+#[test]
 fn scissored_rows_match_fresh_paint_and_idle_records_only_background_and_panel() {
     let Some(gpu) = headless_device() else { return };
     let mut t = term(10, 4);

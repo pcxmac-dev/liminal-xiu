@@ -282,9 +282,9 @@ let b = \"//\"; "
             "fn tell_refresh(&mut self) { self.refresh.rearm(); self.ask_refresh(); }",
             "self.window = Some(window); self.tell_refresh(); self.try_first_frame(event_loop);",
             "self.revealed = true; event_loop.set_control_flow(ControlFlow::Wait); if animation.is_some() { window.request_redraw(); } self.tell_refresh(); }",
-            "renderer.render_term(term, look, animation, chrome)",
+            "renderer.present_prepared(prepared, animation, chrome)",
             "let outcome = renderer.render(&view, animation, chrome); self.place_ime(view.cursor); outcome",
-            "FrameInput::Tab((outcome, cursor)) => { self.place_ime(Some(cursor)); outcome } FrameInput::Hold => return, }; if self.refresh.after_frame() { self.ask_refresh(); }",
+            "FrameInput::Tab((cursor, outcome)) => { self.place_ime(Some(cursor)); outcome } FrameInput::Hold => return, }; if self.refresh.after_frame() { self.ask_refresh(); }",
             "self.observe(); self.tell_refresh(); self.misses.rearm(); if self.revealed {",
             "self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0);",
             "log::debug!(\"scale factor now {scale_factor}\"); self.tell_refresh();",
@@ -297,6 +297,30 @@ let b = \"//\"; "
         for never in ["tell_refresh", "set_refresh", "refresh_rate"] {
             assert!(!web.contains(never), "web.rs: {never}");
         }
+    }
+
+    #[test]
+    fn the_tab_prepares_under_its_lock_and_presents_the_owned_frame_after_unlock() {
+        let w = flat(&code(WINDOW));
+        let (locked, unlocked) = w
+            .split_once("let frame = tab.state.with(|s| {")
+            .unwrap()
+            .1
+            .split_once("}); if let Some(hold)")
+            .unwrap();
+        assert!(locked.contains("let prepared = prepare(renderer, &s.term, look);"));
+        assert!(!locked.contains("present(renderer"));
+        assert!(unlocked.contains("let outcome = present(renderer, prepared);"));
+        let draw = w.split_once("fn draw(&mut self) {").unwrap().1;
+        let after_prepare = draw
+            .split_once("renderer.prepare_term(term, look)")
+            .unwrap()
+            .1;
+        assert!(after_prepare.contains("|renderer, (prepared, cursor)|"));
+        assert!(after_prepare.contains("renderer.present_prepared(prepared, animation, chrome)"));
+        assert!(!w.contains(".render_term("));
+        let renderer = flat(&code(include_str!("../../xiu-render/src/lib.rs")));
+        assert!(renderer.contains("let prepared = self.prepare_term(term, look); self.present_prepared(prepared, animation, chrome)"));
     }
 
     #[test]

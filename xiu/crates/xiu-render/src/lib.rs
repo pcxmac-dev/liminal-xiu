@@ -38,12 +38,13 @@ pub mod glyphs;
 #[cfg(feature = "page")]
 pub mod page;
 pub mod paint;
+pub use paint::Prepared;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 pub mod toggle;
 mod view_term;
 
-use paint::{PaintInput, Painter};
+use paint::Painter;
 
 /// Why no renderer could start: each one tried, and what failed.
 #[derive(Debug)]
@@ -414,7 +415,7 @@ impl Renderer {
     pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
-            input: view.into(),
+            input: SurfaceInput::View(view),
             animation,
             chrome,
         })
@@ -428,9 +429,34 @@ impl Renderer {
         animation: Option<f64>,
         chrome: Chrome,
     ) -> FrameOutcome {
+        let prepared = self.prepare_term(term, look);
+        self.present_prepared(prepared, animation, chrome)
+    }
+
+    /// Record console texture updates while the caller holds the terminal lock.
+    pub fn prepare_term(&mut self, term: &xiu_term::Term, look: CellLook) -> Prepared {
+        let size = self.size();
+        self.glyph_cache.begin_frame();
+        self.painter.prepare_term(
+            &self.device,
+            &self.queue,
+            &mut self.glyph_cache,
+            size,
+            term,
+            look,
+        )
+    }
+
+    /// Acquire and present after unlocking. Surface retries reuse the recorded repaint.
+    pub fn present_prepared(
+        &mut self,
+        prepared: Prepared,
+        animation: Option<f64>,
+        chrome: Chrome,
+    ) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
-            input: PaintInput::Term(term, look),
+            input: SurfaceInput::Prepared(&mut Some(prepared)),
             animation,
             chrome,
         })
@@ -439,7 +465,7 @@ impl Renderer {
     fn draw(
         &mut self,
         frame: wgpu::SurfaceTexture,
-        input: PaintInput<'_>,
+        input: &mut SurfaceInput<'_>,
         animation: Option<f64>,
         chrome: Chrome,
     ) {
@@ -447,17 +473,32 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let size = self.size();
-        self.glyph_cache.begin_frame();
-        self.painter.paint(
-            &self.device,
-            &self.queue,
-            &mut self.glyph_cache,
-            &target,
-            size,
-            input,
-            animation,
-            chrome,
-        );
+        match input {
+            SurfaceInput::View(view) => {
+                self.glyph_cache.begin_frame();
+                self.painter.paint(
+                    &self.device,
+                    &self.queue,
+                    &mut self.glyph_cache,
+                    &target,
+                    size,
+                    *view,
+                    animation,
+                    chrome,
+                );
+            }
+            SurfaceInput::Prepared(slot) => {
+                self.painter.paint_prepared(
+                    &self.device,
+                    &self.queue,
+                    &target,
+                    size,
+                    slot.take().expect("one draw per acquired frame"),
+                    animation,
+                    chrome,
+                );
+            }
+        }
         #[cfg(feature = "page")]
         if let Some(page) = &mut self.page {
             page.draw(
@@ -476,10 +517,15 @@ impl Renderer {
     }
 }
 
+enum SurfaceInput<'a> {
+    View(&'a View),
+    Prepared(&'a mut Option<Prepared>),
+}
+
 /// The renderer's wgpu surface as `xiu_core::frame` asks for one, with the view to draw.
 struct WgpuSurface<'a> {
     renderer: &'a mut Renderer,
-    input: PaintInput<'a>,
+    input: SurfaceInput<'a>,
     animation: Option<f64>,
     chrome: Chrome,
 }
@@ -506,7 +552,7 @@ impl FrameSurface for WgpuSurface<'_> {
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
         self.renderer
-            .draw(texture, self.input, self.animation, self.chrome);
+            .draw(texture, &mut self.input, self.animation, self.chrome);
     }
 }
 

@@ -101,12 +101,14 @@ impl Surfaces {
         self.tab.as_mut().filter(|t| t.id == id)
     }
 
-    fn frame<R>(
+    fn frame<R, P, O>(
         &mut self,
         shown: bool,
         now: u64,
-        draw: impl FnOnce(&xiu_term::Term, CellLook) -> R,
-    ) -> FrameInput<R> {
+        renderer: &mut R,
+        prepare: impl FnOnce(&mut R, &xiu_term::Term, CellLook) -> P,
+        present: impl FnOnce(&mut R, P) -> O,
+    ) -> FrameInput<O> {
         let Some(tab) = &mut self.tab else {
             return FrameInput::Root;
         };
@@ -122,9 +124,9 @@ impl Surfaces {
             });
             match frame_input(shown, self.front, look) {
                 FrameInput::Tab(look) => {
-                    let outcome = draw(&s.term, look);
+                    let prepared = prepare(renderer, &s.term, look);
                     hold = Some(began.elapsed());
-                    FrameInput::Tab(outcome)
+                    FrameInput::Tab(prepared)
                 }
                 FrameInput::Root => FrameInput::Root,
                 FrameInput::Hold => FrameInput::Hold,
@@ -133,7 +135,19 @@ impl Surfaces {
         if let Some(hold) = hold {
             log::trace!("term.hold tab={id} ms={:.3}", hold.as_secs_f64() * 1000.0);
         }
-        frame
+        match frame {
+            FrameInput::Tab(prepared) => {
+                let began = Instant::now();
+                let outcome = present(renderer, prepared);
+                log::trace!(
+                    "frame.present tab={id} ms={:.3}",
+                    began.elapsed().as_secs_f64() * 1000.0
+                );
+                FrameInput::Tab(outcome)
+            }
+            FrameInput::Root => FrameInput::Root,
+            FrameInput::Hold => FrameInput::Hold,
+        }
     }
 }
 
@@ -760,15 +774,26 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let shown = self.shown();
         let now = self.started.elapsed().as_millis() as u64;
         let renderer = self.renderer.as_mut().unwrap();
-        let frame = self.surfaces.frame(shown, now, |term, look| {
-            let cursor = term.cursor();
-            let area = xiu_core::shell::Cursor {
-                row: cursor.row,
-                col: cursor.col,
-                width: 1,
-            };
-            (renderer.render_term(term, look, animation, chrome), area)
-        });
+        let frame = self.surfaces.frame(
+            shown,
+            now,
+            renderer,
+            |renderer, term, look| {
+                let cursor = term.cursor();
+                let area = xiu_core::shell::Cursor {
+                    row: cursor.row,
+                    col: cursor.col,
+                    width: 1,
+                };
+                (renderer.prepare_term(term, look), area)
+            },
+            |renderer, (prepared, cursor)| {
+                (
+                    cursor,
+                    renderer.present_prepared(prepared, animation, chrome),
+                )
+            },
+        );
         let outcome = match frame {
             FrameInput::Root => {
                 let Some(shell) = &self.shell else { return };
@@ -777,7 +802,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.place_ime(view.cursor);
                 outcome
             }
-            FrameInput::Tab((outcome, cursor)) => {
+            FrameInput::Tab((cursor, outcome)) => {
                 self.place_ime(Some(cursor));
                 outcome
             }
@@ -1433,9 +1458,73 @@ mod tests {
             h.output.send(bytes.to_vec()).unwrap();
             recv(&h.wakes);
             x.tab_wake(1);
-            let frame = x.surfaces.frame(x.shown(), 0, |_, look| look);
+            let frame = x
+                .surfaces
+                .frame(x.shown(), 0, &mut (), |_, _, look| look, |_, look| look);
             assert_eq!(frame, expected);
         }
+    }
+
+    #[test]
+    fn the_reader_enters_between_locked_prepare_and_surface_acquire() {
+        use std::sync::mpsc;
+        use xiu_core::frame::{Acquired, FrameSurface, present};
+
+        struct Surface(Vec<&'static str>);
+        impl FrameSurface for Surface {
+            type Texture = ();
+            fn acquire(&mut self) -> Acquired<()> {
+                self.0.push("surface acquired");
+                Acquired::Ready(())
+            }
+            fn reconfigure(&mut self) {
+                unreachable!();
+            }
+            fn draw(&mut self, _: ()) {
+                self.0.push("presented");
+            }
+        }
+
+        let h = Harness::new(Kind::Linux);
+        let lock = h.tab.state.clone();
+        let mut x = ui(h.tab);
+        let mut surface = Surface(Vec::new());
+        let frame = x.surfaces.frame(
+            true,
+            0,
+            &mut surface,
+            |surface, term, _| {
+                surface.0.push("lock taken");
+                let cursor = term.cursor().col;
+                surface.0.push("prepared");
+                cursor
+            },
+            |surface, prepared| {
+                let (tx, rx) = mpsc::channel();
+                let reader = std::thread::spawn(move || {
+                    lock.with_fair(|s| {
+                        s.term.advance(b"x");
+                        let _ = tx.send(s.term.cursor().col);
+                    })
+                });
+                let new_cursor = recv(&rx);
+                reader.join().unwrap();
+                assert_eq!(new_cursor, prepared + 1);
+                surface.0.push("lock released to reader");
+                present(surface)
+            },
+        );
+        assert_eq!(frame, FrameInput::Tab(FrameOutcome::Presented));
+        assert_eq!(
+            surface.0,
+            [
+                "lock taken",
+                "prepared",
+                "lock released to reader",
+                "surface acquired",
+                "presented"
+            ]
+        );
     }
 
     #[test]
