@@ -80,7 +80,17 @@ jobs:
           echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
       - name: Build Windows test executables
         if: runner.os == 'Windows'
-        run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked --no-run
+        shell: pwsh
+        # Cargo lays test executables out per crate (target/debug/build/<crate>/<hash>/out), not in
+        # target/debug/deps: record each one's folder, so the drivers go beside every test executable.
+        run: |
+          $exes = cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable } | ForEach-Object { $_.executable }
+          if ($LASTEXITCODE -ne 0) { throw "test build failed" }
+          $dirs = @($exes | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+          if ($dirs.Count -eq 0) { throw "no test executables" }
+          $dirs | Set-Content "$env:RUNNER_TEMP/test-dirs.txt"
+          $dirs | ForEach-Object { Write-Host "test folder: $_" }
       - name: Install Mesa beside the Windows tests
         if: runner.os == 'Windows'
         shell: pwsh
@@ -99,11 +109,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Mesa extraction failed" }
           $icd = (Get-Item "$mesa/x64/lvp_icd.x86_64.json").FullName
           "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
-          Copy-Item "$mesa/x64/opengl32.dll","$mesa/x64/libgallium_wgl.dll" -Destination target/debug/deps
+          $dirs = Get-Content "$env:RUNNER_TEMP/test-dirs.txt"
+          foreach ($dir in $dirs) { Copy-Item "$mesa/x64/opengl32.dll","$mesa/x64/libgallium_wgl.dll" -Destination $dir }
           Write-Host "Mesa $version, ICD $icd"
 
-          $systemLoader = Join-Path ([Environment]::SystemDirectory) "vulkan-1.dll"
-          if ($env:LIMINAL_XIU_BACKEND -eq 'vulkan' -and !(Test-Path $systemLoader)) {
+          # The runner's own vulkan-1.dll is older and skips VK_DRIVER_FILES; an app-local loader beside
+          # each test executable is found first.
+          if ($env:LIMINAL_XIU_BACKEND -eq 'vulkan') {
             $version = $env:VULKAN_RT_VERSION
             $zip = "$env:RUNNER_TEMP/vulkan-runtime.zip"
             Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanRT-X64-$version-Components.zip" -OutFile $zip
@@ -112,21 +124,11 @@ jobs:
             Expand-Archive $zip -DestinationPath $runtime
             $loader = @(Get-ChildItem $runtime -Recurse -File -Filter "vulkan-1.dll" | Where-Object { $_.Directory.Name -eq "x64" })
             if ($loader.Count -ne 1) { throw "Expected one x64 Vulkan loader" }
-            Copy-Item -LiteralPath $loader[0].FullName -Destination target/debug/deps
+            foreach ($dir in $dirs) { Copy-Item -LiteralPath $loader[0].FullName -Destination $dir }
             Write-Host "Installed app-local Vulkan loader $version"
           }
-      - name: Diagnose the Windows drivers (temporary)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Get-ChildItem "$env:RUNNER_TEMP/mesa" -Recurse -Depth 1 | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
-          Get-ChildItem target/debug/deps -Filter *.dll | Select-Object Name, Length | Format-Table -AutoSize | Out-String -Width 300
-          Get-Content $env:VK_DRIVER_FILES
-          Test-Path (Join-Path ([Environment]::SystemDirectory) "vulkan-1.dll")
-          Get-ChildItem target/debug/deps -Filter *.exe | Select-Object -First 3 Name
       - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked -- --nocapture
         env:
-          VK_LOADER_DEBUG: error,warn,driver
           XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
           LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
 
