@@ -146,6 +146,43 @@ pub fn wrap(text: &str, cols: usize) -> Wrapped {
     Wrapped { rows, placed, end }
 }
 
+/// Wraps `text` into rows of at most `cols` columns (at least one row, empty when the text is),
+/// passing each wrapped row to `out` without allocating a [`Placed`] list. Returns the number of
+/// rows produced.
+pub fn wrap_rows_only(text: &str, cols: usize, mut out: impl FnMut(String)) -> usize {
+    let cols = cols.max(1);
+    if is_printable_ascii(text) {
+        if text.is_empty() {
+            out(String::new());
+            return 1;
+        }
+        let mut count = 0usize;
+        let mut start = 0usize;
+        while start < text.len() {
+            let end = start.saturating_add(cols).min(text.len());
+            out(text[start..end].to_owned());
+            start = end;
+            count += 1;
+        }
+        return count;
+    }
+    let mut row_start = 0usize;
+    let mut col = 0usize;
+    let mut count = 0usize;
+    for (start, g) in text.grapheme_indices(true) {
+        let width = grapheme_width(g);
+        if col > 0 && col + width > cols {
+            out(text[row_start..start].to_owned());
+            count += 1;
+            row_start = start;
+            col = 0;
+        }
+        col += width;
+    }
+    out(text[row_start..].to_owned());
+    count + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +330,51 @@ mod tests {
         assert_eq!(w.rows, vec!["ab".to_string(), flag.to_string()]);
         let w = wrap("e\u{301}e\u{301}e\u{301}", 2);
         assert_eq!(w.rows, vec!["e\u{301}e\u{301}", "e\u{301}"]);
+    }
+
+    #[test]
+    fn wrap_rows_only_matches_wrap_across_ascii_unicode_and_edge_cases() {
+        let flag = "\u{1F1EF}\u{1F1F5}";
+        let flagged = format!("ab{flag}cd");
+        let long_ascii = "abcdefghij0123456789 ".repeat(12);
+        let samples = [
+            "",
+            " ",
+            "a",
+            "abc",
+            "abcdefg",
+            long_ascii.as_str(),
+            "a修b",
+            "修修",
+            "修a",
+            "Liminal 修 0.22.0",
+            flagged.as_str(),
+            "e\u{301}e\u{301}e\u{301}",
+            "\u{200B}x",
+            "\t",
+            "a\r\nb",
+            "\x1b[31mred\x1b[0m",
+        ];
+        for text in samples {
+            for cols in [0, 1, 2, 3, 4, 10, 40, 200] {
+                let expected = wrap(text, cols).rows;
+                let mut got = Vec::new();
+                let count = wrap_rows_only(text, cols, |row| got.push(row));
+                assert_eq!(
+                    got, expected,
+                    "wrap_rows_only rows mismatch for {text:?} at cols={cols}"
+                );
+                assert_eq!(
+                    count,
+                    expected.len(),
+                    "wrap_rows_only count mismatch for {text:?} at cols={cols}"
+                );
+            }
+        }
+        // Guard against cols == usize::MAX overflow on the ASCII fast path.
+        let mut got = Vec::new();
+        let count = wrap_rows_only("hello", usize::MAX, |row| got.push(row));
+        assert_eq!(got, vec!["hello"]);
+        assert_eq!(count, 1);
     }
 }

@@ -8,7 +8,7 @@ use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
 
 use crate::line::{History, LineEditor};
-use crate::text::{grapheme_width, wrap};
+use crate::text::{grapheme_width, wrap, wrap_rows_only};
 use crate::title::APP_TITLE;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -162,7 +162,13 @@ pub struct Shell {
     /// Counts each change to the scrollback, and to the prompt's line (its text, cursor,
     /// composition, or the session closing): the rows wrapped for each are kept until it moves.
     scrollback_changes: u64,
+    /// Counts each `clear` of the scrollback, and lines pushed since the last clear, so `rows`
+    /// can incrementally wrap only new lines and drop evicted ones without re-wrapping all lines.
+    scrollback_clears: u64,
+    scrollback_pushed: u64,
     input_changes: u64,
+    /// Monotonic counter bumped on every state change that can affect [`Shell::view`].
+    view_generation: u64,
     /// Whether "the line is full" was said for the line being typed.
     full_said: bool,
     /// The background schemes the app draws from (`scheme list`): each one's name and what it
@@ -173,17 +179,40 @@ pub struct Shell {
 }
 
 /// Every row there is to show, wrapped to the grid's width, kept between frames (0.22.2): the
-/// scrollback's rows until a line is added or the scrollback cleared, the prompt's until it
-/// changes, both until the width changes. A frame with nothing changed wraps nothing.
+/// scrollback's rows incrementally wrap newly pushed lines and drop evicted ones (re-wrapping all
+/// only on a width change or clear), the prompt's until it changes, both until the width changes.
+/// A frame with nothing changed wraps nothing.
 #[derive(Clone, Debug, Default)]
 struct Rows {
     scrollback_for: Option<(u64, usize)>,
-    scrollback: Vec<ViewRow>,
+    scrollback_cols: Option<usize>,
+    scrollback_clears: u64,
+    /// Half-open pushed-line sequence `[start..end)` currently wrapped in `scrollback` and
+    /// `scrollback_counts`.
+    scrollback_start: u64,
+    scrollback_end: u64,
+    /// Number of wrapped rows produced for each line in `[scrollback_start..scrollback_end)`.
+    scrollback_counts: VecDeque<usize>,
+    scrollback: VecDeque<ViewRow>,
     input_for: Option<(u64, usize)>,
     input: Vec<ViewRow>,
     /// The cursor and the underlines, their rows counted from the prompt's first row.
     cursor: Option<Cursor>,
     underlines: Vec<Underline>,
+    #[cfg(test)]
+    scrollback_lines_wrapped: usize,
+}
+
+fn wrap_scrollback_line(rows: &mut Rows, line: &Line, cols: usize) {
+    let kind = line.kind;
+    let count = wrap_rows_only(&line.text, cols, |text| {
+        rows.scrollback.push_back(ViewRow { text, kind });
+    });
+    rows.scrollback_counts.push_back(count);
+    #[cfg(test)]
+    {
+        rows.scrollback_lines_wrapped += 1;
+    }
 }
 
 impl Shell {
@@ -201,7 +230,10 @@ impl Shell {
             animation: true,
             overlay: crate::overlay::SHOWN_AT_START,
             scrollback_changes: 0,
+            scrollback_clears: 0,
+            scrollback_pushed: 0,
             input_changes: 0,
+            view_generation: 0,
             full_said: false,
             schemes: Vec::new(),
             scheme: None,
@@ -227,6 +259,12 @@ impl Shell {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Monotonic generation counter for [`Shell::view`]: bumped on every state change that can
+    /// alter what `view()` returns, and constant across unchanged idle frames.
+    pub fn view_generation(&self) -> u64 {
+        self.view_generation
     }
 
     /// The background schemes the app draws from (0.22.5), each one's name and what it draws, in
@@ -275,6 +313,7 @@ impl Shell {
             self.input_changes += 1;
             self.preedit.clear();
         }
+        self.view_generation += 1;
         Effect::Redraw
     }
 
@@ -298,6 +337,7 @@ impl Shell {
         }
         self.grid = grid;
         self.scroll = self.scroll.min(self.max_scroll());
+        self.view_generation += 1;
     }
 
     pub fn grid(&self) -> (usize, usize) {
@@ -349,6 +389,7 @@ impl Shell {
         if changed {
             // typing brings the prompt back in sight
             self.scroll = 0;
+            self.view_generation += 1;
             Effect::Redraw
         } else {
             Effect::None
@@ -374,6 +415,7 @@ impl Shell {
         }
         if changed {
             self.scroll = 0;
+            self.view_generation += 1;
             Effect::Redraw
         } else {
             Effect::None
@@ -435,6 +477,7 @@ impl Shell {
         self.input_changes += 1;
         self.preedit = clean;
         self.scroll = 0;
+        self.view_generation += 1;
         Effect::Redraw
     }
 
@@ -456,6 +499,7 @@ impl Shell {
             return Effect::None;
         }
         self.scroll = to;
+        self.view_generation += 1;
         Effect::Redraw
     }
 
@@ -466,6 +510,8 @@ impl Shell {
 
     fn push(&mut self, text: String, kind: LineKind) {
         self.scrollback_changes += 1;
+        self.scrollback_pushed += 1;
+        self.view_generation += 1;
         if self.lines.len() == SCROLLBACK_LINES {
             self.lines.pop_front();
         }
@@ -503,6 +549,9 @@ impl Shell {
             "clear" => {
                 // the entered line's push counted already; counted here too, so clear stands alone
                 self.scrollback_changes += 1;
+                self.scrollback_clears += 1;
+                self.scrollback_pushed = 0;
+                self.view_generation += 1;
                 self.lines.clear();
                 self.scroll = 0;
             }
@@ -677,17 +726,43 @@ impl Shell {
     /// The rows wrapped to the grid's width, made again only for what changed since.
     fn rows(&self) -> Ref<'_, Rows> {
         {
-            let mut rows = self.rows.borrow_mut();
+            let mut guard = self.rows.borrow_mut();
+            let rows = &mut *guard;
             let cols = self.grid.0;
             if rows.scrollback_for != Some((self.scrollback_changes, cols)) {
-                rows.scrollback.clear();
-                for line in &self.lines {
-                    for text in wrap(&line.text, cols).rows {
-                        rows.scrollback.push(ViewRow {
-                            text,
-                            kind: line.kind,
-                        });
+                let line_count = self.lines.len() as u64;
+                let first_seq = self.scrollback_pushed - line_count;
+                let last_seq = self.scrollback_pushed;
+                let can_incremental = rows.scrollback_cols == Some(cols)
+                    && rows.scrollback_clears == self.scrollback_clears
+                    && first_seq >= rows.scrollback_start
+                    && first_seq <= rows.scrollback_end
+                    && last_seq >= rows.scrollback_end;
+                if can_incremental {
+                    let evicted = (first_seq - rows.scrollback_start) as usize;
+                    for _ in 0..evicted {
+                        if let Some(count) = rows.scrollback_counts.pop_front() {
+                            for _ in 0..count {
+                                rows.scrollback.pop_front();
+                            }
+                        }
                     }
+                    rows.scrollback_start = first_seq;
+                    let already_wrapped = (rows.scrollback_end - first_seq) as usize;
+                    for line in self.lines.iter().skip(already_wrapped) {
+                        wrap_scrollback_line(rows, line, cols);
+                    }
+                    rows.scrollback_end = last_seq;
+                } else {
+                    rows.scrollback.clear();
+                    rows.scrollback_counts.clear();
+                    for line in &self.lines {
+                        wrap_scrollback_line(rows, line, cols);
+                    }
+                    rows.scrollback_cols = Some(cols);
+                    rows.scrollback_clears = self.scrollback_clears;
+                    rows.scrollback_start = first_seq;
+                    rows.scrollback_end = last_seq;
                 }
                 rows.scrollback_for = Some((self.scrollback_changes, cols));
             }
@@ -1797,5 +1872,209 @@ mod tests {
         assert_eq!(account_from_env(get), "ciara");
         assert_eq!(account_from_env(|_| None), "unknown");
         assert_eq!(account_from_env(|_| Some("  ".into())), "unknown");
+    }
+
+    #[test]
+    fn pushing_one_line_onto_a_5000_line_shell_wraps_one_line() {
+        let mut s = shell();
+        s.resize(200, 60);
+        // Shell::new already pushed the banner; fill to exactly SCROLLBACK_LINES (5,000).
+        for i in 1..SCROLLBACK_LINES {
+            s.push(format!("scrollback line {i:04}"), LineKind::Output);
+        }
+        assert_eq!(s.lines().count(), SCROLLBACK_LINES);
+
+        // Warm the wrapped row cache once (the banner was already wrapped at 200 cols by resize).
+        let before_warm = s.rows.borrow().scrollback_lines_wrapped;
+        let _ = s.view();
+        assert_eq!(
+            s.rows.borrow().scrollback_lines_wrapped - before_warm,
+            SCROLLBACK_LINES - 1
+        );
+
+        // Idle view() calls wrap zero scrollback lines.
+        let warmed = s.rows.borrow().scrollback_lines_wrapped;
+        let _ = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped, warmed);
+
+        // Pushing 1 line onto a full 5,000-line Shell wraps exactly 1 line (5,000 when undone).
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        s.push("newest line after 5000".into(), LineKind::Output);
+        assert_eq!(s.lines().count(), SCROLLBACK_LINES);
+        let view = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 1);
+        assert_eq!(view.rows[view.rows.len() - 2].text, "newest line after 5000");
+
+        // Pushing a multi-row CJK/ASCII wrapping line also wraps only that 1 line and drops
+        // the exact evicted row count from the front.
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        let long_line = format!("{}修end", "a".repeat(250));
+        s.push(long_line, LineKind::Error);
+        let _ = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 1);
+
+        // Batching 5 pushes before calling view() wraps only those 5 lines.
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        for i in 0..5 {
+            s.push(format!("batch {i}"), LineKind::Output);
+        }
+        let _ = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 5);
+
+        // Every cached wrapped row matches a fresh wrap of `s.lines()` exactly.
+        let expected: Vec<ViewRow> = s
+            .lines()
+            .flat_map(|line| {
+                let kind = line.kind;
+                wrap(&line.text, 200)
+                    .rows
+                    .into_iter()
+                    .map(move |text| ViewRow { text, kind })
+            })
+            .collect();
+        let cached: Vec<ViewRow> = s.rows.borrow().scrollback.iter().cloned().collect();
+        assert_eq!(cached, expected);
+
+        // Clear resets scrollback cleanly and a subsequent push wraps only 1 line.
+        type_line(&mut s, "clear");
+        let _ = s.view();
+        assert!(s.rows.borrow().scrollback.is_empty());
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        s.push("after clear".into(), LineKind::Output);
+        let _ = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 1);
+        assert_eq!(s.rows.borrow().scrollback.len(), 1);
+        assert_eq!(s.rows.borrow().scrollback[0].text, "after clear");
+    }
+
+    #[test]
+    fn width_change_rewraps_everything_and_matches_a_fresh_wrap_exactly() {
+        let mut s = shell();
+        s.resize(40, 20);
+        let samples = [
+            ("short ascii", LineKind::Output),
+            ("a修b修c修d修e修f", LineKind::Output),
+            ("e\u{301}e\u{301}e\u{301} flag 🇯🇵 end", LineKind::Input),
+            ("", LineKind::Output),
+            (
+                "a long line that wraps across several rows when the grid narrows to ten columns",
+                LineKind::Error,
+            ),
+        ];
+        // Fill past SCROLLBACK_LINES so incremental wrapping and front eviction both run first.
+        for i in 0..SCROLLBACK_LINES {
+            let (text, kind) = samples[i % samples.len()];
+            s.push(format!("{i:04}:{text}"), kind);
+        }
+        let _ = s.view();
+        for i in 0..25 {
+            let (text, kind) = samples[i % samples.len()];
+            s.push(format!("extra-{i}:{text}"), kind);
+            let _ = s.view();
+        }
+        assert_eq!(s.lines().count(), SCROLLBACK_LINES);
+
+        let check_against_fresh = |s: &Shell, cols: usize, height: usize| {
+            let expected_rows: Vec<ViewRow> = s
+                .lines()
+                .flat_map(|line| {
+                    let kind = line.kind;
+                    wrap(&line.text, cols)
+                        .rows
+                        .into_iter()
+                        .map(move |text| ViewRow { text, kind })
+                })
+                .collect();
+            let cached_rows: Vec<ViewRow> = s.rows.borrow().scrollback.iter().cloned().collect();
+            assert_eq!(cached_rows, expected_rows, "scrollback rows at cols={cols}");
+
+            let mut fresh = shell();
+            type_line(&mut fresh, "clear");
+            for line in s.lines() {
+                fresh.push(line.text.clone(), line.kind);
+            }
+            fresh.resize(cols, height);
+            assert_eq!(s.view(), fresh.view(), "view mismatch at {cols}x{height}");
+        };
+
+        // Narrowing width rewraps all 5,000 lines and matches a fresh wrap exactly.
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        s.resize(10, 20);
+        let _ = s.view();
+        assert_eq!(
+            s.rows.borrow().scrollback_lines_wrapped - before,
+            SCROLLBACK_LINES
+        );
+        check_against_fresh(&s, 10, 20);
+
+        // Widening width rewraps all 5,000 lines again and matches a fresh wrap exactly.
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        s.resize(80, 20);
+        let _ = s.view();
+        assert_eq!(
+            s.rows.borrow().scrollback_lines_wrapped - before,
+            SCROLLBACK_LINES
+        );
+        check_against_fresh(&s, 80, 20);
+
+        // Changing height alone does not rewrap any scrollback lines.
+        let before = s.rows.borrow().scrollback_lines_wrapped;
+        s.resize(80, 30);
+        let _ = s.view();
+        assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 0);
+        check_against_fresh(&s, 80, 30);
+    }
+
+    #[test]
+    fn view_generation_bumps_on_visible_changes_and_stays_constant_when_idle() {
+        let mut s = shell();
+        let g0 = s.view_generation();
+        // Idle view(), same-size resize, animation/scheme metadata, and no-op operations keep
+        // the generation constant.
+        let _ = s.view();
+        let _ = s.view();
+        s.resize(40, 10);
+        s.set_animation(false);
+        s.set_schemes(&[("mystify", "lines")], Some("mystify"));
+        assert_eq!(s.set_overlay(true), Effect::None);
+        assert_eq!(s.scroll_by(0), Effect::None);
+        assert_eq!(s.key(Key::Backspace), Effect::None);
+        assert_eq!(s.view_generation(), g0);
+
+        // Every visible mutation bumps view_generation.
+        let mut prev = g0;
+        let mut assert_bumped = |s: &Shell, what: &str| {
+            let now = s.view_generation();
+            assert!(now > prev, "{what}: expected generation > {prev}, got {now}");
+            prev = now;
+        };
+
+        assert_eq!(s.key(Key::Text("abc".into())), Effect::Redraw);
+        assert_bumped(&s, "type text");
+        assert_eq!(s.key(Key::Left), Effect::Redraw);
+        assert_bumped(&s, "cursor left");
+        assert_eq!(s.set_preedit("修"), Effect::Redraw);
+        assert_bumped(&s, "set preedit");
+        assert_eq!(s.set_preedit(""), Effect::Redraw);
+        assert_bumped(&s, "clear preedit");
+        assert_eq!(s.key(Key::Enter), Effect::Redraw);
+        assert_bumped(&s, "enter");
+
+        for i in 0..20 {
+            s.push(format!("line {i}"), LineKind::Output);
+            assert_bumped(&s, "push");
+        }
+        assert_eq!(s.scroll_by(3), Effect::Redraw);
+        assert_bumped(&s, "scroll_by");
+        s.resize(40, 12);
+        assert_bumped(&s, "height resize");
+        s.resize(50, 12);
+        assert_bumped(&s, "width resize");
+        assert_eq!(s.toggle_overlay(), Effect::Redraw);
+        assert_bumped(&s, "hide overlay");
+        assert_eq!(s.toggle_overlay(), Effect::Redraw);
+        assert_bumped(&s, "show overlay");
+        assert_eq!(type_line(&mut s, "clear"), Effect::Redraw);
+        assert_bumped(&s, "clear");
     }
 }

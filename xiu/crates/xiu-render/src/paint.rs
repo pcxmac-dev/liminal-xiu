@@ -158,13 +158,23 @@ pub fn lay_out(view: &View, cell: CellSize, margins: Margins, scale: f64) -> Vec
     drawn
 }
 
+#[derive(Debug)]
+enum CacheKey {
+    View(View),
+    Generation(u64),
+}
+
 /// What the text was last prepared for (0.22.1): Xiu lays out and uploads the text only when
 /// the view (its text, cursor, underlines, scroll), the surface's size or the scale changed; a
 /// frame drawn only for the animation behind it draws the text prepared before.
 #[derive(Debug, Default)]
 pub struct PrepareCache {
-    last: Option<(View, (u32, u32), f64)>,
+    last: Option<(CacheKey, (u32, u32), f64)>,
     valid: bool,
+    #[cfg(test)]
+    view_clones: std::cell::Cell<usize>,
+    #[cfg(test)]
+    view_compares: std::cell::Cell<usize>,
 }
 
 impl PrepareCache {
@@ -173,17 +183,47 @@ impl PrepareCache {
         if self.matches(view, size, scale) {
             return false;
         }
-        self.last = Some((view.clone(), size, scale));
+        #[cfg(test)]
+        self.view_clones.set(self.view_clones.get() + 1);
+        self.last = Some((CacheKey::View(view.clone()), size, scale));
         self.valid = true;
         true
     }
 
-    fn matches(&self, view: &View, size: (u32, u32), scale: f64) -> bool {
+    /// Whether the text must be prepared for a view at `generation`, `size` and `scale`;
+    /// remembers the generation without cloning or comparing a [`View`].
+    pub fn wants_generation(&mut self, generation: u64, size: (u32, u32), scale: f64) -> bool {
+        if self.matches_generation(generation, size, scale) {
+            return false;
+        }
+        self.last = Some((CacheKey::Generation(generation), size, scale));
+        self.valid = true;
+        true
+    }
+
+    /// Whether the prepared text already matches `generation` at `size` and `scale`.
+    pub fn matches_generation(&self, generation: u64, size: (u32, u32), scale: f64) -> bool {
         self.valid
-            && self
-                .last
-                .as_ref()
-                .is_some_and(|(v, s, k)| v == view && *s == size && *k == scale)
+            && matches!(
+                self.last.as_ref(),
+                Some((CacheKey::Generation(g), s, k))
+                    if *g == generation && *s == size && *k == scale
+            )
+    }
+
+    fn matches(&self, view: &View, size: (u32, u32), scale: f64) -> bool {
+        if !self.valid {
+            return false;
+        }
+        let Some((CacheKey::View(v), s, k)) = self.last.as_ref() else {
+            return false;
+        };
+        if *s != size || *k != scale {
+            return false;
+        }
+        #[cfg(test)]
+        self.view_compares.set(self.view_compares.get() + 1);
+        v == view
     }
 
     /// Invalidates prepared geometry.
@@ -192,7 +232,20 @@ impl PrepareCache {
     }
 
     fn view(&self) -> Option<&View> {
-        self.last.as_ref().map(|(v, _, _)| v)
+        match self.last.as_ref() {
+            Some((CacheKey::View(v), _, _)) => Some(v),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_clones(&self) -> usize {
+        self.view_clones.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_compares(&self) -> usize {
+        self.view_compares.get()
     }
 
     /// A frame's text: `prepare` runs only when the text must be prepared, and when it fails the
@@ -205,6 +258,27 @@ impl PrepareCache {
         prepare: impl FnOnce() -> Result<(), E>,
     ) -> bool {
         if !self.wants(view, size, scale) {
+            return false;
+        }
+        if let Err(e) = prepare() {
+            log::warn!("the text could not all be prepared ({e}): drawn as far as it was");
+            // tried again at the next frame
+            self.forget();
+        }
+        true
+    }
+
+    /// Generation-keyed [`PrepareCache::frame`]: skips [`View`] clones and string comparisons on
+    /// unchanged frames; `prepare` runs only when `generation`, `size` or `scale` changed (or
+    /// after [`PrepareCache::forget`]).
+    pub fn frame_generation<E: std::fmt::Display>(
+        &mut self,
+        generation: u64,
+        size: (u32, u32),
+        scale: f64,
+        prepare: impl FnOnce() -> Result<(), E>,
+    ) -> bool {
+        if !self.wants_generation(generation, size, scale) {
             return false;
         }
         if let Err(e) = prepare() {
@@ -295,6 +369,9 @@ pub struct Painter {
     scale: f64,
     drawn: OnceCell<Vec<CellQuad>>,
     drawn_metrics: Option<(CellSize, Margins, f64)>,
+    /// The last view moved in through [`Painter::paint_generation`], kept (without cloning) for
+    /// lazy [`Painter::laid_out`].
+    last_view: Option<View>,
     /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
     /// schemes ([`Painter::set_schemes`]).
     host: Host,
@@ -329,6 +406,7 @@ impl Painter {
             scale,
             drawn: OnceCell::new(),
             drawn_metrics: None,
+            last_view: None,
             host: Host::new(
                 &Gpu {
                     device,
@@ -562,23 +640,14 @@ impl Painter {
         Ok(())
     }
 
-    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
-    /// behind it the animation as it is `animation` seconds in, or none, and over it the `chrome`:
-    /// the overlay's circle (red when the shell's text is shown, else grey), and the triangle, the
-    /// square and the X (green, blue and yellow while each can act where Xiu runs, else grey).
-    /// Whether the text was prepared for it (false: the text prepared before was drawn again).
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
+    fn prepare_backdrop(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        glyph_cache: &mut GlyphCache,
-        target: &wgpu::TextureView,
         size: (u32, u32),
-        view: &View,
         animation: Option<f64>,
         chrome: Chrome,
-    ) -> bool {
+    ) {
         // the scheme moved on to the animation's time and its buffers written (while the
         // animation is off nothing is moved or drawn: it waits where it is)
         let gpu = Gpu {
@@ -601,21 +670,20 @@ impl Painter {
         // the scheme in the same pass
         let shapes = toggle::symbols(chrome, self.scale, size, self.backdrop.srgb());
         self.backdrop.prepare(device, queue, &shapes);
-        let mut cache = std::mem::take(&mut self.prepared);
-        // A reused instance buffer still references atlas texels. Re-pin its distinct
-        // keys before either consumer can allocate in this frame.
-        if cache.matches(view, size, self.scale)
-            && !self
-                .placements
-                .iter()
-                .all(|(key, p)| glyph_cache.repin(device, key, *p) == Ok(true))
-        {
-            cache.forget();
-        }
-        let changed = cache.frame(view, size, self.scale, || {
-            self.prepare(device, queue, glyph_cache, size, view)
-        });
-        self.prepared = cache;
+    }
+
+    fn repin_placements(&self, device: &wgpu::Device, glyph_cache: &mut GlyphCache) -> bool {
+        self.placements
+            .iter()
+            .all(|(key, p)| glyph_cache.repin(device, key, *p) == Ok(true))
+    }
+
+    fn submit_frame(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+    ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
@@ -662,6 +730,81 @@ impl Painter {
         }
         queue.submit([encoder.finish()]);
         log::debug!("the frame is submitted");
+    }
+
+    /// Draws `view` on `target` (a texture of `size`, in this painter's format), and submits it:
+    /// behind it the animation as it is `animation` seconds in, or none, and over it the `chrome`:
+    /// the overlay's circle (red when the shell's text is shown, else grey), and the triangle, the
+    /// square and the X (green, blue and yellow while each can act where Xiu runs, else grey).
+    /// Whether the text was prepared for it (false: the text prepared before was drawn again).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        glyph_cache: &mut GlyphCache,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view: &View,
+        animation: Option<f64>,
+        chrome: Chrome,
+    ) -> bool {
+        self.prepare_backdrop(device, queue, size, animation, chrome);
+        let mut cache = std::mem::take(&mut self.prepared);
+        // A reused instance buffer still references atlas texels. Re-pin its distinct
+        // keys before either consumer can allocate in this frame.
+        let unchanged =
+            cache.matches(view, size, self.scale) && self.repin_placements(device, glyph_cache);
+        let changed = if unchanged {
+            false
+        } else {
+            cache.forget();
+            self.last_view = None;
+            cache.frame(view, size, self.scale, || {
+                self.prepare(device, queue, glyph_cache, size, view)
+            })
+        };
+        self.prepared = cache;
+        self.submit_frame(device, queue, target);
+        changed
+    }
+
+    /// Like [`Painter::paint`], but keys [`PrepareCache`] by a monotonic `generation` counter
+    /// (such as [`xiu_core::shell::Shell::view_generation`]) and calls `view` only when the
+    /// generation, surface size, scale or atlas residency requires re-preparing the text.
+    /// Unchanged idle frames skip calling `view` and perform no [`View`] clones or comparisons.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_generation(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        glyph_cache: &mut GlyphCache,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        generation: u64,
+        view: impl FnOnce() -> View,
+        animation: Option<f64>,
+        chrome: Chrome,
+    ) -> bool {
+        self.prepare_backdrop(device, queue, size, animation, chrome);
+        let mut cache = std::mem::take(&mut self.prepared);
+        // A reused instance buffer still references atlas texels. Re-pin its distinct
+        // keys before either consumer can allocate in this frame.
+        let unchanged = cache.matches_generation(generation, size, self.scale)
+            && self.repin_placements(device, glyph_cache);
+        let changed = if unchanged {
+            false
+        } else {
+            cache.forget();
+            let current = view();
+            let ran = cache.frame_generation(generation, size, self.scale, || {
+                self.prepare(device, queue, glyph_cache, size, &current)
+            });
+            self.last_view = Some(current);
+            ran
+        };
+        self.prepared = cache;
+        self.submit_frame(device, queue, target);
         changed
     }
 
@@ -669,8 +812,8 @@ impl Painter {
     pub fn laid_out(&self) -> &[CellQuad] {
         self.drawn
             .get_or_init(|| {
-                let (Some(view), Some((cell, margins, scale))) =
-                    (self.prepared.view(), self.drawn_metrics)
+                let view = self.prepared.view().or(self.last_view.as_ref());
+                let (Some(view), Some((cell, margins, scale))) = (view, self.drawn_metrics)
                 else {
                     return Vec::new();
                 };
@@ -1155,5 +1298,254 @@ mod tests {
         assert_eq!(source_calls.get(), 2);
         assert_eq!(painter.cache_lookups, 2);
         assert!(painter.frame_glyphs.capacity() >= 2);
+    }
+
+    #[test]
+    fn generation_keyed_prepare_cache_skips_view_clones_and_compares_on_idle_frames() {
+        use xiu_core::shell::{Key, Platform, Shell, ShellInfo};
+
+        let mut shell = Shell::new(ShellInfo {
+            version: "0.23.4".into(),
+            renderer: "Vulkan".into(),
+            adapter: "test".into(),
+            account: "tester".into(),
+            platform: Platform::Native,
+        });
+        shell.set_overlay(true);
+        shell.resize(200, 60);
+
+        let mut cache = PrepareCache::default();
+        let mut view_builds = 0usize;
+
+        // First frame prepares once without cloning or comparing a View inside PrepareCache.
+        let ran = cache.frame_generation(
+            shell.view_generation(),
+            (1600, 1200),
+            1.0,
+            || -> Result<(), &'static str> {
+                view_builds += 1;
+                let _view = shell.view();
+                Ok(())
+            },
+        );
+        assert!(ran);
+        assert_eq!(view_builds, 1);
+        assert_eq!(cache.view_clones(), 0);
+        assert_eq!(cache.view_compares(), 0);
+
+        // Unchanged idle frames: zero View builds, zero View clones, zero string compares.
+        for _ in 0..10 {
+            let ran = cache.frame_generation(
+                shell.view_generation(),
+                (1600, 1200),
+                1.0,
+                || -> Result<(), &'static str> {
+                    view_builds += 1;
+                    let _view = shell.view();
+                    Ok(())
+                },
+            );
+            assert!(!ran);
+        }
+        assert_eq!(view_builds, 1);
+        assert_eq!(cache.view_clones(), 0);
+        assert_eq!(cache.view_compares(), 0);
+
+        // Mutating the shell bumps view_generation and triggers exactly one prepare.
+        shell.key(Key::Text("x".into()));
+        let ran = cache.frame_generation(
+            shell.view_generation(),
+            (1600, 1200),
+            1.0,
+            || -> Result<(), &'static str> {
+                view_builds += 1;
+                let _view = shell.view();
+                Ok(())
+            },
+        );
+        assert!(ran);
+        assert_eq!(view_builds, 2);
+        assert_eq!(cache.view_clones(), 0);
+        assert_eq!(cache.view_compares(), 0);
+
+        // Size change, scale change, forget(), and failed prepare retry all work cleanly.
+        assert!(cache.wants_generation(shell.view_generation(), (1601, 1200), 1.0));
+        assert!(cache.wants_generation(shell.view_generation(), (1601, 1200), 1.5));
+        assert!(!cache.wants_generation(shell.view_generation(), (1601, 1200), 1.5));
+        cache.forget();
+        let failed = cache.frame_generation(
+            shell.view_generation(),
+            (1601, 1200),
+            1.5,
+            || -> Result<(), &'static str> {
+                view_builds += 1;
+                Err("atlas full")
+            },
+        );
+        assert!(failed);
+        let retried = cache.frame_generation(
+            shell.view_generation(),
+            (1601, 1200),
+            1.5,
+            || -> Result<(), &'static str> {
+                view_builds += 1;
+                Ok(())
+            },
+        );
+        assert!(retried);
+        assert!(!cache.wants_generation(shell.view_generation(), (1601, 1200), 1.5));
+        assert_eq!(view_builds, 4);
+        assert_eq!(cache.view_clones(), 0);
+        assert_eq!(cache.view_compares(), 0);
+
+        // Switching to View-based wants() clones once on miss and zero times on idle hits.
+        let view = shell.view();
+        assert!(cache.wants(&view, (1601, 1200), 1.5));
+        assert_eq!(cache.view_clones(), 1);
+        assert!(!cache.wants(&view, (1601, 1200), 1.5));
+        assert_eq!(cache.view_clones(), 1);
+        assert_eq!(cache.view_compares(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn paint_generation_skips_view_build_and_clones_on_idle_frames() {
+        use crate::glyphs::MissingBoxes;
+        use xiu_core::controls::Host as ChromeHost;
+        use xiu_core::shell::{Key, Platform, Shell, ShellInfo};
+
+        let Some(xiu_draw::HeadlessDevice { device, queue, .. }) = xiu_draw::headless_device()
+        else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut cache = GlyphCache::for_renderer(&device, &queue);
+        let source = Box::new(MissingBoxes::new(1.0));
+        let mut painter = Painter::new(&device, &queue, &cache, format, source, 1.0);
+        let size = (640, 480);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("xiu paint_generation idle test target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let chrome = Chrome::at_start(true, ChromeHost::Native);
+
+        let (cols, rows) = painter.grid(size);
+        let mut shell = Shell::new(ShellInfo {
+            version: "0.23.4".into(),
+            renderer: "Vulkan".into(),
+            adapter: "test".into(),
+            account: "tester".into(),
+            platform: Platform::Native,
+        });
+        shell.set_overlay(true);
+        shell.resize(cols, rows);
+
+        let mut view_builds = 0usize;
+        cache.begin_frame();
+        assert!(painter.paint_generation(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            shell.view_generation(),
+            || {
+                view_builds += 1;
+                shell.view()
+            },
+            None,
+            chrome,
+        ));
+        assert_eq!(view_builds, 1);
+        assert_eq!(painter.prepared.view_clones(), 0);
+        assert_eq!(painter.prepared.view_compares(), 0);
+
+        // Five unchanged idle frames: view closure never runs, zero View clones or compares.
+        for _ in 0..5 {
+            cache.begin_frame();
+            assert!(!painter.paint_generation(
+                &device,
+                &queue,
+                &mut cache,
+                &target_view,
+                size,
+                shell.view_generation(),
+                || {
+                    view_builds += 1;
+                    shell.view()
+                },
+                None,
+                chrome,
+            ));
+        }
+        assert_eq!(view_builds, 1);
+        assert_eq!(painter.prepared.view_clones(), 0);
+        assert_eq!(painter.prepared.view_compares(), 0);
+
+        // Lazy laid_out() still matches lay_out() on the moved View.
+        let expected = lay_out(&shell.view(), painter.cell(), painter.margins(), painter.scale());
+        assert_eq!(painter.laid_out().len(), expected.len());
+
+        // Typing bumps generation and prepares once more, still with zero View clones.
+        shell.key(Key::Text("hi".into()));
+        cache.begin_frame();
+        assert!(painter.paint_generation(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            shell.view_generation(),
+            || {
+                view_builds += 1;
+                shell.view()
+            },
+            None,
+            chrome,
+        ));
+        assert_eq!(view_builds, 2);
+        assert_eq!(painter.prepared.view_clones(), 0);
+        assert_eq!(painter.prepared.view_compares(), 0);
+
+        // On the legacy View-based paint() path, an idle frame does 0 new clones and 1 compare
+        // (eliminating the previous double View::eq check).
+        let view = shell.view();
+        cache.begin_frame();
+        assert!(painter.paint(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            &view,
+            None,
+            chrome,
+        ));
+        let clones_after_first = painter.prepared.view_clones();
+        let compares_after_first = painter.prepared.view_compares();
+        cache.begin_frame();
+        assert!(!painter.paint(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            &view,
+            None,
+            chrome,
+        ));
+        assert_eq!(painter.prepared.view_clones(), clones_after_first);
+        assert_eq!(painter.prepared.view_compares(), compares_after_first + 1);
     }
 }
