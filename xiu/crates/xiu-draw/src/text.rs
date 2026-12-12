@@ -222,12 +222,259 @@ impl Text {
         buffer: &wgpu::Buffer,
         batches: &[Batch],
     ) {
+        self.draw_at_offset(pass, buffer, batches, 0);
+    }
+
+    fn draw_at_offset(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        buffer: &wgpu::Buffer,
+        batches: &[Batch],
+        row_offset: u64,
+    ) {
         for (binding, range) in batches {
             pass.set_bind_group(0, &self.bindings[binding], &[]);
-            let offset = u64::from(range.start) * INSTANCE_BYTES as u64;
-            pass.set_vertex_buffer(0, buffer.slice(offset..));
+            let offset = row_offset + u64::from(range.start) * INSTANCE_BYTES as u64;
+            let end = row_offset + u64::from(range.end) * INSTANCE_BYTES as u64;
+            pass.set_vertex_buffer(0, buffer.slice(offset..end));
             pass.draw(0..4, 0..range.end - range.start);
         }
+    }
+}
+
+/// Ordered layers of a console row, each with its own persistent instance buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layer {
+    Back,
+    Text,
+    Front,
+}
+
+#[derive(Default)]
+struct RowInstances {
+    bytes: Vec<u8>,
+    batches: Vec<Batch>,
+}
+
+impl RowInstances {
+    fn new(size: (u32, u32), mut quads: Vec<Quad>) -> Self {
+        // Preserve the overlap order of solids (e.g. decorations followed by the
+        // cursor). Inside the first mask batch all solids precede its glyphs.
+        quads.sort_by_key(|quad| quad.placement.is_some());
+        let (bytes, batches) = terminal_batches(size, quads);
+        Self { bytes, batches }
+    }
+}
+
+struct RowWrite<'a> {
+    layer: Layer,
+    offset: u64,
+    bytes: &'a [u8],
+}
+
+struct UploadPlan<'a> {
+    new_slots: Option<Vec<Range<u64>>>,
+    writes: Vec<RowWrite<'a>>,
+}
+
+/// Slot capacity is measured in whole instances, so every write is 4-byte
+/// aligned. Repack only when a slot overflows or the grid changes height.
+fn row_upload_plan<'a>(
+    layer: Layer,
+    slots: &[Range<u64>],
+    rows: &'a [RowInstances],
+    dirty: &[usize],
+) -> UploadPlan<'a> {
+    let rebuild = slots.len() != rows.len()
+        || dirty
+            .iter()
+            .any(|&i| rows[i].bytes.len() as u64 > slots[i].end - slots[i].start);
+    let mut writes = Vec::new();
+    let mut write_row = |row: usize, offset| {
+        if !rows[row].bytes.is_empty() {
+            writes.push(RowWrite {
+                layer,
+                offset,
+                bytes: &rows[row].bytes,
+            });
+        }
+    };
+    let new_slots = if rebuild {
+        let mut end = 0;
+        Some(
+            rows.iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let start = end;
+                    let instances = row.bytes.len() / INSTANCE_BYTES;
+                    let old_capacity = slots.get(i).map_or(0, |slot| slot.end - slot.start);
+                    let needed = if instances == 0 {
+                        0
+                    } else {
+                        instances.next_power_of_two() as u64 * INSTANCE_BYTES as u64
+                    };
+                    end += old_capacity.max(needed);
+                    write_row(i, start);
+                    start..end
+                })
+                .collect(),
+        )
+    } else {
+        for &i in dirty {
+            write_row(i, slots[i].start);
+        }
+        None
+    };
+    UploadPlan { new_slots, writes }
+}
+
+/// Ranged terminal instances for one layer, blended into a transparent console
+/// using premultiplied "over". Rows may retain old instance bytes across atlas
+/// eviction; a caller must resolve and upload a row anew before each repaint.
+pub struct RowText {
+    text: Text,
+    layer: Layer,
+    slots: Vec<Range<u64>>,
+    rows: Vec<RowInstances>,
+}
+
+impl RowText {
+    pub fn new(
+        device: &wgpu::Device,
+        cache: &GlyphCache,
+        format: wgpu::TextureFormat,
+        layer: Layer,
+    ) -> Self {
+        // The fixed-function blend multiplies straight source RGB by source
+        // alpha. Over a transparent clear this stores premultiplied colour,
+        // with the same rounding as terminal ink on an opaque cell.
+        let text = Text::new(device, cache, format);
+        Self {
+            text,
+            layer,
+            slots: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// Replace exactly the supplied rows, including rows that became empty.
+    /// The grid height is independent of how many rows changed.
+    pub fn upload_rows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &GlyphCache,
+        size: (u32, u32),
+        row_count: usize,
+        updates: impl IntoIterator<Item = (usize, Vec<Quad>)>,
+    ) {
+        self.rows.resize_with(row_count, RowInstances::default);
+        let mut dirty = Vec::new();
+        for (i, quads) in updates {
+            let row = RowInstances::new(size, quads);
+            for &((kind, page), _) in &row.batches {
+                self.text
+                    .bindings
+                    .entry((kind, page))
+                    .or_insert_with(|| Text::bind(device, cache, &self.text.pipeline, kind, page));
+            }
+            self.rows[i] = row;
+            dirty.push(i);
+        }
+        let plan = row_upload_plan(self.layer, &self.slots, &self.rows, &dirty);
+        if let Some(slots) = plan.new_slots {
+            let size = slots.last().map_or(0, |slot| slot.end);
+            self.text.buffer = (size > 0).then(|| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Xiu console row instances"),
+                    size,
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::COPY_DST
+                        | if cfg!(test) {
+                            wgpu::BufferUsages::COPY_SRC
+                        } else {
+                            wgpu::BufferUsages::empty()
+                        },
+                    mapped_at_creation: false,
+                })
+            });
+            self.slots = slots;
+        }
+        if let Some(buffer) = &self.text.buffer {
+            for write in plan.writes {
+                debug_assert_eq!(write.layer, self.layer);
+                queue.write_buffer(buffer, write.offset, write.bytes);
+            }
+        }
+    }
+
+    /// Draw just this row, rebinding each batch at its byte offset for WebGL 2.
+    /// Returns the number of instanced draw calls recorded.
+    pub fn draw_row(&self, pass: &mut wgpu::RenderPass<'_>, row: usize) -> usize {
+        let batches = &self.rows[row].batches;
+        if !batches.is_empty() {
+            pass.set_pipeline(&self.text.pipeline);
+            self.text.draw_at_offset(
+                pass,
+                self.text.buffer.as_ref().unwrap(),
+                batches,
+                self.slots[row].start,
+            );
+        }
+        batches.len()
+    }
+
+    /// Number of live instances across all row slots, excluding reserved space.
+    pub fn instance_count(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|row| row.bytes.len() / INSTANCE_BYTES)
+            .sum()
+    }
+}
+
+/// Replaces the colour inside the current scissor with transparent black.
+/// Attachment load/clear operations cannot be limited by a row scissor.
+pub struct RowClear(wgpu::RenderPipeline);
+
+impl RowClear {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Xiu console row clear"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("text_console.wgsl").into()),
+        });
+        Self(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Xiu console row clear"),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("clear_vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("clear_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                multisample: Default::default(),
+                depth_stencil: None,
+                multiview_mask: None,
+                cache: None,
+            }),
+        )
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.0);
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -359,6 +606,146 @@ mod page {
 mod tests {
     use super::*;
 
+    fn solid(x: usize, y: usize, level: f32) -> Quad {
+        Quad {
+            rect: [x as f32, y as f32, 1., 1.],
+            tint: [level, 0., 0., 1.],
+            placement: None,
+        }
+    }
+
+    #[test]
+    fn row_uploads_touch_only_the_changed_slot_on_a_200_by_60_grid() {
+        let size = (200, 60);
+        let mut rows: Vec<_> = (0..60)
+            .map(|y| RowInstances::new(size, (0..200).map(|x| solid(x, y, 0.)).collect()))
+            .collect();
+        for layer in [Layer::Back, Layer::Text, Layer::Front] {
+            let all: Vec<_> = (0..60).collect();
+            let plan = row_upload_plan(layer, &[], &rows, &all);
+            assert_eq!(plan.writes.len(), 60);
+            let slots = plan.new_slots.unwrap();
+            let i = 23;
+            let offset = (i * 256 * INSTANCE_BYTES) as u64;
+            assert_eq!(slots[i], offset..offset + (256 * INSTANCE_BYTES) as u64);
+            rows[i] = RowInstances::new(size, (0..200).map(|x| solid(x, i, 1.)).collect());
+            let plan = row_upload_plan(layer, &slots, &rows, &[i]);
+            assert!(plan.new_slots.is_none());
+            let [write] = plan.writes.as_slice() else {
+                panic!("expected a single row write")
+            };
+            assert_eq!(
+                (write.layer, write.offset, write.bytes.len()),
+                (layer, offset, 200 * INSTANCE_BYTES)
+            );
+            assert_eq!(write.bytes, rows[i].bytes);
+            assert!(row_upload_plan(layer, &slots, &rows, &[]).writes.is_empty());
+        }
+    }
+
+    #[test]
+    fn outgrowing_a_slot_repacks_the_layer_and_keeps_other_rows() {
+        let mut rows: Vec<_> = (0..3)
+            .map(|y| RowInstances::new((4, 3), vec![solid(0, y, 1.)]))
+            .collect();
+        let slots = row_upload_plan(Layer::Text, &[], &rows, &[0, 1, 2])
+            .new_slots
+            .unwrap();
+        rows[1] = RowInstances::new((4, 3), (0..3).map(|x| solid(x, 1, 1.)).collect());
+        let plan = row_upload_plan(Layer::Text, &slots, &rows, &[1]);
+        let stride = INSTANCE_BYTES as u64;
+        let slots = plan.new_slots.unwrap();
+        assert_eq!(
+            slots,
+            [0..stride, stride..5 * stride, 5 * stride..6 * stride]
+        );
+        assert_eq!(plan.writes.len(), 3);
+        for (i, write) in plan.writes.iter().enumerate() {
+            assert_eq!(write.offset, slots[i].start);
+            assert_eq!(write.bytes, rows[i].bytes);
+        }
+        rows[1] = RowInstances::default();
+        let empty = row_upload_plan(Layer::Text, &slots, &rows, &[1]);
+        assert!(empty.new_slots.is_none() && empty.writes.is_empty());
+    }
+
+    #[test]
+    fn console_row_draws_solids_before_glyphs_within_a_shared_mask_binding() {
+        let mut glyph = solid(0, 0, 1.);
+        glyph.placement = Some(Placement {
+            kind: Kind::Mask,
+            page: 0,
+            origin: [5, 3],
+            size: [1, 1],
+            left: 0,
+            top: 0,
+        });
+        let row = RowInstances::new((2, 1), vec![glyph, solid(1, 0, 1.)]);
+        assert_eq!(row.batches, [((Kind::Mask, 0), 0..2)]);
+        let kinds: Vec<_> = row
+            .bytes
+            .as_chunks::<INSTANCE_BYTES>()
+            .0
+            .iter()
+            .map(|q| u32::from_le_bytes(q[48..52].try_into().unwrap()))
+            .collect();
+        assert_eq!(kinds, [0, 1]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn ranged_gpu_buffer_contains_the_planned_bytes_after_edit_and_growth() {
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let device = &gpu.device;
+        let queue = &gpu.queue;
+        let cache = GlyphCache::new(device, queue, 5 * 64 * 64).unwrap();
+        let mut text = RowText::new(device, &cache, wgpu::TextureFormat::Rgba8Unorm, Layer::Text);
+        let size = (4, 3);
+        let make_row = |n, y, value| (0..n).map(|x| solid(x, y, value)).collect::<Vec<_>>();
+        let read_buffer = |text: &RowText| {
+            let buffer = text.text.buffer.as_ref().unwrap();
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("read console row instances"),
+                size: buffer.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, buffer.size());
+            queue.submit([encoder.finish()]);
+            let (send, recv) = std::sync::mpsc::channel();
+            staging.map_async(wgpu::MapMode::Read, .., move |r| send.send(r).unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            recv.recv().unwrap().unwrap();
+            let bytes = staging.get_mapped_range(..).unwrap().to_vec();
+            staging.unmap();
+            bytes
+        };
+        text.upload_rows(
+            device,
+            queue,
+            &cache,
+            size,
+            3,
+            (0..3).map(|y| (y, make_row(1, y, 0.))),
+        );
+        for n in [1, 3] {
+            text.upload_rows(device, queue, &cache, size, 3, [(1, make_row(n, 1, 1.))]);
+            let actual = read_buffer(&text);
+            for i in 0..3 {
+                let (count, value) = if i == 1 { (n, 1.) } else { (1, 0.) };
+                let expected = terminal_batches(size, make_row(count, i, value)).0;
+                let offset = text.slots[i].start as usize;
+                assert_eq!(
+                    &actual[offset..offset + expected.len()],
+                    expected,
+                    "row {i}, length {n}"
+                );
+            }
+        }
+    }
     #[test]
     fn interleaved_terminal_pages_draw_once_per_binding() {
         use Kind::{Colour, Mask};
