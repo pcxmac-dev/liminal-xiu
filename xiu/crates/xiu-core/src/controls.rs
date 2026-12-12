@@ -718,14 +718,19 @@ impl Pointer {
     /// Whether a press at (`x`, `y`) at `now` is the second of a double click on the top strip:
     /// close enough in time and, on the screen, in place to the last press there.
     fn completes_double(&self, x: f64, y: f64, now: f64) -> bool {
+        let at = (x + self.origin.0, y + self.origin.1);
+        self.last_drag
+            .is_some_and(|(t0, x0, y0)| self.repeat_click(now - t0, (x0, y0), at))
+    }
+
+    /// Native terminal multi-clicks use the same OS time and DPI-scaled
+    /// rectangle as the title strip. Both positions are physical pixels.
+    pub fn repeat_click(&self, elapsed: f64, old: (f64, f64), at: (f64, f64)) -> bool {
         let s = scale_of(self.layout.scale);
         let (half_x, half_y) = (self.double.px * s / 2.0, self.double.py * s / 2.0);
-        let (sx, sy) = (x + self.origin.0, y + self.origin.1);
-        self.last_drag.is_some_and(|(t0, x0, y0)| {
-            (0.0..=self.double.ms).contains(&(now - t0))
-                && (sx - x0).abs() <= half_x
-                && (sy - y0).abs() <= half_y
-        })
+        (0.0..=self.double.ms).contains(&elapsed)
+            && (at.0 - old.0).abs() <= half_x
+            && (at.1 - old.1).abs() <= half_y
     }
 
     /// The main button was pressed where the mouse is, `now` milliseconds into the window's

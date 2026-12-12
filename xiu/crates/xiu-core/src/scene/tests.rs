@@ -79,12 +79,48 @@ fn padding_outside_and_stale_grid_sizes_never_snap_to_an_edge() {
         (f64::NAN, 50.),
     ] {
         assert_eq!(c.cell_at(p, g), None);
+        assert_eq!(c.pixel_at(p, g), None);
     }
     g.cols = 1;
     assert_eq!(c.cell_at((14.99, 35.), g), Some((0, 0)));
     assert_eq!(c.cell_at((15., 35.), g), None);
     g.cell.height = 0;
     assert_eq!(c.cell_at((6., 35.), g), None);
+}
+
+#[test]
+fn original_text_pixels_and_projected_ime_bounds_follow_the_presented_panel() {
+    let size = (960, 540);
+    let grid = layout(size, 1.);
+    let mut scene = Scene::default();
+    let flat = Camera::new(size, scene.pose()).unwrap();
+    assert_eq!(flat.pixel_at((6., 35.), grid), Some((0, 0)));
+    assert_eq!(flat.pixel_at((301., 167.), grid), Some((132, 295)));
+    assert_eq!(
+        flat.project_area((300, 167), (18, 21)),
+        Some(((300., 167.), (318., 188.)))
+    );
+    scene.input(LeftDown((200., 300.)), Ctrl, false);
+    scene.input(Move((370., 419.)), Ctrl, false);
+    scene.input(Wheel(-4.), Ctrl, false);
+    let camera = Camera::new(size, scene.pose()).unwrap();
+    let project = |x, y| camera.project((x / 960., y / 540.)).unwrap();
+    let p = project(301.5, 167.5);
+    assert_eq!(camera.pixel_at(p, grid), Some((132, 295)));
+    assert_eq!(camera.cell_at(p, grid), Some((6, 32)));
+    let (min, max) = camera.project_area((300, 167), (18, 21)).unwrap();
+    let corners = [
+        project(300., 167.),
+        project(318., 167.),
+        project(300., 188.),
+        project(318., 188.),
+    ];
+    for (x, y) in corners {
+        assert!((min.0..=max.0).contains(&x) && (min.1..=max.1).contains(&y));
+    }
+    for (u, v) in [min, max] {
+        assert!(corners.iter().any(|p| p.0 == u) && corners.iter().any(|p| p.1 == v));
+    }
 }
 
 #[test]

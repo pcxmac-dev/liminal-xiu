@@ -132,6 +132,13 @@ impl Camera {
     /// Zero-based (row, column), as in grid::cell_origin. Margins, partial
     /// trailing space and locations outside the presented grid are misses.
     pub fn cell_at(&self, point: Point, grid: Grid) -> Option<(usize, usize)> {
+        let (y, x) = self.pixel_at(point, grid)?;
+        Some((y / grid.cell.height as usize, x / grid.cell.width as usize))
+    }
+
+    /// SGR 1016 uses the same inverse, in original text-area pixels (y, x).
+    /// Neither the surface margins nor a zoomed raster are part of the pty size.
+    pub fn pixel_at(&self, point: Point, grid: Grid) -> Option<(usize, usize)> {
         let (u, v) = self.uv_at(point)?;
         // Avoid the UV round trip at exact pixel boundaries in the flat view.
         let (x, y) = if self.distance == 1.0 && self.normal[2] == 1.0 {
@@ -145,10 +152,30 @@ impl Camera {
                 return None;
             }
             let i = (offset / f64::from(step)) as usize;
-            (i < count).then_some(i)
+            (i < count).then_some(offset as usize)
         };
         let col = index(x, grid.margins.left, grid.cell.width, grid.cols)?;
         let row = index(y, grid.margins.top, grid.cell.height, grid.rows)?;
         Some((row, col))
+    }
+
+    /// Project the four corners of a cursor in original surface pixels. A
+    /// pitched and yawed panel need not have extrema at opposite corners.
+    pub fn project_area(&self, origin: (u32, u32), size: (u32, u32)) -> Option<(Point, Point)> {
+        let (x, y) = (f64::from(origin.0), f64::from(origin.1));
+        let (right, bottom) = (x + f64::from(size.0), y + f64::from(size.1));
+        if self.distance == 1.0 && self.normal[2] == 1.0 {
+            return Some(((x, y), (right, bottom)));
+        }
+        let mut min = (f64::INFINITY, f64::INFINITY);
+        let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for px in [x, right] {
+            for py in [y, bottom] {
+                let (u, v) = self.project((px / self.size.0, py / self.size.1))?;
+                min = (min.0.min(u), min.1.min(v));
+                max = (max.0.max(u), max.1.max(v));
+            }
+        }
+        Some((min, max))
     }
 }
