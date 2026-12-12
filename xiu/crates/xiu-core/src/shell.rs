@@ -30,7 +30,10 @@ pub const MAX_PASTE_CHARS: usize = 65_536;
 pub const TAB_COLUMNS: usize = 8;
 
 /// What `scheme list` says beside the app's default scheme, its first (0.22.8).
-pub const DEFAULT_MARK: &str = "(default)";
+pub use xiu_command::DEFAULT_MARK;
+
+mod commands;
+pub use commands::{commands, help_lines, register_keyboard};
 
 /// Where the shell runs, for what `whoami` and `exit` do there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +178,8 @@ pub struct Shell {
     /// draws, in the app's order; and the one drawn (`scheme set`, for this session only).
     schemes: Vec<(String, String)>,
     scheme: Option<String>,
+    /// Consumed once by the window, regardless of the input path.
+    requested_title: Option<String>,
     rows: RefCell<Rows>,
 }
 
@@ -237,6 +242,7 @@ impl Shell {
             full_said: false,
             schemes: Vec::new(),
             scheme: None,
+            requested_title: None,
             rows: RefCell::new(Rows::default()),
             info,
         };
@@ -529,185 +535,6 @@ impl Shell {
         self.run(&line)
     }
 
-    fn run(&mut self, line: &str) -> Effect {
-        let trimmed = line.trim_start();
-        let (command, rest) = match trimmed.find(char::is_whitespace) {
-            Some(i) => (&trimmed[..i], &trimmed[i..]),
-            None => (trimmed, ""),
-        };
-        // `echo` prints what follows it as typed, the one space after the command word dropped
-        let rest = rest
-            .strip_prefix(|c: char| c.is_whitespace())
-            .unwrap_or(rest);
-        match command {
-            "" => {}
-            "help" => {
-                for (name, what) in commands(self.info.platform) {
-                    self.push(format!("{name:<9} {what}"), LineKind::Output);
-                }
-            }
-            "clear" => {
-                // the entered line's push counted already; counted here too, so clear stands alone
-                self.scrollback_changes += 1;
-                self.scrollback_clears += 1;
-                self.scrollback_pushed = 0;
-                self.view_generation += 1;
-                self.lines.clear();
-                self.scroll = 0;
-            }
-            "echo" => self.push(rest.trim_end().to_string(), LineKind::Output),
-            "backend" => {
-                let text = if self.info.adapter.trim().is_empty() {
-                    self.info.renderer.clone()
-                } else {
-                    format!("{} · {}", self.info.renderer, self.info.adapter.trim())
-                };
-                self.push(text, LineKind::Output);
-            }
-            "version" => self.push(
-                format!("{APP_TITLE} {}", self.info.version),
-                LineKind::Output,
-            ),
-            "whoami" => self.push(self.info.account.clone(), LineKind::Output),
-            "scheme" => self.scheme_command(rest.trim()),
-            "mystify" => {
-                let on = match rest.trim() {
-                    "" => Some(!self.animation),
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                };
-                match on {
-                    Some(on) => {
-                        self.animation = on;
-                        let state = if on { "on" } else { "off" };
-                        self.push(format!("mystify: {state}"), LineKind::Output);
-                    }
-                    None => self.push(
-                        "mystify: say on, off, or nothing to switch it".into(),
-                        LineKind::Error,
-                    ),
-                }
-            }
-            "overlay" => {
-                let shown = match rest.trim() {
-                    "" | "toggle" => Some(!self.overlay),
-                    "on" => Some(true),
-                    "off" => Some(false),
-                    _ => None,
-                };
-                match shown {
-                    Some(shown) => {
-                        let state = if shown { "on" } else { "off" };
-                        self.push(format!("overlay: {state}"), LineKind::Output);
-                        self.set_overlay(shown);
-                    }
-                    None => self.push(
-                        format!(
-                            "overlay: say on, off, toggle, or nothing to switch it \
-                             (or click the circle, or {})",
-                            crate::overlay::SHORTCUT_NAME
-                        ),
-                        LineKind::Error,
-                    ),
-                }
-            }
-            "exit" => match self.info.platform {
-                Platform::Native => return Effect::Exit,
-                Platform::Browser => {
-                    self.input_changes += 1;
-                    self.closed = true;
-                    self.push(
-                        "The session is closed. Reload the page to start a new one.".into(),
-                        LineKind::Output,
-                    );
-                }
-            },
-            other => self.push(
-                format!("{other}: unknown command (help lists the commands)"),
-                LineKind::Error,
-            ),
-        }
-        Effect::Redraw
-    }
-
-    /// `scheme`: the scheme drawn behind the text; `scheme list`: every scheme the app has, the one
-    /// drawn marked, the default (the app's first) said; `scheme set NAME`: draw NAME from now on
-    /// (this session only; the name as listed, in any case).
-    fn scheme_command(&mut self, args: &str) {
-        // while the animation is off nothing is drawn behind the text, whichever scheme it is
-        let off = if self.animation {
-            ""
-        } else {
-            " (the animation is off: mystify on shows it)"
-        };
-        let mut words = args.split_whitespace();
-        match (words.next(), words.next(), words.next()) {
-            (None, ..) => {
-                let text = match &self.scheme {
-                    Some(name) => format!("scheme: {name}{off}"),
-                    None => "scheme: none (this Xiu has no schemes)".to_string(),
-                };
-                self.push(text, LineKind::Output);
-            }
-            (Some("list"), None, _) => {
-                if self.schemes.is_empty() {
-                    self.push(
-                        "no schemes: nothing is drawn behind the text".into(),
-                        LineKind::Output,
-                    );
-                }
-                // the app's first is its default (0.22.8): said beside its name
-                let labels: Vec<String> = self
-                    .schemes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, _))| {
-                        if i == 0 {
-                            format!("{name} {DEFAULT_MARK}")
-                        } else {
-                            name.clone()
-                        }
-                    })
-                    .collect();
-                let width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-                for ((name, what), label) in self.schemes.clone().into_iter().zip(labels) {
-                    let mark = if self.scheme.as_deref() == Some(name.as_str()) {
-                        '*'
-                    } else {
-                        ' '
-                    };
-                    self.push(format!("{mark} {label:<width$}  {what}"), LineKind::Output);
-                }
-            }
-            (Some("set"), Some(wanted), None) => {
-                let found = self
-                    .schemes
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-                    .map(|(name, _)| name.clone());
-                match found {
-                    Some(name) => {
-                        self.push(format!("scheme: {name}{off}"), LineKind::Output);
-                        self.scheme = Some(name);
-                    }
-                    None => self.push(
-                        format!("scheme: no scheme called {wanted} (scheme list lists them)"),
-                        LineKind::Error,
-                    ),
-                }
-            }
-            (Some("set"), None, _) => self.push(
-                "scheme set: say which (scheme list lists them)".into(),
-                LineKind::Error,
-            ),
-            _ => self.push(
-                "scheme: say list, set NAME, or nothing to see the one drawn".into(),
-                LineKind::Error,
-            ),
-        }
-    }
-
     /// The prompt's line as shown: the prompt, the text before the cursor, what an input method
     /// is composing, the rest; with the byte ranges of the composed text and of the cursor.
     fn prompt_line(&self) -> (String, std::ops::Range<usize>, usize) {
@@ -931,44 +758,6 @@ pub fn split_lines(text: &str) -> impl Iterator<Item = &str> {
 /// renderer draws it is what `backend` answers.
 pub fn banner(info: &ShellInfo) -> String {
     format!("{APP_TITLE} {}", info.version)
-}
-
-/// The built-in commands and what each does, as `help` lists them.
-pub fn commands(platform: Platform) -> [(&'static str, &'static str); 10] {
-    let (whoami, exit) = match platform {
-        Platform::Native => (
-            "the account Xiu runs as on this computer",
-            "closes the window",
-        ),
-        Platform::Browser => (
-            "\"browser\": a page has no account of this computer",
-            "closes this session (the page stays)",
-        ),
-    };
-    [
-        ("help", "lists these commands"),
-        ("clear", "clears the screen and the scrollback"),
-        ("echo", "prints what follows it"),
-        (
-            "backend",
-            "the renderer drawing this shell, and its adapter",
-        ),
-        ("version", "Xiu's version"),
-        ("whoami", whoami),
-        (
-            "scheme",
-            "the scheme behind the text: list, set NAME, or the one drawn",
-        ),
-        (
-            "mystify",
-            "the animation behind the text: on, off, or switched",
-        ),
-        (
-            "overlay",
-            "this text: off, on, or toggle (also the circle, top left, or Ctrl+Shift+`)",
-        ),
-        ("exit", exit),
-    ]
 }
 
 /// The OS account, from the environment as each OS sets it (Windows: USERNAME; elsewhere USER,

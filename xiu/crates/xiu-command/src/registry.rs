@@ -8,15 +8,28 @@ pub enum RegisterError {
     DuplicateName,
 }
 
-/// All command paths known to this window, ordered word by word for `help`.
+/// Only commands with the restricted Context can enter the window registry.
+/// Registration takes their metadata directly from the command.
 #[derive(Default)]
-pub struct Registry {
-    commands: BTreeMap<&'static [&'static str], Box<dyn Command>>,
+pub struct Registry(LocalRegistry<Box<dyn Command>>);
+
+/// A host can reuse lookup and help for its local editor actions without exposing
+/// those actions (e.g. closing the editor) through the command server's Context.
+pub struct LocalRegistry<L> {
+    commands: BTreeMap<&'static [&'static str], (Help, L)>,
 }
 
-impl Registry {
-    pub fn register(&mut self, command: impl Command + 'static) -> Result<(), RegisterError> {
-        let path = command.name();
+impl<L> Default for LocalRegistry<L> {
+    fn default() -> Self {
+        Self {
+            commands: BTreeMap::new(),
+        }
+    }
+}
+
+impl<L> LocalRegistry<L> {
+    pub fn register_handler(&mut self, help: Help, handler: L) -> Result<(), RegisterError> {
+        let path = help.name;
         if path.is_empty()
             || path
                 .iter()
@@ -27,29 +40,60 @@ impl Registry {
         match self.commands.entry(path) {
             Entry::Occupied(_) => Err(RegisterError::DuplicateName),
             Entry::Vacant(entry) => {
-                entry.insert(Box::new(command));
+                entry.insert((help, handler));
                 Ok(())
             }
         }
     }
 
-    /// Resolve the longest registered prefix. Return the command and its remaining arguments.
-    pub fn lookup<'a>(&self, args: &'a [String]) -> Option<(&dyn Command, &'a [String])> {
-        let (path, command) = self
+    /// Resolve the longest registered prefix, leaving the rest of the arguments intact.
+    pub fn lookup_handler<'a>(&self, args: &'a [String]) -> Option<(&L, &'a [String])> {
+        let (path, (_, handler)) = self
             .commands
             .iter()
             .filter(|(path, _)| args.get(..path.len()).is_some_and(|words| words == **path))
             .max_by_key(|(path, _)| path.len())?;
-        Some((command.as_ref(), &args[path.len()..]))
+        Some((handler, &args[path.len()..]))
     }
 
     pub fn help(&self) -> impl Iterator<Item = Help> + '_ {
-        self.commands.iter().map(|(&name, command)| Help {
-            name,
-            help: command.help(),
-            usage: command.usage(),
-            rating: command.rating(),
-        })
+        self.commands.values().map(|&(help, _)| help)
+    }
+}
+
+impl Registry {
+    pub fn register(&mut self, command: impl Command + 'static) -> Result<(), RegisterError> {
+        self.0.register_handler(
+            Help {
+                name: command.name(),
+                help: command.help(),
+                usage: command.usage(),
+                rating: command.rating(),
+            },
+            Box::new(command),
+        )
+    }
+
+    pub fn lookup<'a>(&self, args: &'a [String]) -> Option<(&dyn Command, &'a [String])> {
+        self.0
+            .lookup_handler(args)
+            .map(|(cmd, rest)| (cmd.as_ref(), rest))
+    }
+
+    pub fn help(&self) -> impl Iterator<Item = Help> + '_ {
+        self.0.help()
+    }
+
+    /// Embed the commands in a local registry while preserving their reviewed metadata.
+    pub fn into_local<L>(self, wrap: impl Fn(Box<dyn Command>) -> L) -> LocalRegistry<L> {
+        LocalRegistry {
+            commands: self
+                .0
+                .commands
+                .into_iter()
+                .map(|(path, (help, cmd))| (path, (help, wrap(cmd))))
+                .collect(),
+        }
     }
 }
 

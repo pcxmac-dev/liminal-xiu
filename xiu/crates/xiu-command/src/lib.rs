@@ -1,10 +1,12 @@
 //! Xiu's compiled-in commands (terminal design §11, logging design Q20).
 //! The host authenticates the caller, schedules the command and delivers its output.
 
+mod builtin;
 mod registry;
 pub mod wire;
 
-pub use registry::{Caller, RegisterError, Registry, check};
+pub use builtin::{DEFAULT_MARK, builtins, current_scheme, format_help};
+pub use registry::{Caller, LocalRegistry, RegisterError, Registry, check};
 
 /// The authorization a command requires (design §11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+xiu-command = { path = "../xiu-command" }
 log.workspace = true
 unicode-width.workspace = true
 unicode-segmentation.workspace = true

@@ -1,7 +1,5 @@
 use Rating::{Act, Log, Query};
-use xiu_command::{
-    Caller, Command, Context, Output, Rating, RegisterError, Registry, Status, Where, check,
-};
+use xiu_command::{Caller, Command, Context, Output, Rating, RegisterError, Status, Where, check};
 
 struct StandIn(&'static [&'static str], Rating);
 
@@ -26,27 +24,10 @@ impl Command for StandIn {
     }
 }
 
-fn builtins_for_test() -> Registry {
-    let mut registry = Registry::default();
-    for command in [
-        StandIn(&["help"], Query),
-        StandIn(&["version"], Query),
-        StandIn(&["backend"], Query),
-        StandIn(&["scheme", "list"], Query),
-        StandIn(&["scheme", "set"], Act),
-        StandIn(&["mystify"], Act),
-        StandIn(&["overlay"], Act),
-        StandIn(&["title"], Act),
-    ] {
-        registry.register(command).unwrap();
-    }
-    registry
-}
-
 #[test]
 fn builtin_names_and_ratings_are_pinned_in_help_order() {
     // Update this pin deliberately when reviewing a new command or a change in who may call it.
-    let registry = builtins_for_test();
+    let registry = xiu_command::builtins();
     let listing: Vec<_> = registry
         .help()
         .map(|h| (h.name.join(" "), h.rating))
@@ -68,7 +49,7 @@ fn builtin_names_and_ratings_are_pinned_in_help_order() {
 
 #[test]
 fn lookup_prefers_the_longest_complete_name_and_preserves_arguments() {
-    let mut registry = builtins_for_test();
+    let mut registry = xiu_command::builtins();
     registry.register(StandIn(&["scheme"], Query)).unwrap();
     let args = ["scheme", "set", "Ball scheme", ""].map(str::to_owned);
     let (command, rest) = registry.lookup(&args).unwrap();
@@ -81,12 +62,18 @@ fn lookup_prefers_the_longest_complete_name_and_preserves_arguments() {
     assert!(registry.lookup(&["schemes".into()]).is_none());
     assert!(registry.lookup(&[]).is_none());
     let help = registry.help().next().unwrap();
-    assert_eq!((help.help, help.usage), ("test help line", "test usage"));
+    assert_eq!(
+        (help.help, help.usage),
+        (
+            "the renderer drawing this shell, and its adapter",
+            "backend"
+        )
+    );
 }
 
 #[test]
 fn duplicate_keeps_the_original_and_invalid_names_are_refused() {
-    let mut registry = builtins_for_test();
+    let mut registry = xiu_command::builtins();
     assert_eq!(
         registry.register(StandIn(&["scheme", "set"], Query)),
         Err(RegisterError::DuplicateName)
