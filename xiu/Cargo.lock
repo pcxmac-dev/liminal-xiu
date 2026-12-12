@@ -3382,6 +3382,7 @@ version = "0.23.5"
 dependencies = [
  "arboard",
  "env_logger",
+ "fontdb",
  "js-sys",
  "lhtml-engine",
  "lhtml-image",
@@ -3391,6 +3392,7 @@ dependencies = [
  "log",
  "png",
  "read-fonts 0.37.0",
+ "swash",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",

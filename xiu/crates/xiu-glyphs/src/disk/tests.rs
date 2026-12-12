@@ -268,10 +268,12 @@ fn changing_one_rasterizer_only_invalidates_its_own_pixels() {
         raster_version,
         ..original
     };
+    let current = Page(crate::PAGE_RASTER_VERSION);
     store.save(vec![page, terminal]).unwrap();
     for (requested, expected) in [
-        ([strike(Terminal(2)), strike(Page(1))], Page(1)),
-        ([strike(Terminal(1)), strike(Page(2))], Terminal(1)),
+        ([strike(Terminal(2)), strike(current)], current),
+        // Version 1 used the rounded user values instead of normalized axes.
+        ([strike(Terminal(1)), strike(Page(1))], Terminal(1)),
     ] {
         let warm = store.load(&requested).unwrap();
         assert_eq!(warm.records.len(), 1);

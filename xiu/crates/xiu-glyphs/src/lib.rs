@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Revision of the page rasterizer used by Xiu’s display-list drawer.
-pub const PAGE_RASTER_VERSION: u32 = 1;
+/// Version 2 uses normalized axes. A rounded user value from version 1 could
+/// otherwise alias a different normalized coordinate in the warm pack.
+pub const PAGE_RASTER_VERSION: u32 = 2;
 
 /// SHA-256 of the complete font file, including all faces of a collection.
 pub fn face_hash(bytes: &[u8]) -> [u8; 32] {

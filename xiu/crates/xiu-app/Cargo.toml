@@ -35,12 +35,18 @@ lhtml-text.workspace = true
 lhtml-resource.workspace = true
 lhtml-image.workspace = true
 url.workspace = true
+# Normalize cache coordinates with the page rasterizer's fvar/avar implementation.
+swash = "0.2.10"
 # Swash's colour outline and bitmap strikes use different alpha representations.
 read-fonts = "0.37"
 env_logger.workspace = true
 png.workspace = true
 # pasting text natively (Ctrl+V, Shift+Insert): the clipboard's text only, no images (0.22.1)
 arboard = { version = "3", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Discover installed variable fonts without shipping a font fixture.
+fontdb = "0.23"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"

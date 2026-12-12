@@ -5,7 +5,10 @@ use std::{collections::HashMap, path::Path};
 
 use lhtml_engine::{
     DocumentInput, DocumentSession, Engine, Viewport,
-    display_list::{DisplayList, Fingerprint, FontDescriptor, FontStyle as ListStyle, ImageIndex},
+    display_list::{
+        DisplayList, Fingerprint, FontDescriptor, FontSource, FontStyle as ListStyle, ImageIndex,
+        MAX_VARIATIONS,
+    },
 };
 use lhtml_image::{BuiltinDecoder, ImageDecoder};
 use lhtml_resource::{
@@ -28,8 +31,12 @@ const INDEX_BYTES: usize = 8 << 20;
 
 pub(crate) fn load(path: &Path) -> Result<Box<dyn PageSource>, String> {
     let _time = xiu_core::timed::Timed::new("load HTML page and fonts");
-    let page = LocalPage::load(path, Engine::with_system_fonts(), color_outlines)
-        .map_err(|why| format!("{}: {why}", path.display()))?;
+    let page = LocalPage::load(
+        path,
+        Engine::with_system_fonts(),
+        CosmicTextSystem::font_file,
+    )
+    .map_err(|why| format!("{}: {why}", path.display()))?;
     Ok(Box::new(page))
 }
 
@@ -43,11 +50,7 @@ struct LocalPage<T: TextSystem> {
 impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
     // plugin-xiu-html 1a9fe04, crates/lhtml-cli/src/lib.rs:83-147. The selected
     // document goes through the same folder capability and policy as its resources.
-    fn load(
-        path: &Path,
-        mut engine: Engine<T>,
-        outlines: OutlineLookup<T>,
-    ) -> Result<Self, String> {
+    fn load(path: &Path, mut engine: Engine<T>, font_file: FontFile<T>) -> Result<Self, String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let root = path.parent().ok_or("the page needs a folder")?;
         #[cfg(windows)]
@@ -80,7 +83,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
             fonts: Fonts {
                 engine,
                 mapped: Vec::new(),
-                outlines,
+                font_file,
                 last_color_face: None,
             },
             images: Images::default(),
@@ -92,9 +95,10 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
 
     fn sync_tables(&mut self) -> Result<(), String> {
         let list = &self.session.rendered().display_list;
-        // Account for the exact-size per-list vectors and the retained image entries
-        // (including hash table slack). Only one face's <= 65535 colour IDs is cached.
-        let indexes = list.fonts.len() * size_of::<(usize, Option<FontId>)>()
+        // Charge every instance for a full coordinate vector, plus the retained image
+        // entries (including hash table slack) and one face's <= 65535 colour IDs.
+        let indexes = list.fonts.len()
+            * (size_of::<(usize, Option<Instance>)>() + MAX_VARIATIONS * size_of::<i16>())
             + list.images.len() * size_of::<Option<Fingerprint>>()
             + lhtml_engine::MAX_IMAGES * 4 * size_of::<(Fingerprint, Option<Rgba8Image>)>()
             + (1 << 17);
@@ -112,7 +116,7 @@ impl<T: TextSystem + GlyphRasterizer + Send> LocalPage<T> {
                 // address is just a lookup key, never dereferenced or held across layouts.
                 (
                     std::ptr::from_ref(face).addr(),
-                    match_face(self.fonts.engine.text_mut(), face),
+                    match_face(self.fonts.engine.text_mut(), self.fonts.font_file, face),
                 )
             })
             .collect();
@@ -246,7 +250,18 @@ impl ImageSource for Images {
     }
 }
 
-fn match_face(text: &mut impl TextSystem, face: &FontDescriptor) -> Option<FontId> {
+type FontFile<T> = fn(&T, FontId) -> Option<Vec<u8>>;
+
+struct Instance {
+    id: FontId,
+    coords: Box<[i16]>,
+}
+
+fn match_face<T: TextSystem>(
+    text: &mut T,
+    font_file: FontFile<T>,
+    face: &FontDescriptor,
+) -> Option<Instance> {
     let id = text.match_font(&FontQuery {
         families: vec![Family::Named(face.family.clone())],
         weight: face.weight,
@@ -271,30 +286,45 @@ fn match_face(text: &mut impl TextSystem, face: &FontDescriptor) -> Option<FontI
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    text.instance(
+    let id = text.instance(
         id,
         &variations,
         FontSynthesis {
             bold: face.synthesis.bold,
             oblique_degrees: face.synthesis.oblique_degrees,
         },
-    )
+    )?;
+    // Match the scaler in lhtml-text's cosmic.rs:563-566. Swash applies fvar
+    // and avar in font axis order, including zeroes for unspecified axes.
+    // Compute the coordinates once per descriptor at layout.
+    let coords = if matches!(face.source, FontSource::Builtin(_)) {
+        Box::default()
+    } else {
+        let data = font_file(text, id)?;
+        let font = swash::FontRef::from_index(&data, face.face_index as usize)?;
+        font.variations()
+            .normalized_coords(
+                variations
+                    .iter()
+                    .map(|v| (swash::Tag::from_be_bytes(v.tag), v.value)),
+            )
+            .collect()
+    };
+    Some(Instance { id, coords })
 }
-
-type OutlineLookup<T> = fn(&T, FontId, u32) -> Vec<u16>;
 
 struct Fonts<T: TextSystem> {
     engine: Engine<T>,
-    mapped: Vec<(usize, Option<FontId>)>,
-    outlines: OutlineLookup<T>,
+    mapped: Vec<(usize, Option<Instance>)>,
+    font_file: FontFile<T>,
     last_color_face: Option<(FontId, Vec<u16>)>,
 }
 
 impl<T: TextSystem> Fonts<T> {
-    fn instance(&self, face: &FontDescriptor) -> Option<FontId> {
+    fn instance(&self, face: &FontDescriptor) -> Option<&Instance> {
         let address = std::ptr::from_ref(face).addr();
         let i = self.mapped.binary_search_by_key(&address, |v| v.0).ok()?;
-        self.mapped[i].1
+        self.mapped[i].1.as_ref()
     }
 }
 
@@ -302,11 +332,8 @@ impl<T: TextSystem> Fonts<T> {
 // composites the former onto transparent black (premultiplied); its PNG decoder
 // preserves straight RGBA. CosmicTextSystem drops that source tag. Read the same
 // base glyph records from the matched face; bitmap-only glyphs need no correction.
-fn color_outlines(text: &CosmicTextSystem, id: FontId, index: u32) -> Vec<u16> {
-    let Some(data) = text.font_file(id) else {
-        return Vec::new();
-    };
-    read_fonts::FontRef::from_index(&data, index)
+fn color_outlines(data: &[u8], index: u32) -> Vec<u16> {
+    read_fonts::FontRef::from_index(data, index)
         .ok()
         .and_then(|font| font.colr().ok())
         .and_then(|colr| colr.base_glyph_records()?.ok())
@@ -330,19 +357,11 @@ fn straighten_color(pixels: &mut [u8], glyph: u32, outline_ids: &[u16]) {
 
 impl<T: TextSystem + GlyphRasterizer> PageRasterizer for Fonts<T> {
     fn normalized_variations(&mut self, face: &FontDescriptor) -> Option<Box<[i16]>> {
-        self.instance(face)?;
-        // Run 1 cache identity only: descriptor order and rounded user values.
-        // The text instance above always uses the actual unrounded variation values.
-        Some(
-            face.variations
-                .iter()
-                .map(|v| v.value.round() as i16)
-                .collect(),
-        )
+        Some(self.instance(face)?.coords.clone())
     }
 
     fn rasterize(&mut self, face: &FontDescriptor, key: &GlyphKey) -> PageGlyph {
-        let Some(id) = self.instance(face) else {
+        let Some(&Instance { id, .. }) = self.instance(face) else {
             return PageGlyph::MissingFace;
         };
         let Glyph::Font(glyph) = key.glyph else {
@@ -367,8 +386,10 @@ impl<T: TextSystem + GlyphRasterizer> PageRasterizer for Fonts<T> {
                     .as_ref()
                     .is_none_or(|(font, _)| *font != id)
                 {
-                    self.last_color_face =
-                        Some((id, (self.outlines)(self.engine.text(), id, face.face_index)));
+                    let ids = (self.font_file)(self.engine.text(), id)
+                        .map(|data| color_outlines(&data, face.face_index))
+                        .unwrap_or_default();
+                    self.last_color_face = Some((id, ids));
                 }
                 if let Some((_, ids)) = &self.last_color_face {
                     straighten_color(&mut pixels, glyph, ids);
@@ -450,10 +471,10 @@ mod tests {
     }
 
     fn fixed(path: &Path) -> LocalPage<FixedTextSystem> {
-        LocalPage::load(path, Engine::with_fixed_font(), |_, _, _| Vec::new()).unwrap()
+        LocalPage::load(path, Engine::with_fixed_font(), |_, _| None).unwrap()
     }
 
-    fn key(face: &FontDescriptor, run: &TextRun) -> GlyphKey {
+    fn key(fonts: &mut dyn PageRasterizer, face: &FontDescriptor, run: &TextRun) -> GlyphKey {
         GlyphKey {
             strike: Strike {
                 raster_version: RasterVersion::Page(PAGE_RASTER_VERSION),
@@ -465,9 +486,9 @@ mod tests {
             glyph: Glyph::Font(run.glyphs[0].id),
             subpixel_x: 1,
             subpixel_y: 0,
-            variations: Box::default(),
-            synthetic_bold: false,
-            oblique_degrees_bits: 0,
+            variations: fonts.normalized_variations(face).unwrap(),
+            synthetic_bold: face.synthesis.bold,
+            oblique_degrees_bits: face.synthesis.oblique_degrees.to_bits(),
             kind: Kind::Mask,
         }
     }
@@ -586,7 +607,7 @@ mod tests {
         }
         let tmp = Folder::new();
         let path = tmp.page("<p style='font:24px sans-serif'>H</p>");
-        let mut page = LocalPage::load(&path, engine, color_outlines).unwrap();
+        let mut page = LocalPage::load(&path, engine, CosmicTextSystem::font_file).unwrap();
         let (list, fonts, _) = page.parts();
         let run = list
             .items
@@ -597,12 +618,140 @@ mod tests {
             })
             .expect("H text run");
         let face = &list.fonts[run.font.0 as usize];
-        match fonts.rasterize(face, &key(face, run)) {
+        let key = key(fonts, face, run);
+        match fonts.rasterize(face, &key) {
             PageGlyph::Bitmap(_, bitmap) => assert!(bitmap.pixels.iter().any(|&c| c > 0)),
             _ => panic!("no bitmap for H in {}", face.family),
         }
         let mut mismatched = face.clone();
         mismatched.fingerprint.0[0] ^= 1;
-        assert!(match_face(page.fonts.engine.text_mut(), &mismatched).is_none());
+        assert!(
+            match_face(
+                page.fonts.engine.text_mut(),
+                CosmicTextSystem::font_file,
+                &mismatched
+            )
+            .is_none()
+        );
+    }
+
+    // Isolate an installed font so layout cannot pick a different face for
+    // the second weight or italic. Exercise the same mappings as a local page.
+    fn h_masks(data: Vec<u8>, styles: &[&str]) -> Vec<(GlyphKey, Bitmap)> {
+        let html: String = styles
+            .iter()
+            .map(|s| format!("<p style='font-size:64px;{s}'>H</p>"))
+            .collect();
+        let tmp = Folder::new();
+        let engine = Engine::new(CosmicTextSystem::with_fonts([data]));
+        let mut page =
+            LocalPage::load(&tmp.page(&html), engine, CosmicTextSystem::font_file).unwrap();
+        let (list, fonts, _) = page.parts();
+        list.items
+            .iter()
+            .filter_map(|item| {
+                let DisplayItem::Text(run) = item else {
+                    return None;
+                };
+                let face = &list.fonts[run.font.0 as usize];
+                let key = key(fonts, face, run);
+                let PageGlyph::Bitmap(Kind::Mask, bitmap) = fonts.rasterize(face, &key) else {
+                    panic!("expected outline H in {}", face.family);
+                };
+                Some((key, bitmap))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn variable_weights_have_normalized_keys_and_distinct_masks() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let sample = db.faces().find_map(|f| {
+            db.with_face_data(f.id, |data, index| {
+                let font = swash::FontRef::from_index(data, index as usize)?;
+                let axis = font
+                    .variations()
+                    .find_by_tag(swash::tag_from_bytes(b"wght"))?;
+                let low = axis.min_value().ceil().max(1.);
+                let high = axis.max_value().floor().min(1000.);
+                // Isolate the same single face the engine will select. Swash 0.2
+                // normalizes the first 32 axes in a font.
+                if low >= high
+                    || font.charmap().map('H') == 0
+                    || swash::FontDataRef::new(data)?.len() != 1
+                    || font.variations().len() > 32
+                {
+                    return None;
+                }
+                // Include an interior value where avar can remap the weight.
+                let weights = [low, (low + (high - low) * 0.75).ceil()];
+                let expected = weights.map(|w| {
+                    let mut coords = vec![0; font.variations().len()];
+                    coords[axis.index()] = axis.normalize(w);
+                    coords
+                });
+                Some((data.to_vec(), weights, expected))
+            })?
+        });
+        let Some((data, weights, expected)) = sample else {
+            eprintln!("no installed variable weight face with H, skipping the variation probe");
+            return;
+        };
+        let styles = weights.map(|w| format!("font-weight:{w}"));
+        let masks = h_masks(data, &[&styles[0], &styles[1]]);
+        let [(light, a), (heavy, b)] = masks.as_slice() else {
+            panic!("expected two weights");
+        };
+        assert_eq!(light.strike, heavy.strike);
+        assert_eq!(light.glyph, heavy.glyph);
+        assert_eq!(light.variations.as_ref(), expected[0]);
+        assert_eq!(heavy.variations.as_ref(), expected[1]);
+        assert_ne!(light.variations, heavy.variations);
+        assert_ne!(light, heavy);
+        assert_ne!(a.pixels, b.pixels);
+    }
+
+    #[test]
+    fn synthetic_bold_adds_ink_and_oblique_leans_right() {
+        let mut text = CosmicTextSystem::with_system_fonts();
+        let data = [Family::SansSerif, Family::Serif, Family::Monospace]
+            .into_iter()
+            .find_map(|family| {
+                let id = text.match_font(&FontQuery {
+                    families: vec![family],
+                    ..FontQuery::default()
+                })?;
+                let face = text.face(id)?;
+                if !face.variations.is_empty()
+                    || face.weight >= 600
+                    || face.style != FontStyle::Normal
+                {
+                    return None;
+                }
+                let data = text.font_file(id)?;
+                let fonts = swash::FontDataRef::new(&data)?;
+                // A collection could also contain a real bold or italic.
+                (fonts.len() == 1 && fonts.get(0)?.charmap().map('H') != 0).then_some(data)
+            });
+        let Some(data) = data else {
+            eprintln!("no regular static system font, skipping the synthesis probes");
+            return;
+        };
+        let masks = h_masks(data, &["", "font-weight:700", "font-style:italic"]);
+        let [(_, regular), (bold_key, bold), (italic_key, italic)] = masks.as_slice() else {
+            panic!("expected regular, bold and oblique H");
+        };
+        assert!(bold_key.synthetic_bold);
+        assert!(f32::from_bits(italic_key.oblique_degrees_bits) > 0.);
+        let ink = |b: &Bitmap| b.pixels.iter().map(|&v| u32::from(v)).sum::<u32>();
+        assert!(ink(bold) > ink(regular));
+        // Compare the left stem near the top and bottom in baseline coordinates.
+        let stem = |b: &Bitmap, quarter: usize| {
+            let y = usize::from(b.height) * quarter / 4;
+            let row = b.pixels.chunks_exact(usize::from(b.width)).nth(y).unwrap();
+            b.left + row.iter().position(|&v| v >= 128).unwrap() as i32
+        };
+        assert!(stem(italic, 1) - stem(regular, 1) > stem(italic, 3) - stem(regular, 3));
     }
 }
