@@ -1,5 +1,10 @@
 //! A local page shares the terminal's device and glyph cache. Its white canvas occupies
 //! the window below the symbols while the shell text is hidden.
+//!
+//! The shared renderer atlas can grow to 80 MiB. In `xiu-glyphs/src/atlas.rs`,
+//! `DEFAULT_GPU_BYTES` budgets 1.25 MiB for a pair of 512 × 512 mask and colour
+//! textures (R8 and RGBA8), and `MAX_RENDER_PAGES` allows 64 such pairs.
+//! Allocated pages stay in the cache for its lifetime.
 
 use std::sync::Mutex;
 
