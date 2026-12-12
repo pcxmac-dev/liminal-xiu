@@ -390,6 +390,7 @@ pub(crate) fn terminal_key(
     }
 }
 
+#[cfg(all(test, feature = "page", not(target_arch = "wasm32")))]
 pub(crate) fn bitmap(
     source: &mut dyn GlyphSource,
     grapheme: &str,

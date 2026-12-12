@@ -29,6 +29,8 @@ use xiu_core::shell::View;
 pub mod backdrop;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
+mod cells;
+pub use cells::CellLook;
 pub mod fonts;
 pub mod glyphs;
 #[cfg(feature = "page")]
@@ -37,8 +39,9 @@ pub mod paint;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 pub mod toggle;
+mod view_term;
 
-use paint::Painter;
+use paint::{PaintInput, Painter};
 
 /// Why no renderer could start: each one tried, and what failed.
 #[derive(Debug)]
@@ -409,7 +412,23 @@ impl Renderer {
     pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
-            view,
+            input: view.into(),
+            animation,
+            chrome,
+        })
+    }
+
+    /// Presents a tab's terminal cells on the same surface as the line shell.
+    pub fn render_term(
+        &mut self,
+        term: &xiu_term::Term,
+        look: CellLook,
+        animation: Option<f64>,
+        chrome: Chrome,
+    ) -> FrameOutcome {
+        present(&mut WgpuSurface {
+            renderer: self,
+            input: PaintInput::Term(term, look),
             animation,
             chrome,
         })
@@ -418,7 +437,7 @@ impl Renderer {
     fn draw(
         &mut self,
         frame: wgpu::SurfaceTexture,
-        view: &View,
+        input: PaintInput<'_>,
         animation: Option<f64>,
         chrome: Chrome,
     ) {
@@ -433,7 +452,7 @@ impl Renderer {
             &mut self.glyph_cache,
             &target,
             size,
-            view,
+            input,
             animation,
             chrome,
         );
@@ -458,7 +477,7 @@ impl Renderer {
 /// The renderer's wgpu surface as `xiu_core::frame` asks for one, with the view to draw.
 struct WgpuSurface<'a> {
     renderer: &'a mut Renderer,
-    view: &'a View,
+    input: PaintInput<'a>,
     animation: Option<f64>,
     chrome: Chrome,
 }
@@ -485,7 +504,7 @@ impl FrameSurface for WgpuSurface<'_> {
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
         self.renderer
-            .draw(texture, self.view, self.animation, self.chrome);
+            .draw(texture, self.input, self.animation, self.chrome);
     }
 }
 
