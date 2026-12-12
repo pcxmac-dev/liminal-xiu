@@ -87,6 +87,8 @@ pub struct Circle {
     pub y: f64,
     pub r: f64,
     pub half: f64,
+    /// Horizontal half-width. The labelled Menu target is wider than a square button.
+    pub half_width: f64,
     /// The target's left edge is never left of this (the surface's edge, or the split).
     pub min_x: f64,
     /// The target's right edge is never right of this (the split, or none: infinity).
@@ -100,9 +102,9 @@ impl Circle {
     /// point.
     pub fn target(&self) -> (f64, f64, f64, f64) {
         (
-            (self.x - self.half).max(self.min_x).max(0.0),
+            (self.x - self.half_width).max(self.min_x).max(0.0),
             (self.y - self.half).max(0.0),
-            (self.x + self.half).min(self.max_x),
+            (self.x + self.half_width).min(self.max_x),
             self.y + self.half,
         )
     }
@@ -124,6 +126,7 @@ pub fn circle(scale: f64) -> Circle {
         y: CENTRE_Y_PX * s,
         r: DIAMETER_PX / 2.0 * s,
         half: TARGET_PX / 2.0 * s,
+        half_width: TARGET_PX / 2.0 * s,
         min_x: 0.0,
         max_x: SPLIT_X_PX * s,
     }

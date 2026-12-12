@@ -22,3 +22,9 @@ The chrome pass draws after the console panel, cursor, composition and any page.
 | Other keys | The widget owns the key. | The widget owns the key. |
 
 Up, Down, Tab and Shift+Tab cycle through enabled rows. Home and End reach the first and last enabled rows. Enter activates. Escape restores the parent menu and its focus, cancels a question that offers Cancel, or dismisses a notice. Closing the widget returns input to its previous surface. With program focus, F10, bare Alt and composing keys stay with the program.
+
+## Window menu
+
+The fifth target is labelled Menu. Opening it preserves the current input surface. Root terminal brings the root editor forward. View → Show/hide text toggles the overlay. Help lists one line for each of the ten platform built-ins, followed by `keymap` and `keyscan`. Up and Down scroll the list, Home and End reach its ends, and OK or Escape returns to the same Help entry. Close window follows the X’s close path. Its label reflects 1.0’s in-window sessions. Keeping sessions after window close requires the later session host.
+
+Sessions & Preferences and New → Shell / WSL / SSH both show “comes with tabs and profiles” and accept no activation. The circle still toggles the overlay. The root keyboard page remains accessible via `xiu menu`.

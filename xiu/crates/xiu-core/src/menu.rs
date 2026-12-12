@@ -94,9 +94,16 @@ pub struct Menu {
     pub focus: usize,
     pub default: usize,
     parent: Option<Box<Menu>>,
+    // First visible command in the Help document (title_lines[0] is its heading).
+    help_line: Option<usize>,
 }
 
 impl Menu {
+    /// Show a child panel. Escape restores the exact parent and its focus.
+    pub fn open_child(&mut self, child: Menu) {
+        self.parent = Some(Box::new(std::mem::replace(self, child)));
+    }
+
     pub fn new(
         identity: Identity,
         title_lines: Vec<String>,
@@ -111,8 +118,60 @@ impl Menu {
             default: focus,
             focus,
             parent: None,
+            help_line: None,
         }
     }
+}
+
+/// The window menu in 1.0. Sessions are local to this window.
+pub fn window_menu() -> Menu {
+    let item = |id, label, action| MenuItem::new(id, label, Scope::Window, action);
+    let disabled = |id, label| {
+        let mut row = item(id, label, Action::Submenu);
+        row.enabled = Err("comes with tabs and profiles");
+        row.capability = Some(Capability::ManageSessions);
+        row
+    };
+    let mut view = item("xiu.view", "View", Action::Submenu);
+    view.children
+        .push(item("xiu.view.text", "Show/hide text", Action::ToggleText));
+    let mut close = item("xiu.close.window", "Close window", Action::CloseWindow);
+    close.capability = Some(Capability::Close);
+    Menu::new(
+        Identity::Menu,
+        vec!["Menu".into()],
+        vec![
+            item("xiu.root", "Root terminal", Action::Root),
+            view,
+            item("xiu.help", "Help", Action::Help),
+            disabled("xiu.sessions", "Sessions & Preferences"),
+            disabled("xiu.sessions.new", "New → Shell / WSL / SSH"),
+            close,
+        ],
+        0,
+    )
+}
+
+/// One command per line, in the same order as the caller's command list.
+pub fn help(commands: impl IntoIterator<Item = (&'static str, &'static str)>) -> Menu {
+    let mut menu = Menu::new(
+        Identity::Reserved(Reserved::Notice),
+        vec!["Help".into()],
+        vec![MenuItem::new(
+            "xiu.help.ok",
+            "OK",
+            Scope::Window,
+            Action::Ok,
+        )],
+        0,
+    );
+    menu.title_lines.extend(
+        commands
+            .into_iter()
+            .map(|(name, description)| format!("{name}  {description}")),
+    );
+    menu.help_line = Some(1);
+    menu
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,13 +211,29 @@ pub fn activate(menu: &mut Menu, index: usize) -> MenuOutcome {
             item.children.clone(),
             default,
         );
-        menu.parent = Some(Box::new(std::mem::replace(menu, child)));
+        menu.open_child(child);
+        return MenuOutcome::Stay;
+    }
+    if item.action == Action::Ok
+        && let Some(parent) = menu.parent.take()
+    {
+        *menu = *parent;
         return MenuOutcome::Stay;
     }
     MenuOutcome::Activate(item.action)
 }
 
 pub fn key(menu: &mut Menu, key: MenuKey) -> MenuOutcome {
+    if let Some(line) = &mut menu.help_line {
+        let last = menu.title_lines.len().saturating_sub(1).max(1);
+        match key {
+            MenuKey::Up => *line = line.saturating_sub(1).max(1),
+            MenuKey::Down => *line = line.saturating_add(1).min(last),
+            MenuKey::Home => *line = 1,
+            MenuKey::End => *line = last,
+            _ => {}
+        }
+    }
     match key {
         MenuKey::Enter => return activate(menu, menu.focus),
         MenuKey::Escape => {
@@ -250,6 +325,32 @@ fn title_lines(
     if columns == 0 || limit == 0 {
         return out;
     }
+    if let Some(start) = menu.help_line {
+        for line in menu
+            .title_lines
+            .iter()
+            .take(1)
+            .chain(menu.title_lines.iter().skip(start))
+            .take(limit)
+        {
+            let mut used = 0;
+            let mut clipped = false;
+            let shown = line
+                .chars()
+                .take_while(|c| {
+                    used += width(*c);
+                    clipped = used > columns;
+                    !clipped
+                })
+                .collect();
+            out.push(if clipped {
+                ellipsis(shown, columns, width)
+            } else {
+                shown
+            });
+        }
+        return out;
+    }
     'titles: for (index, text) in menu.title_lines.iter().enumerate() {
         if out.len() == limit {
             let last = out.pop().unwrap();
@@ -323,7 +424,9 @@ pub fn layout(
     let desired_rows = row_h.saturating_mul(menu.items.len() as u32);
     let vpad = (ch / 2).min(vh.saturating_sub(row_h + ch) / 2);
     let room = vh.saturating_sub(2 * vpad);
-    let title_limit = if room >= row_h + ch {
+    let title_limit = if menu.help_line.is_some() {
+        (room.saturating_sub(row_h) / ch) as usize
+    } else if room >= row_h + ch {
         ((room.saturating_sub(desired_rows) / ch).clamp(1, 4)) as usize
     } else {
         0
@@ -387,6 +490,48 @@ pub fn hit(layout: &Layout, point: (f64, f64)) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::question;
+
+    #[test]
+    fn window_menu_commands_and_disabled_reasons_belong_to_the_window() {
+        let mut m = window_menu();
+        assert_eq!(
+            m.items.iter().map(|i| i.id).collect::<Vec<_>>(),
+            [
+                "xiu.root",
+                "xiu.view",
+                "xiu.help",
+                "xiu.sessions",
+                "xiu.sessions.new",
+                "xiu.close.window"
+            ]
+        );
+        assert!(m.items.iter().all(|i| i.scope == Scope::Window));
+        for i in [3, 4] {
+            assert_eq!(m.items[i].enabled, Err("comes with tabs and profiles"));
+            assert!(
+                m.items[i]
+                    .row_label()
+                    .ends_with("comes with tabs and profiles")
+            );
+            assert_eq!(activate(&mut m, i), MenuOutcome::Stay);
+            assert_eq!(m.focus, 0);
+        }
+        assert_eq!(activate(&mut m, 1), MenuOutcome::Stay);
+        assert_eq!(
+            key(&mut m, MenuKey::Enter),
+            MenuOutcome::Activate(Action::ToggleText)
+        );
+        assert_eq!(key(&mut m, MenuKey::Escape), MenuOutcome::Stay);
+        assert_eq!(m.items[m.focus].id, "xiu.view");
+        assert_eq!(
+            activate(&mut m, 5),
+            MenuOutcome::Activate(Action::CloseWindow)
+        );
+        assert_eq!(activate(&mut m, 2), MenuOutcome::Activate(Action::Help));
+        m.open_child(help([("help", "list commands")]));
+        assert_eq!(key(&mut m, MenuKey::Enter), MenuOutcome::Stay);
+        assert_eq!(m.items[m.focus].id, "xiu.help");
+    }
 
     #[test]
     fn pointer_and_keyboard_share_enabled_actions_and_restore_submenu_focus() {

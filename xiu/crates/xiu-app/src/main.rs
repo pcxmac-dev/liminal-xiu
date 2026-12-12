@@ -275,6 +275,7 @@ let b = \"//\"; "
         for pinned in [
             ".with_decorations(false) .with_min_inner_size(LogicalSize::new(min_w, min_h));",
             "Action::ToggleOverlay => self.toggle_overlay(event_loop),",
+            "Action::Menu => { self.open_menu(); self.follow_overlay(); window.request_redraw(); }",
             // the triangle, the square and the X (2026-12-07)
             "Action::Minimise => { log::info!(\"minimising\"); window.set_minimized(true); }",
             "Action::MaximiseRestore => { let maximised = os::is_maximised(&window);",

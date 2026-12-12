@@ -14,6 +14,17 @@ use xiu_term::{Config, Term};
 
 use crate::keyboard_page::KeyboardPage;
 
+const KEYMAP: &str = "keymap";
+const KEYSCAN: &str = "keyscan";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn help_menu(platform: xiu_core::shell::Platform) -> xiu_core::menu::Menu {
+    xiu_core::menu::help(xiu_core::shell::commands(platform).into_iter().chain([
+        (KEYMAP, "inspect, test or choose a keyboard layout"),
+        (KEYSCAN, "inspect keyboard events and their encoded bytes"),
+    ]))
+}
+
 pub struct Stroke {
     pub code: String,
     pub scan: Option<u32>,
@@ -434,7 +445,7 @@ impl Keyboard {
             let line = shell.input().0.trim();
             let menu = line == "xiu menu";
             let mut words = line.split_whitespace();
-            let choosing = words.next() == Some("keymap")
+            let choosing = words.next() == Some(KEYMAP)
                 && words.next() == Some("set")
                 && words.next().and_then(Layout::parse).is_some()
                 && words.next().is_none();
@@ -483,7 +494,7 @@ impl Keyboard {
         let prefix = first.next().unwrap_or("");
         let first_line = format!("{}{}{}", &input[..cursor], prefix, &input[cursor..]);
         let host_command = |line: &str| {
-            matches!(line.split_whitespace().next(), Some("keymap" | "keyscan"))
+            matches!(line.split_whitespace().next(), Some(KEYMAP | KEYSCAN))
                 || line.trim() == "xiu menu"
         };
         if !host_command(&first_line) && !first.any(host_command) {
@@ -622,6 +633,42 @@ fn notice_above_draft(mut view: View, notice: &str, (cols, rows): (usize, usize)
 mod tests {
     use super::*;
     use xiu_core::shell::{Platform, ShellInfo};
+
+    #[test]
+    fn menu_help_lists_every_platform_builtin_and_both_keyboard_matchers_in_order() {
+        use xiu_core::grid::CellSize;
+        use xiu_core::menu::{self, MenuKey};
+        for platform in [Platform::Native, Platform::Browser] {
+            let mut help = help_menu(platform);
+            let builtins = xiu_core::shell::commands(platform);
+            assert_eq!(help.title_lines.len(), builtins.len() + 3);
+            for (row, (name, description)) in help.title_lines[1..].iter().zip(builtins) {
+                assert_eq!(*row, format!("{name}  {description}"));
+            }
+            for (row, kw) in help.title_lines[11..].iter().zip([KEYMAP, KEYSCAN]) {
+                assert_eq!(row.split_whitespace().next(), Some(kw));
+                assert!(Keyboard::default().term.keyboard_command(0, kw).is_some());
+            }
+            let layout = |m: &menu::Menu| {
+                menu::layout(
+                    m,
+                    (320, 130),
+                    CellSize {
+                        width: 8,
+                        height: 16,
+                    },
+                    1.,
+                    menu::Anchor::Center,
+                    |_| 1,
+                )
+            };
+            assert!(layout(&help).title_text[1].starts_with("help "));
+            menu::key(&mut help, MenuKey::Down);
+            assert!(layout(&help).title_text[1].starts_with("clear "));
+            menu::key(&mut help, MenuKey::End);
+            assert!(layout(&help).title_text[1].starts_with(KEYSCAN));
+        }
+    }
 
     fn root() -> Shell {
         let mut shell = Shell::new(ShellInfo {

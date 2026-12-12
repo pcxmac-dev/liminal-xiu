@@ -105,11 +105,15 @@ pub fn brighten((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
 /// the same brighter under the mouse, the circle's grey while off, and [`DEAD_LINE`] for both
 /// while it cannot act.
 pub fn symbol_colours(symbol: Symbol, look: Look) -> ((u8, u8, u8), (u8, u8, u8)) {
+    if symbol == Symbol::Menu && look == Look::Hover {
+        return ((126, 200, 255), (126, 200, 255));
+    }
     let on = match symbol {
         Symbol::Circle => (ON_FILL, ON_RIM),
         Symbol::Triangle => (GREEN_FILL, GREEN_RIM),
         Symbol::Square => (BLUE_FILL, BLUE_RIM),
         Symbol::Cross => (YELLOW_FILL, YELLOW_RIM),
+        Symbol::Menu => ((255, 255, 255), (255, 255, 255)),
     };
     match look {
         Look::On => on,
@@ -249,6 +253,7 @@ pub fn pieces(circle: Circle, symbol: Symbol) -> Vec<Piece> {
             vec![Piece::regular(x, y, half, 4, std::f64::consts::FRAC_PI_4)]
         }
         Symbol::Cross => cross_strokes(circle, CROSS_STROKE_PX),
+        Symbol::Menu => Vec::new(), // The wordmark's square pixels are emitted together.
     }
 }
 
@@ -349,6 +354,10 @@ pub fn triangles(
     size: (u32, u32),
     srgb: bool,
 ) -> Vec<f32> {
+    if symbol == Symbol::Menu {
+        let rgb = symbol_colours(symbol, look).0;
+        return menu_label(scale, size, rgb, srgb);
+    }
     let (w, h) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
     // surface coordinates: pixel i covers i to i + 1, so the centre at 14 sits between pixels
     let clip = |(x, y): (f64, f64)| [(x / w * 2.0 - 1.0) as f32, (1.0 - y / h * 2.0) as f32];
@@ -411,7 +420,7 @@ pub fn triangles(
 
 /// Draw the fixed Menu wordmark in the chrome pass, centred inside its pointer target.
 /// The page and its layout labels use the regular grid font.
-fn menu_label(scale: f64, size: (u32, u32)) -> Vec<f32> {
+fn menu_label(scale: f64, size: (u32, u32), (r, g, b): (u8, u8, u8), srgb: bool) -> Vec<f32> {
     const MARK: [&str; 5] = [
         "#   # ### #  # #  #",
         "## ## #   ## # #  #",
@@ -424,6 +433,10 @@ fn menu_label(scale: f64, size: (u32, u32)) -> Vec<f32> {
     let x = (left + right - MARK[0].len() as f64 * pixel) / 2.0;
     let y = (top + bottom - MARK.len() as f64 * pixel) / 2.0;
     let mut vertices = Vec::new();
+    let [r, g, b] = [r, g, b].map(|v| {
+        let v = f32::from(v) / 255.;
+        if srgb { linear(v) } else { v }
+    });
     for (row, bits) in MARK.iter().enumerate() {
         for (col, _) in bits.match_indices('#') {
             let x0 = x + col as f64 * pixel;
@@ -431,7 +444,7 @@ fn menu_label(scale: f64, size: (u32, u32)) -> Vec<f32> {
             for (dx, dy) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
                 let x = (2.0 * (x0 + dx * pixel) / f64::from(size.0.max(1)) - 1.0) as f32;
                 let y = (1.0 - 2.0 * (y0 + dy * pixel) / f64::from(size.1.max(1))) as f32;
-                vertices.extend_from_slice(&[x, y, 1.0, 1.0, 1.0, 1.0]);
+                vertices.extend_from_slice(&[x, y, r, g, b, 1.0]);
             }
         }
     }
@@ -445,7 +458,7 @@ fn menu_label(scale: f64, size: (u32, u32)) -> Vec<f32> {
 /// mark while the window is maximised ([`Chrome::restore`]).
 pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<f32> {
     let mut shapes = Vec::new();
-    for symbol in Symbol::ALL {
+    for symbol in Symbol::TARGETS {
         shapes.extend(triangles(
             controls::symbol(symbol, scale),
             symbol,
@@ -456,7 +469,6 @@ pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<
             srgb,
         ));
     }
-    shapes.extend(menu_label(scale, size));
     shapes
 }
 
@@ -466,6 +478,24 @@ mod tests {
     use crate::backdrop::VERTEX_FLOATS;
     use xiu_core::controls::symbol;
     use xiu_core::overlay::circle;
+
+    #[test]
+    fn the_native_menu_wordmark_changes_ink_inside_its_target_on_hover() {
+        for s in [1., 2.] {
+            let size = (640, 300);
+            let target = controls::symbol(Symbol::Menu, s);
+            for (look, ink) in [(Look::On, (255, 255, 255)), (Look::Hover, (126, 200, 255))] {
+                let v = triangles(target, Symbol::Menu, look, false, s, size, false);
+                let points = points(&v, size);
+                assert!(!points.is_empty());
+                assert!(
+                    points
+                        .iter()
+                        .all(|&(x, y, c, _)| target.hit(x, y) && c == ink)
+                );
+            }
+        }
+    }
 
     /// A vertex in pixels: x, y, its colour (0-255) and its alpha.
     type Point = (f64, f64, (u8, u8, u8), f32);
@@ -522,6 +552,7 @@ mod tests {
     fn outside(sym: Symbol, cx: f64, cy: f64, s: f64, x: f64, y: f64) -> Vec<f64> {
         let (dx, dy) = (x - cx, y - cy);
         match sym {
+            Symbol::Menu => unreachable!("the wordmark has its own pixel probes"),
             Symbol::Circle => vec![(dx * dx + dy * dy).sqrt() - 6.0 * s],
             Symbol::Triangle => {
                 let height = 12.0 * s * 3f64.sqrt() / 2.0;
@@ -704,6 +735,7 @@ mod tests {
             // "RGBY": red, green, blue, yellow by their strongest channels
             let ((r, g, b), _) = symbol_colours(sym, Look::On);
             let want = match sym {
+                Symbol::Menu => (r, g, b) == (255, 255, 255),
                 Symbol::Circle => r > g && r > b,
                 Symbol::Triangle => g > r && g > b,
                 Symbol::Square => b > r && b > g,
@@ -886,7 +918,7 @@ mod tests {
                         })
                         .collect();
                     let mut expected = alone;
-                    expected.extend(menu_label(s, size));
+                    expected.extend(menu_label(s, size, (255, 255, 255), false));
                     assert_eq!(symbols(chrome, s, size, false), expected);
                 }
             }

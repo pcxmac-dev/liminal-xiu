@@ -36,7 +36,7 @@ use xiu_core::frame::{
 };
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
-use xiu_core::menu::{Menu, MenuOutcome};
+use xiu_core::menu::{self, Menu, MenuOutcome};
 use xiu_core::mystify::keeps_drawing;
 use xiu_core::overlay::{self, Follow};
 use xiu_core::redact::ImeDescription;
@@ -725,13 +725,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         match action {
             Action::ToggleOverlay => self.toggle_overlay(event_loop),
             Action::Menu => {
-                if !self.shown() {
-                    self.toggle_overlay(event_loop);
-                }
-                self.surfaces.front = Front::Root;
-                self.transfer_owner();
-                self.keyboard.menu();
-                self.update_title();
+                self.open_menu();
                 self.follow_overlay();
                 window.request_redraw();
             }
@@ -1173,6 +1167,45 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.transfer_owner();
     }
 
+    fn open_menu(&mut self) {
+        if self.surfaces.owner().is_none() {
+            self.surfaces.menu = Some(menu::window_menu());
+            self.widget_pointer.layout = None;
+            self.cancel_composition();
+        }
+    }
+
+    fn dispatch_widget(&mut self, event_loop: &ActiveEventLoop, now: u64, outcome: MenuOutcome) {
+        if self.surfaces.owner() == Some(Owner::Menu)
+            && let MenuOutcome::Activate(choice) = outcome
+        {
+            self.widget_pointer.layout = None;
+            if choice == menu::Action::Help {
+                if let Some(menu) = &mut self.surfaces.menu {
+                    menu.open_child(crate::keyboard::help_menu(
+                        xiu_core::shell::Platform::Native,
+                    ));
+                }
+                return;
+            }
+            self.surfaces.menu = None;
+            match choice {
+                menu::Action::Root => {
+                    if !self.shown() {
+                        self.toggle_overlay(event_loop);
+                    }
+                    self.surfaces.front = Front::Root;
+                    self.transfer_owner();
+                }
+                menu::Action::ToggleText => self.toggle_overlay(event_loop),
+                menu::Action::CloseWindow => self.close(event_loop),
+                _ => {}
+            }
+        } else {
+            self.answer_widget(now, outcome);
+        }
+    }
+
     fn answer_widget(&mut self, now: u64, outcome: MenuOutcome) {
         match (self.surfaces.owner(), outcome) {
             (Some(Owner::Window | Owner::Tab), MenuOutcome::Activate(action)) => {
@@ -1223,7 +1256,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if matches!(outcome, MenuOutcome::Back | MenuOutcome::Activate(_)) {
                     self.paste_key = Some(stroke.code.clone());
                 }
-                self.answer_widget(now, outcome);
+                self.dispatch_widget(event_loop, now, outcome);
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::InterruptPaste => {
@@ -1497,7 +1530,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.widget_pointer
                         .event(&mut self.surfaces, self.pointer.layout(), &event)
                 {
-                    self.answer_widget(now as u64, outcome);
+                    self.dispatch_widget(event_loop, now as u64, outcome);
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
@@ -1659,6 +1692,24 @@ mod tests {
             altgr: false,
             caps: false,
             numlock: None,
+        }
+    }
+
+    #[test]
+    fn escaping_menu_restores_the_key_owner_on_either_surface() {
+        let mut x = ui(Harness::new(Kind::Linux).tab);
+        for (front, expected) in [(Front::Tab, TabKey::Program), (Front::Root, TabKey::Root)] {
+            x.surfaces.front = front;
+            x.transfer_owner();
+            x.open_menu();
+            assert_eq!(x.surfaces.owner(), Some(Owner::Menu));
+            let key = stroke("KeyA", "a");
+            assert_eq!(x.route_stroke(&key, false, false), TabKey::Widget);
+            let outcome = x.surfaces.widget_key(&stroke("Escape", "Escape"));
+            x.answer_widget(1, outcome);
+            assert_eq!(x.surfaces.owner(), None);
+            assert_eq!(x.surfaces.front, front);
+            assert_eq!(x.route_stroke(&key, false, false), expected);
         }
     }
 

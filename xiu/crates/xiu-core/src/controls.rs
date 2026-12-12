@@ -84,6 +84,8 @@ pub enum Symbol {
     /// Yellow: closes the window through Xiu's own clean exit (natively; grey and nothing in a
     /// browser).
     Cross,
+    /// Opens the window command menu from its labelled target.
+    Menu,
 }
 
 impl Symbol {
@@ -95,6 +97,15 @@ impl Symbol {
         Symbol::Cross,
     ];
 
+    /// All interactive targets, including the wider, labelled Menu button.
+    pub const TARGETS: [Symbol; 5] = [
+        Self::Circle,
+        Self::Triangle,
+        Self::Square,
+        Self::Cross,
+        Self::Menu,
+    ];
+
     /// Its place among [`Symbol::ALL`].
     pub fn index(self) -> usize {
         match self {
@@ -102,6 +113,7 @@ impl Symbol {
             Symbol::Triangle => 1,
             Symbol::Square => 2,
             Symbol::Cross => 3,
+            Symbol::Menu => 4,
         }
     }
 
@@ -112,6 +124,7 @@ impl Symbol {
             Symbol::Triangle => TRIANGLE_CENTRE_X_PX,
             Symbol::Square => SQUARE_CENTRE_X_PX,
             Symbol::Cross => CROSS_CENTRE_X_PX,
+            Symbol::Menu => 116.0,
         }
     }
 
@@ -122,6 +135,7 @@ impl Symbol {
             Symbol::Triangle => Action::Minimise,
             Symbol::Square => Action::MaximiseRestore,
             Symbol::Cross => Action::Close,
+            Symbol::Menu => Action::Menu,
         }
     }
 
@@ -132,6 +146,7 @@ impl Symbol {
             Symbol::Triangle => "triangle",
             Symbol::Square => "square",
             Symbol::Cross => "cross",
+            Symbol::Menu => "Menu",
         }
     }
 }
@@ -142,12 +157,24 @@ impl Symbol {
 /// nothing on its right (its own side: to 89 at scale 1).
 pub fn symbol(sym: Symbol, scale: f64) -> Circle {
     let s = scale_of(scale);
+    if sym == Symbol::Menu {
+        return Circle {
+            x: sym.centre_x_px() * s,
+            y: 16.5 * s,
+            r: 6.0 * s,
+            half: 12.5 * s,
+            half_width: 22.0 * s,
+            min_x: 0.,
+            max_x: f64::INFINITY,
+        };
+    }
     let i = sym.index();
     Circle {
         x: sym.centre_x_px() * s,
         y: overlay::CENTRE_Y_PX * s,
         r: overlay::DIAMETER_PX / 2.0 * s,
         half: overlay::TARGET_PX / 2.0 * s,
+        half_width: overlay::TARGET_PX / 2.0 * s,
         min_x: if i == 0 { 0.0 } else { SPLITS_X_PX[i - 1] * s },
         max_x: if i + 1 < Symbol::ALL.len() {
             SPLITS_X_PX[i] * s
@@ -162,8 +189,7 @@ pub const SYMBOLS_END_X_PX: f64 = CROSS_CENTRE_X_PX + overlay::TARGET_PX / 2.0;
 
 /// Bounds of the Menu label and its click/tap target, beside the four window controls.
 pub fn menu_target(scale: f64) -> (f64, f64, f64, f64) {
-    let s = scale_of(scale);
-    (94.0 * s, 4.0 * s, 138.0 * s, 29.0 * s)
+    symbol(Symbol::Menu, scale).target()
 }
 
 /// The width of the border, inside the window's edges, that resizes it at scale 1 (natively,
@@ -211,7 +237,7 @@ impl Host {
     pub fn enabled(self, sym: Symbol) -> bool {
         match self {
             Host::Native => true,
-            Host::Browser => matches!(sym, Symbol::Circle | Symbol::Square),
+            Host::Browser => matches!(sym, Symbol::Circle | Symbol::Square | Symbol::Menu),
         }
     }
 
@@ -241,8 +267,6 @@ pub enum Zone {
     Content,
     /// A symbol's target (whether or not the symbol can act here).
     Symbol(Symbol),
-    /// The Menu button, available on both hosts.
-    Menu,
     /// The top strip, outside the symbols: it moves the window (natively).
     Drag,
     /// The border along the edges: it resizes the window (natively, while not maximised).
@@ -342,15 +366,11 @@ impl Layout {
         if let Some(edge) = self.edge(x, y) {
             return Zone::Resize(edge);
         }
-        if let Some(sym) = Symbol::ALL
+        if let Some(sym) = Symbol::TARGETS
             .into_iter()
             .find(|sym| self.symbol(*sym).hit(x, y))
         {
             return Zone::Symbol(sym);
-        }
-        let (left, top, right, bottom) = menu_target(self.scale);
-        if (left..right).contains(&x) && (top..bottom).contains(&y) {
-            return Zone::Menu;
         }
         if self.host.moves() && y < DRAG_STRIP_PX * scale_of(self.scale) {
             return Zone::Drag;
@@ -420,6 +440,7 @@ impl Chrome {
             Symbol::Triangle => self.minimise,
             Symbol::Square => self.maximise,
             Symbol::Cross => self.close,
+            Symbol::Menu => true,
         }
     }
 
@@ -573,7 +594,6 @@ impl Pointer {
     /// The cursor the pointer has now.
     pub fn cursor(&self) -> Cursor {
         match self.zone() {
-            Zone::Menu => Cursor::Hand,
             Zone::Symbol(sym) if self.layout.usable(sym) => Cursor::Hand,
             Zone::Resize(edge) => Cursor::Resize(edge),
             _ => Cursor::Default,
@@ -589,6 +609,7 @@ impl Pointer {
         match self.zone() {
             Zone::Symbol(sym)
                 if sym != Symbol::Circle
+                    && (sym != Symbol::Menu || self.layout.host == Host::Native)
                     && self.layout.usable(sym)
                     && (!self.down || self.armed == Some(sym.action())) =>
             {
@@ -662,7 +683,6 @@ impl Pointer {
     /// The action a click or tap ending in this zone can invoke.
     fn button_action(&self, zone: Zone) -> Option<Action> {
         match zone {
-            Zone::Menu => Some(Action::Menu),
             Zone::Symbol(sym) if self.layout.usable(sym) => Some(sym.action()),
             _ => None,
         }
@@ -725,10 +745,12 @@ impl Pointer {
         let mut action = None;
         let mut strip_press = None;
         match self.layout.zone(x, y) {
-            Zone::Symbol(sym) if sym != Symbol::Circle && self.completes_double(x, y, now) => {
+            Zone::Symbol(Symbol::Triangle | Symbol::Square | Symbol::Cross)
+                if self.completes_double(x, y, now) =>
+            {
                 action = Some(Action::MaximiseRestore);
             }
-            zone @ (Zone::Menu | Zone::Symbol(_)) => self.armed = self.button_action(zone),
+            zone @ Zone::Symbol(_) => self.armed = self.button_action(zone),
             Zone::Drag => {
                 if self.completes_double(x, y, now) {
                     action = Some(Action::MaximiseRestore);
@@ -1210,6 +1232,8 @@ mod tests {
             p.moved(23.5 * s, 14.0 * s);
             assert_eq!(p.hover(), None, "{s}: the circle's");
             p.moved(95.0 * s, 14.0 * s);
+            assert_eq!(p.hover(), Some(Symbol::Menu), "{s}: Menu's left edge");
+            p.moved(140.0 * s, 14.0 * s);
             assert_eq!(p.hover(), None, "{s}: the strip");
             // a press held from the triangle: the square does not light (its release there does
             // nothing), the triangle again does
@@ -1455,14 +1479,27 @@ mod tests {
 
     #[test]
     fn menu_takes_a_click_or_tap_beside_the_controls_on_both_hosts() {
+        assert_eq!(
+            Symbol::TARGETS.map(Symbol::name),
+            ["circle", "triangle", "square", "cross", "Menu"]
+        );
         for s in SCALES {
             for host in HOSTS {
                 let mut p = pointer(host, s);
                 let (left, top, right, bottom) = menu_target(s);
                 let at = ((left + right) / 2.0, (top + bottom) / 2.0);
+                assert_eq!(
+                    (left, top, right, bottom),
+                    (94. * s, 4. * s, 138. * s, 29. * s)
+                );
+                assert_eq!(p.layout().zone(at.0, at.1), Zone::Symbol(Symbol::Menu));
                 assert!(left > symbol(Symbol::Cross, s).target().2);
                 assert_eq!(click(&mut p, at, 0.0), Some(Action::Menu));
                 assert_eq!(p.cursor(), Cursor::Hand);
+                assert_eq!(
+                    p.chrome(true).hover,
+                    (host == Host::Native).then_some(Symbol::Menu)
+                );
                 assert_eq!(tap(&mut p, 12, at), Some(Action::Menu));
                 p.pressed(1000.0);
                 p.moved(right + 1.0, at.1);
@@ -1487,7 +1524,11 @@ mod tests {
                     "{s} {y}"
                 );
                 assert_eq!(l.zone(end, y), Zone::Drag, "{s} {y}");
-                assert_eq!(l.zone(end + 20.0 * s, y), Zone::Menu, "{s} {y}");
+                assert_eq!(
+                    l.zone(end + 20.0 * s, y),
+                    Zone::Symbol(Symbol::Menu),
+                    "{s} {y}"
+                );
             }
             // every point left of the end, on the targets' rows, is a symbol's: none is the strip
             let mut x = 4.0 * s;
