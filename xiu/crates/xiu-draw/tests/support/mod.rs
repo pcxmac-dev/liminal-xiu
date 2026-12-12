@@ -86,7 +86,6 @@ struct Tolerance {
     per_thousand: usize,
 }
 
-// Ceilings until measurements from the first lavapipe bless land.
 const LIMITS: [Tolerance; 3] = [
     Tolerance {
         class: "software",
@@ -105,6 +104,47 @@ const LIMITS: [Tolerance; 3] = [
     },
 ];
 
+// Half black over white lies exactly between two UNORM8 greys. On RTX 5090
+// Vulkan and GL the half-covered row (6/256) and the outer layer alone
+// (36/120) read 128 where lavapipe reads 127. Allow a higher count only
+// when *every* difference is that tie. All other checks still apply.
+fn half_grey_tie(limit: Tolerance, name: &str, actual: [u8; 4], expected: [u8; 4]) -> bool {
+    limit.class == "hardware"
+        && matches!(name, "nested-clips" | "nested-opacity")
+        && expected == [127, 127, 127, 255]
+        && actual == [128, 128, 128, 255]
+}
+
+#[test]
+fn only_the_hardware_half_grey_tie_gets_a_count_exception() {
+    let [software, hardware, oracle] = LIMITS;
+    let expected = [127, 127, 127, 255];
+    let rounded = [128, 128, 128, 255];
+    for name in ["nested-clips", "nested-opacity"] {
+        assert!(half_grey_tie(hardware, name, rounded, expected));
+        assert!(!half_grey_tie(software, name, rounded, expected));
+        assert!(!half_grey_tie(oracle, name, rounded, expected));
+        assert!(!half_grey_tie(
+            hardware,
+            name,
+            [129, 129, 129, 255],
+            expected
+        ));
+        assert!(!half_grey_tie(
+            hardware,
+            name,
+            [128, 127, 128, 255],
+            expected
+        ));
+    }
+    assert!(!half_grey_tie(
+        hardware,
+        "rounded-border",
+        rounded,
+        expected
+    ));
+}
+
 fn compare(
     gpu: &HeadlessDevice,
     name: &str,
@@ -120,6 +160,7 @@ fn compare(
     );
     assert_eq!(actual.pixels.len(), mask.len() * 4);
     let mut count = 0;
+    let mut only_ties = true;
     let mut maximum = 0;
     let mut interior = [0u8; 2];
     let mut diff = Vec::with_capacity(actual.pixels.len());
@@ -133,7 +174,10 @@ fn compare(
     {
         let d = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
         maximum = maximum.max(d);
-        count += usize::from(d > 0);
+        if d > 0 {
+            count += 1;
+            only_ties &= half_grey_tie(limit, name, *a, *b);
+        }
         if (allowed as usize) < interior.len() {
             interior[allowed as usize] = interior[allowed as usize].max(d);
         }
@@ -146,7 +190,7 @@ fn compare(
         gpu.adapter.backend, gpu.adapter.name, interior[0], interior[1]
     );
     if maximum > limit.channel
-        || count * 1000 > n * limit.per_thousand
+        || (!only_ties && count * 1000 > n * limit.per_thousand)
         || interior[0] != 0
         || interior[1] > 1
     {
