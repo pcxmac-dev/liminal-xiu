@@ -21,6 +21,7 @@ pub mod grid;
 pub mod line;
 pub mod mystify;
 pub mod overlay;
+pub mod redact;
 pub mod shell;
 pub mod stamp;
 pub mod state;
@@ -28,6 +29,7 @@ pub mod text;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod timed;
 pub mod title;
+pub mod wake;
 
 pub use backend::RenderBackend;
 pub use frame::{FrameOutcome, Retry};
