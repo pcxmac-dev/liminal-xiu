@@ -119,18 +119,17 @@ fn registered_pass_runs_after_the_panel_and_is_absent_by_default() {
 #[test]
 fn naga_validates_panel_and_matches_rust_uniform_offsets() {
     let module = naga::front::wgsl::parse_str(SHADER).unwrap();
-    valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+    let info = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
         .validate(&module)
         .unwrap();
-    for (name, stage) in [("vs", ShaderStage::Vertex), ("fs", ShaderStage::Fragment)] {
-        assert!(
-            module
-                .entry_points
-                .iter()
-                .any(|e| e.name == name && e.stage == stage)
-        );
-    }
-    let (_, uniform) = module
+    let entry = |name: &str, stage| {
+        module
+            .entry_points
+            .iter()
+            .position(|e| e.name == name && e.stage == stage)
+            .unwrap()
+    };
+    let (handle, uniform) = module
         .global_variables
         .iter()
         .find(|(_, var)| {
@@ -140,6 +139,10 @@ fn naga_validates_panel_and_matches_rust_uniform_offsets() {
         })
         .unwrap();
     assert_eq!(uniform.space, AddressSpace::Uniform);
+    let vertex = info.get_entry_point(entry("vs", ShaderStage::Vertex));
+    let fragment = info.get_entry_point(entry("fs", ShaderStage::Fragment));
+    assert!(vertex[handle].contains(valid::GlobalUse::READ));
+    assert!(fragment[handle].is_empty());
     let TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else {
         panic!("expected a uniform block");
     };
