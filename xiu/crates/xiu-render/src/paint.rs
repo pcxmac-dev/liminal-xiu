@@ -6,12 +6,12 @@
 //! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
 //! through Xiu's shared glyph cache.
 
-use crate::text::Text;
 use std::collections::HashMap;
 use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
 use xiu_core::shell::{LineKind, View};
 use xiu_core::text::cells;
+use xiu_draw::text::{Quad, Text};
 use xiu_glyphs::{CacheError, GlyphCache, GlyphKey, Placement};
 use xiu_scheme::{Gpu, Host, Registry, SEED, Theme};
 
@@ -319,11 +319,10 @@ impl Painter {
     ) -> Result<(), String> {
         self.drawn = lay_out(view, self.cell(), self.margins(), self.scale);
         self.placements.clear();
-        self.text.begin_prepare();
         let (cols, rows) = self.grid(size);
         self.glyphs.prepare_cells(cols.saturating_mul(rows));
         let strike = strike(self.glyphs.as_ref(), self.scale);
-        let mut bytes = Vec::new();
+        let mut quads = Vec::with_capacity(self.drawn.len());
         let mut full = 0;
         let mut skipped = 0;
         for q in &self.drawn {
@@ -352,9 +351,15 @@ impl Painter {
                     }
                 }
             }
-            self.text.instance(&mut bytes, q, size, placement);
+            let (r, g, b) = q.color;
+            let [r, g, b] = Theme::colour([r, g, b], self.format.is_srgb());
+            quads.push(Quad {
+                rect: [q.left, q.top, q.width, q.height],
+                tint: [r, g, b, 1.0],
+                placement,
+            });
         }
-        self.text.upload(device, queue, cache, &bytes);
+        self.text.upload_terminal(device, queue, cache, size, quads);
         if full > 0 && !self.warned_full {
             log::warn!("terminal atlas capacity exceeded, skipped {full} cells");
             self.warned_full = true;

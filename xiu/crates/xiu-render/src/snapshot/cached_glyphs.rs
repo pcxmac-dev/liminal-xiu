@@ -1,5 +1,6 @@
 use super::*;
 use wgpu::util::DeviceExt;
+use xiu_draw::headless_device;
 use xiu_glyphs::{disk::DiskStore, *};
 
 fn draw(
@@ -63,20 +64,7 @@ fn draw(
         contents: &coords,
         usage: wgpu::BufferUsages::VERTEX,
     });
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: 32,
-            height: 8,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    let target = snapshot_texture(device, FORMAT, 32, 8);
     let view = target.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());
     {
@@ -103,15 +91,13 @@ fn draw(
 
 #[test]
 fn cached_quads_survive_eviction_and_warm_start() {
-    let Some((backend, (adapter, device, queue))) = [RenderBackend::Vulkan, RenderBackend::Gl]
-        .into_iter()
-        .find_map(|backend| match device_for(backend) {
-            Ok(tuple) => Some((backend, tuple)),
-            Err(e) if e.starts_with("no adapter:") => None,
-            Err(e) => panic!("{backend}: {e}"),
-        })
+    let Some(HeadlessDevice {
+        backend,
+        adapter,
+        device,
+        queue,
+    }) = headless_device()
     else {
-        eprintln!("Skipping cached quad snapshot: no Vulkan or GL adapter");
         return;
     };
     let base = std::env::temp_dir().join(format!(
@@ -122,7 +108,6 @@ fn cached_quads_survive_eviction_and_warm_start() {
             .unwrap()
             .as_nanos()
     ));
-    let device = std::sync::Arc::new(device);
     let store = DiskStore::open(&base).unwrap();
     let mut cache = GlyphCache::new(&device, &queue, 5 * 16 * 16).unwrap();
     cache
@@ -224,16 +209,14 @@ fn cached_quads_survive_eviction_and_warm_start() {
     let colour = cold.get(&device, &next, &mut miss).unwrap();
     assert_eq!((colour.left, colour.top), (-2, 6));
     check(draw(backend, &device, &queue, &cold, [mask, colour]), 2);
-    let (_, other, _) = device_for(backend).unwrap();
+    let other = HeadlessDevice::for_backend(backend).unwrap();
     assert_eq!(
-        cold.get(&other, &terminal, &mut miss),
+        cold.get(&other.device, &terminal, &mut miss),
         Err(CacheError::WrongDevice)
     );
     eprintln!(
         "{backend} on {}: 2 glyphs read in {:?}, upload queued in {:?}",
-        adapter.get_info().name,
-        report.read_time,
-        report.upload_time
+        adapter.name, report.read_time, report.upload_time
     );
     drop(cold);
     measure_full_preload(&device, &queue, &base.join("bulk"), terminal);
@@ -300,7 +283,7 @@ fn measure_full_preload(
 #[test]
 fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
     use crate::glyphs::{GlyphSource, MissingBoxes, strike};
-    use std::{cell::Cell, rc::Rc, sync::Arc};
+    use std::{cell::Cell, rc::Rc};
     use xiu_core::{
         controls::Host,
         grid::CellSize,
@@ -344,18 +327,15 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
             "counting procedural prompt".into()
         }
     }
-    let Some((backend, (_, device, queue))) = [RenderBackend::Vulkan, RenderBackend::Gl]
-        .into_iter()
-        .find_map(|b| match device_for(b) {
-            Ok(gpu) => Some((b, gpu)),
-            Err(e) if e.starts_with("no adapter:") => None,
-            Err(e) => panic!("{b}: {e}"),
-        })
+    let Some(HeadlessDevice {
+        backend,
+        device,
+        queue,
+        ..
+    }) = headless_device()
     else {
-        eprintln!("Skipping prompt snapshot: no adapter");
         return;
     };
-    let device = Arc::new(device);
     let calls = Rc::new(Cell::new(0));
     let source = || {
         Box::new(Counted {
@@ -373,22 +353,7 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
             .as_nanos()
     ));
     let (w, h) = (224, 128);
-    let texture = |format| {
-        device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        })
-    };
+    let texture = |format| snapshot_texture(&device, format, w, h);
     let target = texture(FORMAT);
     let target_view = target.create_view(&Default::default());
     let view = View {

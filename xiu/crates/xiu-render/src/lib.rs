@@ -14,10 +14,11 @@
 //! runs the one chosen ([`paint`]).
 
 use std::fmt;
+use xiu_draw::device_descriptor;
+pub use xiu_draw::wgpu_backends;
 use xiu_glyphs::GlyphCache;
 #[cfg(not(target_arch = "wasm32"))]
 mod persistence;
-mod text;
 
 use xiu_core::RenderBackend;
 use xiu_core::controls::Chrome;
@@ -37,15 +38,6 @@ pub mod toggle;
 
 use paint::Painter;
 
-/// The wgpu backend set for one of Xiu's renderers: exactly one backend, never DX12 or Metal.
-pub fn wgpu_backends(backend: RenderBackend) -> wgpu::Backends {
-    match backend {
-        RenderBackend::Vulkan => wgpu::Backends::VULKAN,
-        RenderBackend::Gl | RenderBackend::WebGl => wgpu::Backends::GL,
-        RenderBackend::WebGpu => wgpu::Backends::BROWSER_WEBGPU,
-    }
-}
-
 /// Why no renderer could start: each one tried, and what failed.
 #[derive(Debug)]
 pub struct StartError {
@@ -64,17 +56,6 @@ impl fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
-
-/// The limits asked of a device: WebGL 2's, so the same device works everywhere, with the
-/// adapter's own largest texture (a big window needs more than WebGL 2's 2048).
-fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
-    wgpu::DeviceDescriptor {
-        label: Some("liminal-xiu"),
-        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter.limits()),
-        ..Default::default()
-    }
-}
 
 /// A running renderer: the surface on the window (or the page's canvas), the device and the
 /// painter that draws the shell on it.

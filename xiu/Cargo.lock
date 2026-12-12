@@ -3049,6 +3049,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-draw"
+version = "0.23.4"
+dependencies = [
+ "pollster",
+ "wgpu",
+ "xiu-core",
+ "xiu-glyphs",
+]
+
+[[package]]
 name = "xiu-glyphs"
 version = "0.23.4"
 dependencies = [
@@ -3099,6 +3109,7 @@ dependencies = [
  "web-sys",
  "wgpu",
  "xiu-core",
+ "xiu-draw",
  "xiu-glyphs",
  "xiu-scheme",
 ]

@@ -8,10 +8,11 @@ use xiu_core::RenderBackend;
 use xiu_core::controls::Chrome;
 use xiu_core::grid::fit_surface;
 use xiu_core::shell::View;
+use xiu_draw::HeadlessDevice;
 
+use crate::StartError;
 use crate::glyphs::GlyphSource;
 use crate::paint::{Painter, Schemes};
-use crate::{StartError, device_descriptor, wgpu_backends};
 
 /// The texture a snapshot is drawn on: 8-bit RGBA, not sRGB, as the window's surface is given
 /// where it can be (`pick_format`): the colours are written as they are given, sRGB values, as a
@@ -181,27 +182,31 @@ pub fn snapshot(
     let mut failures = Vec::new();
     let mut found = None;
     for &backend in order {
-        match device_for(backend) {
+        match HeadlessDevice::for_backend(backend) {
             Ok(got) => {
-                found = Some((backend, got));
+                found = Some(got);
                 break;
             }
             Err(why) => {
                 log::warn!("{backend} could not draw: {why}");
-                failures.push((backend, why));
+                failures.push((backend, why.to_string()));
             }
         }
     }
-    let Some((backend, (adapter, device, queue))) = found else {
+    let Some(HeadlessDevice {
+        backend,
+        adapter: info,
+        device,
+        queue,
+    }) = found
+    else {
         return Err(StartError { failures });
     };
-    let info = adapter.get_info();
     let (width, height) = fit_surface(size, device.limits().max_texture_dimension_2d);
     log::info!(
         "a snapshot of {width}x{height} at scale {scale} with {backend} on {}",
         info.name
     );
-    let device = std::sync::Arc::new(device);
     let mut cache = xiu_glyphs::GlyphCache::for_renderer(&device, &queue);
     if let Some(preload) = preload {
         preload.finish(&device, &mut cache, glyphs.as_mut());
@@ -215,20 +220,7 @@ pub fn snapshot(
     if let Some(name) = chosen() {
         painter.set_scheme(&device, &queue, &name);
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("liminal-xiu snapshot"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    let texture = snapshot_texture(&device, FORMAT, width, height);
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
     cache.begin_frame();
     painter.paint(
@@ -286,6 +278,28 @@ pub fn snapshot(
         backend,
         adapter: info.name,
         bench,
+    })
+}
+
+fn snapshot_texture(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("liminal-xiu snapshot"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
     })
 }
 
@@ -358,29 +372,6 @@ fn read_pixels(
     Ok(rgba)
 }
 
-/// An adapter and a device of one backend, without a surface.
-fn device_for(
-    backend: RenderBackend,
-) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu_backends(backend);
-    let instance = wgpu::Instance::new(desc);
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-        apply_limit_buckets: false,
-    }))
-    .map_err(|e| format!("no adapter: {e}"))?;
-    let info = adapter.get_info();
-    if !wgpu_backends(backend).contains(info.backend.into()) {
-        return Err(format!("the adapter is {:?}, not {backend}", info.backend));
-    }
-    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
-        .map_err(|e| format!("no device: {e}"))?;
-    Ok((adapter, device, queue))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,3 +416,5 @@ mod tests {
 
 #[cfg(test)]
 mod cached_glyphs;
+#[cfg(test)]
+mod mask_alpha;

@@ -5,6 +5,7 @@ members = [
     "crates/xiu-scheme",
     "crates/xiu-render",
     "crates/xiu-glyphs",
+    "crates/xiu-draw",
     "crates/xiu-app",
     # the ConPTY spike (0.23.0, O7·T10 design §19 step 0): the pseudo-terminals and their small console host
     "crates/xiu-pty",

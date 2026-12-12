@@ -19,7 +19,7 @@ override srgb_target: bool = false;
 @fragment fn fs(v: Vertex) -> @location(0) vec4f {
     if v.kind == 0u { return v.tint; }
     if v.kind == 1u {
-        return vec4f(v.tint.rgb, textureLoad(mask, vec2i(v.texel), 0).r);
+        return vec4f(v.tint.rgb, textureLoad(mask, vec2i(v.texel), 0).r * v.tint.a);
     }
     let c = textureLoad(colour, vec2i(v.texel), 0);
     if srgb_target {

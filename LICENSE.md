@@ -50,6 +50,12 @@ futures, js-sys (in the browser build, since 0.22.7) and web-sys (all MIT OR Apa
 compiled in). It implements this workspace's xiu-scheme (patched to the path crate here) and brings no third-party crate
 of its own beyond log and wgpu, already listed.
 
+| T32D1a package | Role | Licence |
+| --- | --- | --- |
+| xiu-draw | Xiu's shared quad pipeline and offscreen GPU device setup | 0BSD |
+
+The new workspace crate uses xiu-core, xiu-glyphs, wgpu and native pollster, all previously locked.
+
 Since 0.23.0 (the ConPTY spike, O7·T10 design §19 step 0) **xiu-pty** and **xiu-pty-host** name two crates directly that
 were already in the lock: **parking_lot** 0.12.5 (MIT OR Apache-2.0; the tab's lock let go fairly) and **windows-sys**
 0.61.2 (MIT OR Apache-2.0) with features of its own that only add bindings: `Win32_Storage_FileSystem`,
