@@ -9,6 +9,7 @@ repository.workspace = true
 
 # Native only: never built for the browser (design §3.1). The Unix half (rustix 1.1's pty) comes with 0.23.2.
 [dependencies]
+xiu-core.workspace = true
 log.workspace = true
 # the tab's lock, let go fairly between chunks (design §3.2, rule 2); in the lock already through wgpu and winit
 parking_lot = "0.12.5"

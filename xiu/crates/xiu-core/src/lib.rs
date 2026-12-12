@@ -15,6 +15,7 @@ pub mod backend;
 pub mod browser;
 pub mod cli;
 pub mod controls;
+mod deployment;
 pub mod frame;
 pub mod geometry;
 pub mod grid;
@@ -25,6 +26,7 @@ pub mod overlay;
 pub mod question;
 pub mod redact;
 pub mod scene; // R9a
+pub mod session_url;
 pub mod shell;
 pub mod stamp;
 pub mod state;
@@ -35,6 +37,7 @@ pub mod title;
 pub mod wake;
 
 pub use backend::RenderBackend;
+pub use deployment::Deployment;
 pub use frame::{FrameOutcome, Retry};
 pub use geometry::{Frame, Observed, PlaceTracker, Rect, RevealPlan, WindowPlace, WorkArea};
 pub use state::{PlaceStore, StateLocation};

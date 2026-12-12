@@ -8,5 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 # Built natively and for wasm32-unknown-unknown (design §3.1): nothing here may need a thread, a file or a clock. It
-# has no dependency at all: the times its deadlines read are the caller's.
+# takes its deadlines and the one-use signing key from the caller.
 [dependencies]
+hmac = "0.12.1"
+sha2 = "0.10.9"
