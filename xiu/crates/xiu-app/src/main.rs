@@ -376,7 +376,8 @@ let b = \"//\"; "
     fn the_native_window_receives_tab_wakes_and_releases_keys_on_focus_loss() {
         let w = flat(&code(WINDOW));
         let glue = flat(&code(include_str!("commands.rs")));
-        assert!(w.contains("commands::event(self, event_loop, event)"));
+        assert!(w.contains("UserEvent::EndSession => {"));
+        assert!(w.contains("other => commands::event(self, event_loop, other)"));
         assert!(glue.contains("UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => { if let Some(target) = xiu.tab_wake(tab)"));
         assert!(w.contains("WindowEvent::Focused(false) => { self.focus_lost();"));
         let wheel = w

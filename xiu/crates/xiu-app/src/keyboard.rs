@@ -19,10 +19,11 @@ const KEYSCAN: &str = "keyscan";
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn help_menu(platform: xiu_core::shell::Platform) -> xiu_core::menu::Menu {
-    xiu_core::menu::help(xiu_core::shell::commands(platform).into_iter().chain([
-        (KEYMAP, "inspect, test or choose a keyboard layout"),
-        (KEYSCAN, "inspect keyboard events and their encoded bytes"),
-    ]))
+    // The same lines, in the same order and format, as typed `help` (R6's registry, keyboard included).
+    let mut menu = xiu_core::menu::help(std::iter::empty());
+    menu.title_lines
+        .extend(xiu_core::shell::help_lines(platform));
+    menu
 }
 
 pub struct Stroke {
@@ -640,12 +641,14 @@ mod tests {
         use xiu_core::menu::{self, MenuKey};
         for platform in [Platform::Native, Platform::Browser] {
             let mut help = help_menu(platform);
-            let builtins = xiu_core::shell::commands(platform);
-            assert_eq!(help.title_lines.len(), builtins.len() + 3);
-            for (row, (name, description)) in help.title_lines[1..].iter().zip(builtins) {
-                assert_eq!(*row, format!("{name}  {description}"));
-            }
-            for (row, kw) in help.title_lines[11..].iter().zip([KEYMAP, KEYSCAN]) {
+            let typed = xiu_core::shell::help_lines(platform);
+            assert_eq!(help.title_lines[1..], typed[..]);
+            assert_eq!(
+                help.title_lines.len(),
+                xiu_core::shell::commands(platform).len() + 3
+            );
+            let tail = help.title_lines.len() - 2;
+            for (row, kw) in help.title_lines[tail..].iter().zip([KEYMAP, KEYSCAN]) {
                 assert_eq!(row.split_whitespace().next(), Some(kw));
                 assert!(Keyboard::default().term.keyboard_command(0, kw).is_some());
             }
@@ -662,9 +665,10 @@ mod tests {
                     |_| 1,
                 )
             };
-            assert!(layout(&help).title_text[1].starts_with("help "));
+            let first = |line: &str| line.split_whitespace().next().unwrap().to_owned();
+            assert_eq!(first(&layout(&help).title_text[1]), first(&typed[0]));
             menu::key(&mut help, MenuKey::Down);
-            assert!(layout(&help).title_text[1].starts_with("clear "));
+            assert_eq!(first(&layout(&help).title_text[1]), first(&typed[1]));
             menu::key(&mut help, MenuKey::End);
             assert!(layout(&help).title_text[1].starts_with(KEYSCAN));
         }
