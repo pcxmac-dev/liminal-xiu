@@ -33,6 +33,15 @@ fn asked() {
 }
 
 fn start(profile: &str, size: Cells) -> HostRun {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    xiu_core::Deployment::current()
+        .require_desktop()
+        .expect("C2 is desktop-only");
+    let vars = xiu_pty::env::unix_source()
+        .into_iter()
+        .map(|(key, value)| (OsString::from_vec(key), OsString::from_vec(value)));
     // One fresh signing key for this desktop helper only. The third inherited
     // pipe is private to the parent, independent of the framed stream.
     let mut key = [0; 32];
@@ -43,6 +52,8 @@ fn start(profile: &str, size: Cells) -> HostRun {
     let grant = xiu_stream::spawn::Grant::new(key, "").unwrap();
     let (reader, mut writer) = std::io::pipe().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_liminal-xiu-pty"))
+        .env_clear()
+        .envs(vars)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(reader)

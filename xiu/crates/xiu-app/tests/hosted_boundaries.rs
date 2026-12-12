@@ -74,4 +74,18 @@ fn both_profile_builders_gate_account_probes_and_use_allowlists() {
     ] {
         assert!(src.contains("env::child_vars("));
     }
+    // C2 is an ignored process test and the example for the future desktop parent.
+    let c2 = include_str!("../../xiu-pty-host/tests/c2_stream.rs");
+    assert!(c2.contains(".require_desktop()"));
+    assert!(c2.contains(".env_clear()") && c2.contains("env::unix_source()"));
+}
+
+#[test]
+fn the_private_grant_has_no_environment_or_command_line_fallback() {
+    let host = include_str!("../../xiu-pty-host/src/main.rs");
+    let parent = include_str!("../../xiu-pty-host/src/parent.rs");
+    assert!(host.contains("parent::inherited(deployment)"));
+    assert!(parent.contains("let pipe = private_pipe()?"));
+    assert!(parent.contains("read_grant(pipe)"));
+    assert!(!parent.contains("env::") && !parent.contains("env!("));
 }
