@@ -20,10 +20,10 @@ pub(super) struct Close {
     suspended_tab: Option<Box<SuspendedTab>>,
 }
 
-/// Only a new window question can cover a tab's previously authorized close.
-/// Cancel must resume its clock and, if already asked, its second question.
+/// A window question covers the tab's menu and any previously authorized close.
+/// The tab's paste bytes stay on the tab so end/failure can still discard them.
 struct SuspendedTab {
-    close: Close,
+    close: Option<Close>,
     menu: Option<Menu>,
 }
 
@@ -33,7 +33,11 @@ impl Close {
     }
 
     pub(super) fn in_progress(&self) -> bool {
-        self.in_progress || self.suspended_tab.is_some()
+        self.in_progress
+            || self
+                .suspended_tab
+                .as_ref()
+                .is_some_and(|s| s.close.is_some())
     }
 }
 
@@ -52,6 +56,26 @@ pub(super) enum Hangup {
 }
 
 impl Tab {
+    pub(super) fn window_question(&self) -> bool {
+        self.close
+            .as_ref()
+            .is_some_and(|c| c.suspended_tab.is_some())
+    }
+
+    /// The lifecycle and the clipboard can change while the window asks.
+    /// Update the covered tab menu without disturbing the window's question.
+    pub(super) fn set_tab_question(&mut self, menu: Option<Menu>) {
+        if let Some(s) = self.close.as_mut().and_then(|c| c.suspended_tab.as_mut()) {
+            if s.close.is_none() {
+                s.menu = menu;
+            }
+        } else if let Some(menu) = menu {
+            self.show_widget(menu);
+        } else {
+            self.clear_widget();
+        }
+    }
+
     /// A failed close becomes a tab notice even if the window question was
     /// answered over root. Request focus once, leaving normal switching intact.
     pub(crate) fn show_close_error(&mut self, text: String) {
@@ -107,28 +131,32 @@ impl Tab {
             }
         }
         let runs = self.runs();
-        let suspended_tab = self.close.take().filter(|c| c.in_progress).map(|close| {
-            Box::new(SuspendedTab {
-                close,
-                menu: self.widget.take(),
-            })
-        });
         self.begin_close(now, target, &runs, false);
-        if self.widget.is_some()
-            && let Some(c) = &mut self.close
-        {
-            c.suspended_tab = suspended_tab;
-        }
         CloseAction::Wait
     }
 
     fn begin_close(&mut self, now: u64, target: CloseTarget, runs: &Runs, keep_ended_tab: bool) {
-        self.discard_paste();
-        self.clear_widget();
         let prompt = self
             .state
             .with(|s| matches!(s.term.prompt_mark(), Some('A' | 'B')));
         let (closer, act) = Closer::ask(runs, prompt);
+        let suspended_tab = if target == CloseTarget::Window && matches!(act, Act::Ask(_)) {
+            let previous = self.close.take();
+            let menu = if previous.as_ref().is_none_or(|c| c.in_progress) {
+                self.widget.take()
+            } else {
+                // The window question replaces an unanswered tab-close request.
+                None
+            };
+            Some(Box::new(SuspendedTab {
+                close: previous.filter(|c| c.in_progress),
+                menu,
+            }))
+        } else {
+            self.discard_paste();
+            None
+        };
+        self.clear_widget();
         let idle_until = (act == Act::Hangup).then_some(now.saturating_add(5000));
         let kind = match runs {
             Runs::Idle => "idle",
@@ -147,7 +175,7 @@ impl Tab {
             question: kind,
             answer: "none",
             how: "graceful",
-            suspended_tab: None,
+            suspended_tab,
         });
         self.apply_close(act);
     }
@@ -189,9 +217,6 @@ impl Tab {
             return;
         };
         c.next = now.saturating_add(500);
-        if choice != Choice::Cancel {
-            c.suspended_tab = None;
-        }
         c.answer = match choice {
             Choice::Cancel => "cancel",
             Choice::InterruptAndClose => "interrupt",
@@ -203,6 +228,10 @@ impl Tab {
     }
 
     fn apply_close(&mut self, act: Act) {
+        if matches!(act, Act::Interrupt | Act::Hangup) {
+            self.discard_paste();
+            self.close.as_mut().unwrap().suspended_tab = None;
+        }
         let c = self.close.as_mut().expect("act belongs to this close");
         self.chrome_dirty = true;
         match act {
@@ -247,7 +276,7 @@ impl Tab {
                     c.answer
                 );
                 let resume = c.suspended_tab.take();
-                self.close = resume.map(|previous| {
+                self.close = resume.and_then(|previous| {
                     if let Some(menu) = previous.menu {
                         self.show_widget(menu);
                     }

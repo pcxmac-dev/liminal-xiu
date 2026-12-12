@@ -289,7 +289,7 @@ impl Tab {
     pub(super) fn discard_paste(&mut self) -> usize {
         let mut count = 0;
         if let Some(text) = self.io.held_paste.take() {
-            self.clear_widget();
+            self.set_tab_question(None);
             count += text.len();
         }
         if let Some(waiting) = self.io.pending_paste.take() {
@@ -412,10 +412,11 @@ impl Tab {
         changed |= self.io.stopped.take_if(|(_, due)| now >= *due).is_some();
         if !self.accepts_input() {
             changed |= self.discard_paste() != 0;
-        } else if let Some(mut waiting) = self
-            .io
-            .pending_paste
-            .take_if(|p| output_wake || now >= p.retry_at)
+        } else if !self.window_question()
+            && let Some(mut waiting) = self
+                .io
+                .pending_paste
+                .take_if(|p| output_wake || now >= p.retry_at)
         {
             let modes = self.state.with(|s| s.term.input_modes());
             if !waiting.approved && paste_asks(&waiting.text, &modes, false) {
@@ -437,7 +438,11 @@ impl Tab {
         [
             self.io.resize.due,
             self.io.hold.due,
-            self.io.pending_paste.as_ref().map(|p| p.retry_at),
+            self.io
+                .pending_paste
+                .as_ref()
+                .filter(|_| !self.window_question())
+                .map(|p| p.retry_at),
             self.io.bell.until,
             self.io.stopped.as_ref().map(|(_, due)| *due),
             self.close.as_ref().map(|c| c.deadline()),

@@ -264,8 +264,8 @@ impl Tab {
             Do::ClosePty => self.hangup_result(closing::Hangup::AfterExit, self.session.close()),
             Do::AskLeftBehind(names) => {
                 self.poll_left_at = Some(now.saturating_add(500));
-                if self.close.is_none() {
-                    self.show_widget(question::left_behind(&names));
+                if self.close.is_none() || self.window_question() {
+                    self.set_tab_question(Some(question::left_behind(&names)));
                 }
             }
             Do::Ended(how) => {
@@ -305,7 +305,7 @@ impl Tab {
         let left = running::besides_shell(self.session.running().as_deref(), self.session.pid());
         if left.is_some_and(|names| names.is_empty()) {
             self.poll_left_at = None;
-            self.clear_widget();
+            self.set_tab_question(None);
             self.act(Do::ClosePty, now);
             return true;
         }

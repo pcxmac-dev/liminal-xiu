@@ -728,6 +728,96 @@ fn an_unscheduled_close_leaves_a_retryable_notice_in_the_tabs_chrome() {
 }
 
 #[test]
+fn window_cancel_restores_the_unanswered_paste_without_sending_it() {
+    let mut h = Harness::new(Kind::Linux);
+    busy(&h);
+    h.tab.paste(0, "first\nsecond");
+    h.tab.widget.as_mut().unwrap().focus = 0;
+    let before = h.tab.widget.clone();
+    h.tab.request_close(1, CloseTarget::Window);
+    assert_eq!(h.tab.close_target(), Some(CloseTarget::Window));
+    h.tab.answer_widget(2, Action::Paste);
+    h.tab.paste(3, "replacement\nignored");
+    assert!(h.writes.try_recv().is_err());
+    h.tab.answer_widget(4, Action::Cancel);
+    assert_eq!(h.tab.widget, before);
+    assert!(h.writes.try_recv().is_err());
+    h.tab.answer_widget(5, Action::Paste);
+    assert_eq!(recv(&h.writes), b"first\rsecond");
+
+    h.tab.paste(6, "another\npaste");
+    h.tab.request_close(7, CloseTarget::Window);
+    h.tab.answer_widget(8, Action::InterruptAndClose);
+    assert!(h.tab.io.held_paste.is_none());
+    assert_eq!(recv(&h.writes), [3]);
+}
+
+#[test]
+fn window_cancel_resumes_a_waiting_paste_after_room_returns() {
+    let (mut h, writes, release) = gated();
+    busy(&h);
+    h.tab.ime_commit("gate");
+    recv(&writes);
+    h.tab.paste(0, &"a".repeat(PASTE_MAX));
+    h.tab.paste(1, "wait");
+    assert!(h.tab.io.pending_paste.is_some());
+    h.tab.request_close(2, CloseTarget::Window);
+    assert_eq!(h.tab.io_deadline(), Some(502));
+    release.send(()).unwrap();
+    let mut sent = 0;
+    while sent < PASTE_MAX {
+        sent += recv(&writes).len();
+    }
+    h.tab.poll_io(52, true);
+    assert!(h.tab.io.pending_paste.is_some() && writes.try_recv().is_err());
+    h.tab.answer_widget(53, Action::Cancel);
+    h.tab.poll_io(53, false);
+    assert_eq!(recv(&writes), b"wait");
+    assert!(h.tab.io.pending_paste.is_none());
+}
+
+#[test]
+fn window_cancel_restores_left_behind_but_never_a_stale_paste_or_job() {
+    for exited_under_window in [false, true] {
+        let mut h = Harness::new(Kind::Conpty);
+        busy(&h);
+        h.tab.paste(0, "stale\npaste");
+        if exited_under_window {
+            h.tab.request_close(1, CloseTarget::Window);
+        }
+        h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+        recv(&h.wakes);
+        let update = h.tab.take_wake(2);
+        assert!(!update.close_ack);
+        if !exited_under_window {
+            h.tab.request_close(3, CloseTarget::Window);
+        }
+        assert!(
+            h.tab
+                .widget
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.action == Action::CloseNow)
+        );
+        h.tab.answer_widget(4, Action::Cancel);
+        let menu = h.tab.widget.as_ref().unwrap();
+        assert!(menu.title_lines[0].contains("editor"));
+        assert_eq!(menu.items[menu.focus].action, Action::KeepTab);
+        assert!(h.tab.io.held_paste.is_none());
+        h.tab.answer_widget(5, Action::Paste);
+        assert!(h.writes.try_recv().is_err());
+        h.tab.request_close(6, CloseTarget::Window);
+        *h.running.lock().unwrap() = Some(Vec::new());
+        assert!(h.tab.poll_left_behind(502));
+        h.tab.answer_widget(503, Action::Cancel);
+        assert!(h.tab.widget.is_none());
+        recv(&h.closed);
+    }
+}
+
+#[test]
 fn cancelling_the_window_question_preserves_an_already_authorized_tab_close() {
     for opaque in [true, false] {
         let (mut h, writes, release) = gated();
