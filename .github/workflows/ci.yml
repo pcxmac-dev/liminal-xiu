@@ -85,7 +85,7 @@ jobs:
         # Cargo lays test executables out per crate (target/debug/build/<crate>/<hash>/out), not in
         # target/debug/deps: record each one's folder, so the drivers go beside every test executable.
         run: |
-          $exes = cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked --no-run --message-format=json |
+          $exes = cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --features xiu-render/page --locked --no-run --message-format=json |
             ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable } | ForEach-Object { $_.executable }
           if ($LASTEXITCODE -ne 0) { throw "test build failed" }
           $dirs = @($exes | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
@@ -133,7 +133,7 @@ jobs:
             foreach ($dir in $dirs) { Copy-Item -LiteralPath $loader[0].FullName -Destination $dir }
             Write-Host "Installed app-local Vulkan loader $version"
           }
-      - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked -- --nocapture
+      - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --features xiu-render/page --locked -- --nocapture
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
           LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
@@ -174,6 +174,8 @@ jobs:
       - run: cargo clippy -p xiu-core -p xiu-scheme -p xiu-glyphs -p xiu-draw -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       - run: cargo clippy -p xiu-draw --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
+        working-directory: xiu
+      - run: cargo clippy -p xiu-render --features page --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       # the emulator (0.23.1) and the stream (0.23.2) build for wasm32 too (design §3.1 and §16.1), though the page does
       # not use them yet

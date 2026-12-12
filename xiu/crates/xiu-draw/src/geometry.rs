@@ -7,9 +7,18 @@ use std::collections::HashMap;
 pub(crate) struct Affine(pub [f32; 6]);
 
 impl Affine {
-    pub fn root(scale: f32, origin: [f32; 2]) -> Self {
-        Self([scale, 0., 0., scale, -origin[0] * scale, -origin[1] * scale])
+    pub fn root(scale: f32, origin: [f32; 2], offset: [u32; 2]) -> Self {
+        Self([
+            scale,
+            0.,
+            0.,
+            scale,
+            offset[0] as f32 - origin[0] * scale,
+            offset[1] as f32 - origin[1] * scale,
+        ])
     }
+
+    pub const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
 
     pub fn then(self, matrix: [f32; 6]) -> Self {
         let [a, b, c, d, e, f] = self.0;
@@ -42,6 +51,10 @@ pub(crate) struct Bounds {
 impl Bounds {
     pub fn full([w, h]: [u32; 2]) -> Self {
         Self { x: 0, y: 0, w, h }
+    }
+
+    pub fn rect(self) -> Rect {
+        Rect::new(self.x as f32, self.y as f32, self.w as f32, self.h as f32)
     }
 
     fn edges(x: u32, y: u32, right: u32, bottom: u32) -> Self {
@@ -110,6 +123,7 @@ enum Mode {
     Sides,
     Image,
     Clip,
+    Underlay,
 }
 
 #[derive(Clone)]
@@ -157,6 +171,13 @@ fn corners(rect: Rect, radii: Radii) -> [Size; 4] {
 }
 
 impl Shape {
+    pub fn underlay(viewport: Bounds, color: Color) -> Self {
+        Self {
+            mode: Mode::Underlay,
+            ..Self::rect(Affine::IDENTITY, viewport.rect(), color, None)
+        }
+    }
+
     pub fn rect(transform: Affine, rect: Rect, color: Color, radii: Option<Radii>) -> Self {
         let radii = radii.unwrap_or_default();
         Self {
@@ -237,15 +258,9 @@ impl Shape {
     }
 
     pub fn composite(bounds: Bounds, opacity: f32) -> Self {
-        let rect = Rect::new(
-            bounds.x as f32,
-            bounds.y as f32,
-            bounds.w as f32,
-            bounds.h as f32,
-        );
         Self {
             opacity,
-            ..Self::image(Affine::root(1., [0.; 2]), rect, ImageRendering::Pixelated)
+            ..Self::image(Affine::IDENTITY, bounds.rect(), ImageRendering::Pixelated)
         }
     }
 
@@ -384,6 +399,7 @@ impl Paint<'_> {
 
 pub(crate) struct Geometry {
     pipeline: wgpu::RenderPipeline,
+    underlay: Option<wgpu::RenderPipeline>,
     uniform_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     dummy: wgpu::TextureView,
@@ -434,34 +450,39 @@ impl Geometry {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("geometry.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Page shapes, images and coverage masks"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            multisample: Default::default(),
-            depth_stencil: None,
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline_with = |blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Page shapes, images and coverage masks"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                multisample: Default::default(),
+                depth_stencil: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = pipeline_with(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        // The underlay replaces even translucent pixels. A coverage mask never has one.
+        let underlay = (format != wgpu::TextureFormat::R8Unorm).then(|| pipeline_with(None));
         let dummy = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("Unused page texture"),
@@ -489,6 +510,7 @@ impl Geometry {
         });
         Self {
             pipeline,
+            underlay,
             uniform_layout,
             texture_layout,
             dummy,
@@ -557,7 +579,13 @@ impl Geometry {
                 })
             });
         queue.write_buffer(buffer, commands.offset as u64, &paint.uniform());
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if paint.shape.mode == Mode::Underlay {
+            self.underlay
+                .as_ref()
+                .expect("underlay on colour attachment")
+        } else {
+            &self.pipeline
+        });
         pass.set_bind_group(0, &*uniform, &[commands.offset as u32]);
         pass.set_bind_group(1, &*textures, &[]);
         let count = if paint.shape.mode == Mode::Sides {

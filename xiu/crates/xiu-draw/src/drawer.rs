@@ -40,15 +40,29 @@ impl ImageSource for () {
 }
 
 /// A window onto the document. The caller owns the frame, the encoder and the submission.
-/// Supply an exact-size, single-sampled Rgba8Unorm or Bgra8Unorm attachment. None loads
-/// its existing contents. Some clears it to the given underlay before painting the page.
+/// Supply an exact-size, single-sampled Rgba8Unorm or Bgra8Unorm attachment.
 pub struct Target<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
     pub size: [u32; 2],
+    /// Left, top, width and height in attachment pixels. None uses the full attachment.
+    pub rect: Option<[u32; 4]>,
+    /// Document coordinates in CSS pixels that map to the viewport's top-left corner.
     pub origin: [f32; 2],
+    /// Replace the viewport's previous contents with this colour before painting.
     pub underlay: Option<Color>,
+}
+
+impl Target<'_> {
+    fn viewport(&self) -> Result<Bounds, DrawError> {
+        let [width, height] = self.size;
+        let [x, y, w, h] = self.rect.unwrap_or([0, 0, width, height]);
+        if w == 0 || h == 0 || w > width.saturating_sub(x) || h > height.saturating_sub(y) {
+            return Err(DrawError::InvalidTarget);
+        }
+        Ok(Bounds { x, y, w, h })
+    }
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -171,18 +185,26 @@ impl Drawer {
         {
             return Err(DrawError::InvalidTarget);
         }
+        let viewport = target.viewport()?;
         let atlas = cache.view(&self.device, Kind::Mask)?;
         if self.atlas.as_ref() != Some(atlas) {
             self.atlas = Some(atlas.clone());
             self.text.clear();
         }
-        let viewport = Bounds::full(target.size);
-        let root = crate::geometry::Affine::root(scale, target.origin);
+        let root = crate::geometry::Affine::root(scale, target.origin, [viewport.x, viewport.y]);
         let pinned = frame::pin(&self.device, cache, list, rasterizer, root, scale)?;
         let mut frame = frame::Frame::prepare(
-            self, list, cache, rasterizer, images, viewport, root, pinned,
+            self,
+            list,
+            cache,
+            rasterizer,
+            images,
+            viewport,
+            target.rect.and(target.underlay),
+            root,
+            pinned,
         )?;
-        self.encode(&mut frame, cache, target);
+        self.encode(&mut frame, cache, target, viewport);
         Ok(frame.report)
     }
 

@@ -23,6 +23,8 @@ mod notice;
 #[cfg(not(target_arch = "wasm32"))]
 mod os;
 #[cfg(not(target_arch = "wasm32"))]
+mod page;
+#[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
 #[cfg(not(target_arch = "wasm32"))]
 mod window;
@@ -61,9 +63,21 @@ fn main() {
             init_log("warn,wgpu_hal::vulkan::instance=error,xiu_core::timed=info");
             snapshot::run(&args)
         }
-        Ok(Command::Window { animation }) => {
+        Ok(Command::Window { animation, page }) => {
             init_log("info");
-            window::run(animation)
+            match page.as_deref().map(page::load).transpose() {
+                Ok(source) => {
+                    if let Some(source) = source {
+                        xiu_render::page::open_at_start(source);
+                    }
+                    window::run(animation)
+                }
+                Err(why) => {
+                    console::attach_to_terminal();
+                    console::complain(&format!("liminal-xiu: {why}"));
+                    1
+                }
+            }
         }
         Err(why) => {
             console::complain(&format!("liminal-xiu: {why}"));

@@ -4,7 +4,7 @@ use crate::{
     page_text::{self, GlyphStats, PinnedRun},
     text::Quad,
 };
-use lhtml_display_list::{DisplayItem, Rect};
+use lhtml_display_list::DisplayItem;
 use std::collections::VecDeque;
 
 pub(super) fn pin(
@@ -140,6 +140,7 @@ impl Frame {
         rasterizer: &mut dyn PageRasterizer,
         source: &mut dyn ImageSource,
         viewport: Bounds,
+        underlay: Option<Color>,
         root: Affine,
         mut pinned: VecDeque<PinnedRun>,
     ) -> Result<Self, DrawError> {
@@ -159,9 +160,14 @@ impl Frame {
         let mut contexts = Vec::new();
         let mut image_bytes = 0;
         let mut glyph_stats = GlyphStats::default();
+        if let Some(color) = underlay {
+            let shape = Shape::underlay(viewport, color);
+            frame
+                .ops
+                .push(Op::Paint(clips[0], Primitive::Shape(Box::new(shape), None)));
+        }
         if list.background.a > 0 {
-            let rect = Rect::new(0., 0., viewport.w as f32, viewport.h as f32);
-            let shape = Shape::rect(Affine::root(1., [0.; 2]), rect, list.background, None);
+            let shape = Shape::rect(Affine::IDENTITY, viewport.rect(), list.background, None);
             frame
                 .ops
                 .push(Op::Paint(clips[0], Primitive::Shape(Box::new(shape), None)));

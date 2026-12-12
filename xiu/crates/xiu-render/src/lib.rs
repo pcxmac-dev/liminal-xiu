@@ -31,6 +31,8 @@ pub mod backdrop;
 pub mod canvas;
 pub mod fonts;
 pub mod glyphs;
+#[cfg(feature = "page")]
+pub mod page;
 pub mod paint;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
@@ -68,6 +70,8 @@ pub struct Renderer {
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
     painter: Painter,
+    #[cfg(feature = "page")]
+    page: Option<page::Page>,
 }
 
 /// What one renderer attempt gave before its painter is made.
@@ -321,6 +325,8 @@ impl Renderer {
         preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
         let painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
         Renderer {
+            #[cfg(feature = "page")]
+            page: page::take_at_start().map(|source| page::Page::new(source, 0., &device, &queue)),
             glyph_cache,
             surface,
             device,
@@ -431,6 +437,20 @@ impl Renderer {
             animation,
             chrome,
         );
+        #[cfg(feature = "page")]
+        if let Some(page) = &mut self.page {
+            page.draw(
+                &self.device,
+                &self.queue,
+                &mut self.glyph_cache,
+                &target,
+                self.config.format,
+                size,
+                self.painter.margins().top,
+                self.painter.scale() as f32,
+                chrome.overlay,
+            );
+        }
         self.queue.present(frame);
     }
 }

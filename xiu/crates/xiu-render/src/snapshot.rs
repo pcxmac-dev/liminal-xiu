@@ -59,6 +59,8 @@ pub struct BenchReport {
     /// Of that, the time spent on the CPU drawing it (asking the view, laying out, preparing,
     /// recording, submitting), on average: what preparing the text costs shows here.
     pub paint_ms: f64,
+    /// CPU time per frame spent laying out, recording and submitting the page, if drawn.
+    pub page_ms: Option<f64>,
     /// How many frames prepared the text (the others drew the text prepared before).
     pub prepared: usize,
 }
@@ -105,6 +107,7 @@ impl BenchReport {
             p99_ms: at(0.99),
             max_ms: at(1.0),
             paint_ms,
+            page_ms: None,
             prepared,
         }
     }
@@ -123,7 +126,7 @@ impl BenchReport {
             Some(p) => format!("{p:.1}% of one core (counted in the OS's steps)"),
             None => "CPU time not known here".into(),
         };
-        format!(
+        let mut line = format!(
             "{} frames in {:.1} s: {cpu}; a frame {:.3} ms on the CPU, {:.2} ms in all on \
              average, {:.2} ms at the 99th percentile, {:.2} ms at most; the text prepared in {} \
              of them",
@@ -134,7 +137,13 @@ impl BenchReport {
             self.p99_ms,
             self.max_ms,
             self.prepared
-        )
+        );
+        if let Some(ms) = self.page_ms {
+            line.push_str(&format!(
+                ", including {ms:.3} ms per frame on the CPU for the page"
+            ));
+        }
+        line
     }
 }
 
@@ -174,6 +183,7 @@ pub fn snapshot(
     mut glyphs: Box<dyn GlyphSource>,
     view_for: impl FnOnce(RenderBackend, &str, (usize, usize)) -> (View, bool, Chrome),
     bench: Option<(Bench, impl FnMut(usize, (usize, usize)) -> View)>,
+    #[cfg(feature = "page")] page: Option<(Box<dyn crate::page::PageSource>, f32)>,
 ) -> Result<Picture, StartError> {
     let preload = crate::persistence::Preload::snapshot(
         crate::glyphs::strike(glyphs.as_ref(), scale),
@@ -222,6 +232,29 @@ pub fn snapshot(
     }
     let texture = snapshot_texture(&device, FORMAT, width, height);
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    #[cfg(feature = "page")]
+    let (mut page, top, page_scale) = (
+        page.map(|(source, y)| crate::page::Page::new(source, y, &device, &queue)),
+        painter.margins().top,
+        painter.scale() as f32,
+    );
+    #[cfg(feature = "page")]
+    let mut draw_page = |cache: &mut xiu_glyphs::GlyphCache| {
+        let page = page.as_mut()?;
+        let start = Instant::now();
+        page.draw(
+            &device,
+            &queue,
+            cache,
+            &target,
+            FORMAT,
+            (width, height),
+            top,
+            page_scale,
+            chrome.overlay,
+        )?;
+        Some(start.elapsed())
+    };
     cache.begin_frame();
     painter.paint(
         &device,
@@ -233,10 +266,14 @@ pub fn snapshot(
         animation,
         chrome,
     );
+    #[cfg(feature = "page")]
+    draw_page(&mut cache);
 
     let rgba = read_pixels(&device, &queue, &texture, width, height, backend)?;
     let bench = bench.map(|(b, mut next_view)| {
         let (mut frame_times, mut paint_times, mut prepared) = (Vec::new(), Vec::new(), 0);
+        #[cfg(feature = "page")]
+        let mut page_time = None;
         let grid = painter.grid((width, height));
         let gap = Duration::from_secs_f64(1.0 / b.hz.max(1.0));
         let (start, cpu_start) = (Instant::now(), (b.cpu)());
@@ -261,6 +298,10 @@ pub fn snapshot(
             ) {
                 prepared += 1;
             }
+            #[cfg(feature = "page")]
+            if let Some(elapsed) = draw_page(&mut cache) {
+                *page_time.get_or_insert(Duration::ZERO) += elapsed;
+            }
             paint_times.push(began.elapsed());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             frame_times.push(began.elapsed());
@@ -269,7 +310,13 @@ pub fn snapshot(
         let cpu = (b.cpu)()
             .zip(cpu_start)
             .map(|(end, begin)| end.saturating_sub(begin));
-        BenchReport::new(&frame_times, &paint_times, prepared, wall, cpu)
+        #[allow(unused_mut)]
+        let mut report = BenchReport::new(&frame_times, &paint_times, prepared, wall, cpu);
+        #[cfg(feature = "page")]
+        {
+            report.page_ms = page_time.map(|t| t.as_secs_f64() * 1000. / report.frames as f64);
+        }
+        report
     });
     Ok(Picture {
         width,
@@ -418,3 +465,5 @@ mod tests {
 mod cached_glyphs;
 #[cfg(test)]
 mod mask_alpha;
+#[cfg(all(test, feature = "page"))]
+mod page;

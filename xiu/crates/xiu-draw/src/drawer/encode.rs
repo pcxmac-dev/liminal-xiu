@@ -85,30 +85,26 @@ impl Masks {
     }
 }
 
-fn clear_color(c: Color) -> wgpu::Color {
-    let a = f64::from(c.a) / 255.;
-    wgpu::Color {
-        r: f64::from(c.r) / 255. * a,
-        g: f64::from(c.g) / 255. * a,
-        b: f64::from(c.b) / 255. * a,
-        a,
-    }
-}
-
 impl Drawer {
-    pub(super) fn encode(&mut self, frame: &mut Frame, cache: &GlyphCache, target: Target<'_>) {
+    pub(super) fn encode(
+        &mut self,
+        frame: &mut Frame,
+        cache: &GlyphCache,
+        target: Target<'_>,
+        viewport: Bounds,
+    ) {
         let Target {
             encoder,
             view,
             size,
             format,
+            rect,
             underlay,
             ..
         } = target;
-        let viewport = Bounds::full(size);
         let mut stack = vec![Attachment {
             view,
-            bounds: viewport,
+            bounds: Bounds::full(size),
             format,
         }];
         self.geometry(format);
@@ -122,12 +118,17 @@ impl Drawer {
             .collect();
         let mut commands = Commands::default();
         let mut masks = None;
-        if let Some(underlay) = underlay {
-            drop(pass(
-                encoder,
-                view,
-                wgpu::LoadOp::Clear(clear_color(underlay)),
-            ));
+        // A full attachment still uses the original clear, which needs no draw data.
+        // A sub-rectangle's replacement quad is in the bounded command stream.
+        if let (None, Some(color)) = (rect, underlay) {
+            let a = f64::from(color.a) / 255.;
+            let clear = wgpu::Color {
+                r: f64::from(color.r) / 255. * a,
+                g: f64::from(color.g) / 255. * a,
+                b: f64::from(color.b) / 255. * a,
+                a,
+            };
+            drop(pass(encoder, view, wgpu::LoadOp::Clear(clear)));
         }
         let mut i = 0;
         while i < frame.ops.len() {
@@ -161,6 +162,12 @@ impl Drawer {
                     let layer = stack.pop().unwrap();
                     let target = stack.last().unwrap();
                     let mut pass = pass(encoder, target.view, wgpu::LoadOp::Load);
+                    pass.set_scissor_rect(
+                        bounds.x - target.bounds.x,
+                        bounds.y - target.bounds.y,
+                        bounds.w,
+                        bounds.h,
+                    );
                     self.geometry[&target.format].draw(
                         &self.device,
                         &self.queue,
@@ -183,7 +190,9 @@ impl Drawer {
                         let masks = masks.get_or_insert_with(|| {
                             self.geometry(MASK_FORMAT);
                             Masks {
-                                views: [(); 2].map(|()| surface(&self.device, size, MASK_FORMAT)),
+                                views: [(); 2].map(|()| {
+                                    surface(&self.device, [viewport.w, viewport.h], MASK_FORMAT)
+                                }),
                                 cached: MaskCache::default(),
                                 last: 0,
                                 bounds: viewport,

@@ -129,9 +129,10 @@ fn rounded_rect_scales_unequal_ellipses_and_antialiases() {
     });
 }
 
-// D2 replaces this guard when the window joins the page pass. D1b must remain offscreen.
+// The offscreen tests exercise the real pair of passes. Check their ordering at the
+// surface entry point as well, without opening a window in a test.
 #[test]
-fn window_frame_still_paints_only_the_terminal_before_presenting() {
+fn window_frame_draws_the_page_after_the_terminal_and_before_presenting() {
     let src = include_str!("../../xiu-render/src/lib.rs");
     let draw = src
         .split_once("    fn draw(")
@@ -140,20 +141,16 @@ fn window_frame_still_paints_only_the_terminal_before_presenting() {
         .split_once("\n    }")
         .unwrap()
         .0;
-    let calls: Vec<_> = draw
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("self."))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            "self.glyph_cache.begin_frame();",
-            "self.painter.paint(",
-            "self.queue.present(frame);"
-        ]
-    );
-    assert!(!draw.contains("Drawer") && !draw.contains("encoder"));
+    assert_eq!(draw.matches("begin_frame(").count(), 1);
+    let mut rest = draw;
+    for call in [
+        "self.glyph_cache.begin_frame(",
+        "self.painter.paint(",
+        "page.draw(",
+        "self.queue.present(",
+    ] {
+        rest = rest.split_once(call).expect(call).1;
+    }
 }
 
 #[test]
@@ -480,6 +477,7 @@ fn every_item_uses_a_viewport_and_reports_unavailable_resources() {
                 view: &view,
                 format,
                 size: [800, 600],
+                rect: None,
                 origin: [0., 0.],
                 underlay: Some(Color::WHITE),
             },

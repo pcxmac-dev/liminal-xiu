@@ -18,9 +18,10 @@ pub const SNAPSHOT_MAX_TIME: f64 = 86_400.0;
 /// What the command line asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    /// Open the window (no argument, or `--no-animation`).
+    /// Open the window, optionally showing a local page.
     Window {
         animation: bool,
+        page: Option<PathBuf>,
     },
     Version,
     Help,
@@ -31,6 +32,9 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub path: PathBuf,
+    pub page: Option<PathBuf>,
+    /// The requested page scroll in CSS pixels. The renderer clamps it after layout.
+    pub scroll: f32,
     pub size: (u32, u32),
     pub scale: f64,
     pub typed: Vec<String>,
@@ -95,11 +99,15 @@ pub fn help_text(version: &str) -> String {
 Usage:
   liminal-xiu                open the window
   liminal-xiu --no-animation open it without the scheme moving behind the text
+  liminal-xiu [--no-animation] --page FILE.html
+                             open a local HTML page below the four symbols. Showing the shell's
+                             text hides the page. Hide the text again to return to the page.
   liminal-xiu --version      print the version and end
   liminal-xiu --help         print this and end
   liminal-xiu --snapshot FILE.png [--size WxH] [--scale S] [--time T] [--no-animation]
                             [--overlay] [--type TEXT]... [--as-browser [--no-full-screen]]
                             [--maximised] [--hover circle|triangle|square|x]
+                            [--page FILE.html [--scroll Y]]
                              draw the shell off-screen, without a window, with the same renderer,
                              and write it to FILE.png ({w}x{h} at scale 1 unless said): as Xiu
                              starts, its text hidden (the grey circle), unless --overlay shows it
@@ -110,7 +118,8 @@ Usage:
                              and --no-full-screen the square too, as where a page may not go full
                              screen; --maximised draws the window maximised (in a browser full
                              screen), the square as its restore mark; --hover the mouse over a
-                             symbol
+                             symbol. With --page, Y scrolls down in CSS pixels (default 0).
+                             Pages use local files from the page's folder and run no scripts.
   ... --bench SECONDS        then draw frames off-screen for SECONDS at 60 a second, as the window
                              does while the animation runs (the shell's view asked each frame, a
                              character typed six times a second: drawn with --overlay), and print
@@ -146,20 +155,21 @@ where
     S: Into<String>,
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
-    let Some(first) = args.first() else {
-        return Ok(Command::Window { animation: true });
-    };
-    match first.as_str() {
-        "--no-animation" if args.len() == 1 => Ok(Command::Window { animation: false }),
+    match args.first().map(String::as_str).unwrap_or("") {
         "--version" | "-V" if args.len() == 1 => Ok(Command::Version),
         "--help" | "-h" if args.len() == 1 => Ok(Command::Help),
-        "--version" | "-V" | "--help" | "-h" => Err(format!("{first} takes no other argument")),
-        _ => parse_snapshot(&args).map(Command::Snapshot),
+        first @ ("--version" | "-V" | "--help" | "-h") => {
+            Err(format!("{first} takes no other argument"))
+        }
+        _ => parse_display(&args),
     }
 }
 
-fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
+fn parse_display(args: &[String]) -> Result<Command, String> {
     let mut path = None;
+    let mut page = None;
+    let mut scroll = None;
+    let mut snapshot_only = false;
     let mut size = SNAPSHOT_SIZE;
     let mut scale = 1.0;
     let mut typed = Vec::new();
@@ -171,6 +181,7 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
+        snapshot_only |= !matches!(flag, "--page" | "--no-animation");
         // the flags that take no value
         let mut alone = true;
         match flag {
@@ -192,6 +203,28 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         };
         match flag {
             "--snapshot" => path = Some(PathBuf::from(value()?)),
+            "--page" => {
+                let file = value()?;
+                if file.is_empty() || file.starts_with("--") {
+                    return Err("--page needs a file name".into());
+                }
+                if page.replace(PathBuf::from(file)).is_some() {
+                    return Err("--page may be given only once".into());
+                }
+            }
+            "--scroll" => {
+                let y = value()?;
+                scroll = Some(
+                    y.parse::<f32>()
+                        .ok()
+                        .filter(|y| y.is_finite() && *y >= 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "--scroll {y:?} needs a finite, nonnegative distance in CSS pixels"
+                            )
+                        })?,
+                );
+            }
             "--size" => size = parse_size(&value()?)?,
             "--scale" => scale = parse_scale(&value()?)?,
             "--type" => typed.push(value()?),
@@ -202,8 +235,14 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         }
         i += 2;
     }
+    if !snapshot_only {
+        return Ok(Command::Window { animation, page });
+    }
+    if scroll.is_some() && page.is_none() {
+        return Err("--scroll requires --page FILE.html and --snapshot FILE.png".into());
+    }
     let path = path.ok_or(
-        "--size, --scale, --time, --bench, --overlay, --type, --as-browser, --no-full-screen, \
+        "--size, --scale, --time, --bench, --overlay, --type, --scroll, --as-browser, --no-full-screen, \
          --maximised and --hover go with --snapshot FILE.png",
     )?;
     if controls.no_full_screen && !controls.browser {
@@ -219,8 +258,10 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
     if path.as_os_str().is_empty() {
         return Err("--snapshot needs a file name".into());
     }
-    Ok(Snapshot {
+    Ok(Command::Snapshot(Snapshot {
         path,
+        page,
+        scroll: scroll.unwrap_or(0.0),
         size,
         scale,
         typed,
@@ -229,7 +270,7 @@ fn parse_snapshot(args: &[String]) -> Result<Snapshot, String> {
         time,
         bench,
         controls,
-    })
+    }))
 }
 
 fn parse_bench(text: &str) -> Result<f64, String> {
@@ -283,12 +324,63 @@ mod tests {
     fn no_argument_opens_the_window() {
         assert_eq!(
             parse(Vec::<String>::new()),
-            Ok(Command::Window { animation: true })
+            Ok(Command::Window {
+                animation: true,
+                page: None
+            })
         );
         assert_eq!(
             parse(["--no-animation"]),
-            Ok(Command::Window { animation: false })
+            Ok(Command::Window {
+                animation: false,
+                page: None
+            })
         );
+    }
+
+    #[test]
+    fn window_and_snapshot_can_open_a_page() {
+        for (flags, animation) in [
+            (&["--page", "a b.html"][..], true),
+            (&["--no-animation", "--page", "a b.html"], false),
+            (&["--page", "a b.html", "--no-animation"], false),
+        ] {
+            assert_eq!(
+                parse(flags.iter().copied()),
+                Ok(Command::Window {
+                    animation,
+                    page: Some("a b.html".into()),
+                })
+            );
+        }
+        let Ok(Command::Snapshot(s)) = parse([
+            "--scroll",
+            "12.5",
+            "--snapshot",
+            "out.png",
+            "--page",
+            "a.html",
+        ]) else {
+            panic!("expected a page snapshot")
+        };
+        assert_eq!((s.page, s.scroll), (Some("a.html".into()), 12.5));
+    }
+
+    #[test]
+    fn page_flags_reject_missing_duplicate_or_invalid_values() {
+        for flags in [
+            &["--page"][..],
+            &["--page", ""],
+            &["--page", "--no-animation"],
+            &["--page", "a", "--page", "b"],
+            &["--snapshot", "s", "--page", "a", "--page", "b"],
+            &["--snapshot", "s", "--scroll", "0"],
+            &["--scroll", "0", "--page", "a"],
+            &["--snapshot", "s", "--page", "a", "--scroll", "-1"],
+            &["--snapshot", "s", "--page", "a", "--scroll", "NaN"],
+        ] {
+            assert!(parse(flags.iter().copied()).is_err(), "{flags:?}");
+        }
     }
 
     #[test]
@@ -351,6 +443,8 @@ mod tests {
             c,
             Ok(Command::Snapshot(Snapshot {
                 path: "out.png".into(),
+                page: None,
+                scroll: 0.0,
                 size: (1280, 720),
                 scale: 1.5,
                 typed: vec!["echo 修 mixed".into(), "whoami".into()],
@@ -366,6 +460,8 @@ mod tests {
             c,
             Ok(Command::Snapshot(Snapshot {
                 path: "a b.png".into(),
+                page: None,
+                scroll: 0.0,
                 size: SNAPSHOT_SIZE,
                 scale: 1.0,
                 typed: vec![],
