@@ -870,7 +870,9 @@ impl Core {
     /// DECSTR (CSI ! p), the soft reset, item by item as xterm does it: the cursor shown, insert mode off, origin mode
     /// off, autowrap on (xterm's default), cursor keys and keypad normal, the region the whole screen, both character
     /// sets ASCII with G0 in GL, the pen reset, the saved cursors home with the default state, the pending wrap gone.
+    /// Xiu also releases the keyboard session here (the saved layout stays), the same as RIS.
     pub(crate) fn soft_reset(&mut self) {
+        self.keyboard.release();
         self.modes.cursor_visible = true;
         self.modes.insert = false;
         self.modes.origin = false;

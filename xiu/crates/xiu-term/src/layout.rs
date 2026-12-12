@@ -288,7 +288,11 @@ impl Composer {
             return LayoutResult::System;
         };
         match glyph {
-            Glyph::Empty => LayoutResult::Empty,
+            // An empty level is not a miss: it cancels a pending accent, as Backspace does.
+            Glyph::Empty => {
+                self.pending.take();
+                LayoutResult::Empty
+            }
             Glyph::Dead(next) => match self.pending.replace((layout, next)) {
                 Some((_, old)) if old == next => {
                     self.reset();
@@ -338,10 +342,10 @@ mod tests {
             (Layout::Us, 0x442c54a5),
             (Layout::UsInternational, 0x05300587),
             (Layout::Uk, 0xcc5ca6a5),
-            (Layout::German, 0x43a79013),
+            (Layout::German, 0x8494b069),
             (Layout::French, 0x775dc3d9),
             (Layout::Dvorak, 0x1b980ee5),
-            (Layout::Colemak, 0x1d88bd6f),
+            (Layout::Colemak, 0xdc3cae5b),
         ] {
             let mut digest = 0x811c9dc5_u32;
             assert_eq!(CHARTS[&layout].len(), 49);
@@ -450,6 +454,27 @@ mod tests {
             c.press(layout, "KeyA", PLAIN),
             LayoutResult::Text("a".to_owned())
         );
+        // An empty chart level cancels the accent the same way. AltGr+F is empty
+        // on US-International, so the following e is not é.
+        c.press(layout, "Quote", PLAIN);
+        assert_eq!(c.press(layout, "KeyF", ALTGR), LayoutResult::Empty);
+        assert_eq!(
+            c.press(layout, "KeyE", PLAIN),
+            LayoutResult::Text("e".to_owned())
+        );
+        let mut german = Composer::default();
+        assert_eq!(
+            german.press(Layout::German, "Backquote", PLAIN),
+            LayoutResult::Dead('^')
+        );
+        assert_eq!(
+            german.press(Layout::German, "KeyW", ALTGR),
+            LayoutResult::Empty
+        );
+        assert_eq!(
+            german.press(Layout::German, "KeyA", PLAIN),
+            LayoutResult::Text("a".to_owned())
+        );
         c.press(layout, "Quote", PLAIN);
         assert_eq!(
             c.press(Layout::Dvorak, "KeyA", PLAIN),
@@ -471,5 +496,69 @@ mod tests {
         }
         assert_eq!(Layout::default(), Layout::System);
         assert_eq!(Layout::parse("unknown"), None);
+    }
+
+    #[test]
+    fn german_caps_lock_shifts_letters_only() {
+        let caps = LayoutMods {
+            caps: true,
+            ..PLAIN
+        };
+        let caps_shift = LayoutMods {
+            shift: true,
+            ..caps
+        };
+        let german = Layout::German;
+        assert_eq!(german.legend("Digit2", caps), Some('2'));
+        assert_eq!(german.legend("Digit2", caps_shift), Some('"'));
+        assert_eq!(german.legend("Minus", caps), Some('ß'));
+        assert_eq!(german.legend("Minus", caps_shift), Some('?'));
+        assert_eq!(german.legend("BracketRight", caps), Some('+'));
+        assert_eq!(german.legend("Comma", caps), Some(','));
+        assert_eq!(german.legend("Period", caps), Some('.'));
+        assert_eq!(german.legend("Backslash", caps), Some('#'));
+        assert_eq!(german.legend("KeyA", caps), Some('A'));
+        assert_eq!(german.legend("KeyY", caps), Some('Z'));
+        assert_eq!(german.legend("BracketLeft", caps), Some('Ü'));
+        assert_eq!(german.legend("Semicolon", caps), Some('Ö'));
+        assert_eq!(german.legend("Quote", caps), Some('Ä'));
+        // Legacy French AZERTY really is a shift lock on the digit row.
+        assert_eq!(Layout::French.legend("Digit2", PLAIN), Some('é'));
+        assert_eq!(Layout::French.legend("Digit2", caps), Some('2'));
+    }
+
+    #[test]
+    fn colemak_iso_key_is_backslash_and_bar() {
+        assert_eq!(Layout::Colemak.legend("IntlBackslash", PLAIN), Some('\\'));
+        assert_eq!(Layout::Colemak.legend("IntlBackslash", SHIFT), Some('|'));
+        assert_eq!(Layout::Colemak.legend("IntlBackslash", ALTGR), None);
+    }
+
+    #[test]
+    fn diaeresis_then_shift_y_is_capital_y_with_diaeresis() {
+        let mut us = Composer::default();
+        assert_eq!(
+            us.press(Layout::UsInternational, "Quote", SHIFT),
+            LayoutResult::Dead('"')
+        );
+        assert_eq!(
+            us.press(Layout::UsInternational, "KeyY", SHIFT),
+            LayoutResult::Text("Ÿ".to_owned())
+        );
+        let mut us_lower = Composer::default();
+        us_lower.press(Layout::UsInternational, "Quote", SHIFT);
+        assert_eq!(
+            us_lower.press(Layout::UsInternational, "KeyY", PLAIN),
+            LayoutResult::Text("ÿ".to_owned())
+        );
+        let mut french = Composer::default();
+        assert_eq!(
+            french.press(Layout::French, "BracketLeft", SHIFT),
+            LayoutResult::Dead('¨')
+        );
+        assert_eq!(
+            french.press(Layout::French, "KeyY", SHIFT),
+            LayoutResult::Text("Ÿ".to_owned())
+        );
     }
 }

@@ -104,6 +104,11 @@ pub(crate) struct Session {
     scanning: bool,
     deadline: Option<u64>,
     first_q: bool,
+    /// Foreground generation the host has marked, if it has marked one.
+    foreground: Option<u64>,
+    /// The marked generation when the current scan started. `keep` and `renew`
+    /// extend the lease only while `foreground` is still this value.
+    scan_generation: Option<u64>,
 }
 
 impl Default for Session {
@@ -116,6 +121,8 @@ impl Default for Session {
             scanning: false,
             deadline: None,
             first_q: false,
+            foreground: None,
+            scan_generation: None,
         }
     }
 }
@@ -127,6 +134,7 @@ impl Session {
         self.scanning = false;
         self.first_q = false;
         self.deadline = None;
+        self.scan_generation = None;
     }
 
     fn expire(&mut self, now: u64) -> bool {
@@ -151,6 +159,15 @@ impl Session {
             Activity::Idle
         }
     }
+}
+
+/// `keep` and `renew` belong to the foreground generation that started the scan.
+/// An unmarked generation, or a later one, does not extend the lease.
+fn same_foreground(kb: &Session) -> bool {
+    matches!(
+        (kb.scanning, kb.foreground, kb.scan_generation),
+        (true, Some(now), Some(started)) if now == started
+    )
 }
 
 // No terminal or shell metacharacters from an event enter the input stream. A
@@ -205,12 +222,12 @@ impl Core {
             ),
             "get" => ("ok", kb.layout().name().into()),
             "keep" => {
-                if kb.scanning {
+                if same_foreground(kb) {
                     kb.deadline = Some(self.now.saturating_add(SCAN_MS));
                 }
                 return;
             }
-            "renew" if kb.scanning => {
+            "renew" if same_foreground(kb) => {
                 kb.deadline = Some(self.now.saturating_add(SCAN_MS));
                 ("alive", "Scanning.".into())
             }
@@ -218,6 +235,7 @@ impl Core {
             "scan" => {
                 kb.release();
                 kb.scanning = true;
+                kb.scan_generation = kb.foreground;
                 kb.deadline = Some(self.now.saturating_add(SCAN_MS));
                 (
                     "scan",
@@ -285,8 +303,23 @@ impl Term {
         self.core.keyboard.saved
     }
 
+    /// Drops the trial, the scan and the composer. The saved layout stays.
+    ///
+    /// The host calls this on PTY hangup or when the foreground process changes.
+    /// That call is not wired yet: it lands in R4. Until then, [`Self::keyboard_foreground`]
+    /// is what stops a departed scanner's `keep` and `renew` from extending the lease.
     pub fn keyboard_release(&mut self) {
         self.core.keyboard.release();
+    }
+
+    /// Marks the foreground generation. `keep` and `renew` extend a scan only while
+    /// this is still the generation that was marked when that scan started.
+    ///
+    /// The host updates this when the foreground process changes, and calls
+    /// [`Self::keyboard_release`] on that change or on PTY hangup. The host call
+    /// itself lands in R4.
+    pub fn keyboard_foreground(&mut self, generation: u64) {
+        self.core.keyboard.foreground = Some(generation);
     }
 
     pub fn keyboard_deadline(&self) -> Option<u64> {

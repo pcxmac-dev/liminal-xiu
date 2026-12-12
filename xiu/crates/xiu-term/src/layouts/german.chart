@@ -1,17 +1,17 @@
 # W3C code      Base Shift AltGr Shift+AltGr  Caps (base, altgr, both or -)
 
 Backquote      ◌^     °      ·      ·      -
-Digit1         1      !      ·      ·      base
-Digit2         2      "      ²      ·      base
-Digit3         3      §      ³      ·      base
-Digit4         4      $      ·      ·      base
-Digit5         5      %      ·      ·      base
-Digit6         6      &      ·      ·      base
-Digit7         7      /      {      ·      base
-Digit8         8      (      [      ·      base
-Digit9         9      )      ]      ·      base
-Digit0         0      =      }      ·      base
-Minus          ß      ?      \      ẞ      base
+Digit1         1      !      ·      ·      -
+Digit2         2      "      ²      ·      -
+Digit3         3      §      ³      ·      -
+Digit4         4      $      ·      ·      -
+Digit5         5      %      ·      ·      -
+Digit6         6      &      ·      ·      -
+Digit7         7      /      {      ·      -
+Digit8         8      (      [      ·      -
+Digit9         9      )      ]      ·      -
+Digit0         0      =      }      ·      -
+Minus          ß      ?      \      ẞ      -
 Equal          ◌´     ◌`     ·      ·      -
 
 KeyQ           q      Q      @      ·      base
@@ -25,8 +25,8 @@ KeyI           i      I      ·      ·      base
 KeyO           o      O      ·      ·      base
 KeyP           p      P      ·      ·      base
 BracketLeft    ü      Ü      ·      ·      base
-BracketRight   +      *      ~      ·      base
-Backslash      #      '      ·      ·      base
+BracketRight   +      *      ~      ·      -
+Backslash      #      '      ·      ·      -
 
 KeyA           a      A      ·      ·      base
 KeyS           s      S      ·      ·      base
@@ -48,8 +48,8 @@ KeyV           v      V      ·      ·      base
 KeyB           b      B      ·      ·      base
 KeyN           n      N      ·      ·      base
 KeyM           m      M      µ      ·      base
-Comma          ,      ;      ·      ·      base
-Period         .      :      ·      ·      base
+Comma          ,      ;      ·      ·      -
+Period         .      :      ·      ·      -
 Slash          -      _      ·      ·      -
 
 Space          ␣      ␣      ·      ·      -

@@ -40,7 +40,7 @@ KeyL           i      I      í      Í      both
 Semicolon      o      O      ó      Ó      both
 Quote          '      "      õ      Õ      altgr
 
-IntlBackslash  -      _      –      —      -
+IntlBackslash  \      |      ·      ·      -
 KeyZ           z      Z      æ      Æ      both
 KeyX           x      X      ◌^     ·      base
 KeyC           c      C      ç      Ç      both

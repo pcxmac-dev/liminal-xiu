@@ -317,20 +317,80 @@ fn missing_cleanup_after_a_crash_expires_before_the_next_key() {
     // Raw events cannot themselves renew the dead client's lease.
     assert!(t.keyboard_input(9 + SCAN_MS, &a));
     assert!(!t.keyboard_input(10 + SCAN_MS, &a));
+    // A keep with no marked foreground generation does not extend the lease.
     t.keyboard_command(40_000, "keyscan");
     t.advance_at(45_000, b"\x1b]20463;xiu-keyboard;1;keep\x07");
-    assert_eq!(t.keyboard_activity(74_999), Activity::Scan);
-    assert_eq!(t.keyboard_activity(75_000), Activity::Idle);
+    assert_eq!(t.keyboard_activity(69_999), Activity::Scan);
+    assert_eq!(t.keyboard_activity(70_000), Activity::Idle);
+    t.keyboard_foreground(4);
     t.keyboard_command(75_001, "keyscan");
     t.keyboard_event(76_000, &a);
     assert_eq!(t.keyboard_deadline(), Some(76_000 + SCAN_MS));
+    // The host entry for PTY hangup or a foreground change. Dropping the term
+    // and checking a new one does not lock this: the new term was never scanning.
     t.keyboard_command(80_000, "keyscan");
-    drop(t);
-    let mut fresh = owner();
-    assert_eq!(fresh.keyboard_activity(0), Activity::Idle);
-    fresh.keyboard_command(0, "keyscan");
-    fresh.advance(b"\x1bc");
-    assert_eq!(fresh.keyboard_activity(1), Activity::Idle);
+    assert_eq!(t.keyboard_activity(80_000), Activity::Scan);
+    t.keyboard_release();
+    assert_eq!(t.keyboard_activity(80_001), Activity::Idle);
+    t.keyboard_command(80_002, "keyscan");
+    t.advance(b"\x1bc");
+    assert_eq!(t.keyboard_activity(80_003), Activity::Idle);
+}
+
+#[test]
+fn keep_and_renew_require_the_foreground_generation_that_started_the_scan() {
+    let keep = b"\x1b]20463;xiu-keyboard;1;keep\x07";
+    let renew = b"\x1b]20463;xiu-keyboard;1;renew\x07";
+    let mut t = owner();
+    // Marking the generation after the scan started does not adopt that scan.
+    t.keyboard_command(40_000, "keyscan");
+    t.keyboard_foreground(1);
+    t.advance_at(45_000, keep);
+    assert_eq!(t.keyboard_activity(69_999), Activity::Scan);
+    assert_eq!(t.keyboard_activity(70_000), Activity::Idle);
+    t.keyboard_foreground(1);
+    t.keyboard_command(80_000, "keyscan");
+    t.advance_at(90_000, keep);
+    assert_eq!(t.keyboard_deadline(), Some(120_000));
+    assert_eq!(t.keyboard_activity(119_999), Activity::Scan);
+    assert_eq!(t.keyboard_activity(120_000), Activity::Idle);
+    t.keyboard_foreground(2);
+    t.keyboard_command(130_000, "keyscan");
+    t.advance_at(135_000, renew);
+    assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 alive "));
+    assert_eq!(t.keyboard_deadline(), Some(165_000));
+    t.keyboard_foreground(3);
+    t.advance_at(140_000, keep);
+    t.advance_at(141_000, renew);
+    assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 done "));
+    assert_eq!(t.keyboard_deadline(), Some(165_000));
+    assert_eq!(t.keyboard_activity(164_999), Activity::Scan);
+    assert_eq!(t.keyboard_activity(165_000), Activity::Idle);
+}
+
+#[test]
+fn soft_reset_releases_the_keyboard_session() {
+    let mut t = owner();
+    t.keyboard_command(0, "keymap set german");
+    t.keyboard_command(1, "keyscan");
+    assert_eq!(t.keyboard_activity(2), Activity::Scan);
+    t.advance(b"\x1b[!p");
+    assert_eq!(t.keyboard_activity(3), Activity::Idle);
+    assert_eq!(t.keyboard_saved_layout(), Layout::German);
+    assert_eq!(t.keyboard_deadline(), None);
+    let y = RawKey {
+        code: "KeyY",
+        logical: "y",
+        pressed: true,
+        ..Default::default()
+    };
+    assert_eq!(t.pty_key(4, &y), b"z");
+    assert!(t.take_replies().is_empty());
+    t.keyboard_command(5, "keymap test us");
+    assert_eq!(t.keyboard_activity(6), Activity::Test);
+    t.advance(b"\x1b[!p");
+    assert_eq!(t.keyboard_activity(7), Activity::Idle);
+    assert_eq!(t.keyboard_layout(7), Layout::German);
 }
 
 #[test]
