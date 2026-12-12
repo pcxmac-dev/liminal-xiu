@@ -1531,6 +1531,10 @@ mod tests {
             repaint.contains(&0),
             "the LEADING cell is on row 0, which the next paint skipped: {repaint:?}"
         );
+    }
+}
+
+#[cfg(test)]
 mod grapheme_tests {
     use crate::{Config, Term};
 
