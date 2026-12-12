@@ -156,6 +156,11 @@ impl Read for Pipe {
             Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
                 Err(io::ErrorKind::WouldBlock.into())
             }
+            // A PIPE_NOWAIT read can also succeed with no bytes while the client is still
+            // connected and has not written yet. Only a gone client is end of file.
+            Ok(0) if !buf.is_empty() && !self.disconnected() => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
             result => result,
         }
     }
