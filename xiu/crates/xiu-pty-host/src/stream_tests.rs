@@ -483,7 +483,7 @@ fn no_hello_within_five_seconds_starts_nothing_and_says_why() {
     };
     assert_eq!(kind, EndKind::NotStarted);
     assert!(text.contains("5 s"), "{text}");
-    assert!(matches!(r.end(), HostEnd::NotStarted(_)));
+    assert_eq!(r.end(), HostEnd::NotStarted);
     assert!(r.seen.lock().starts.is_empty());
 }
 
@@ -522,6 +522,38 @@ fn another_protocol_an_unknown_profile_or_a_message_before_the_hello_starts_noth
     assert!(text.contains("out of its order"));
     r.end();
     assert!(r.seen.lock().starts.is_empty());
+}
+
+#[test]
+fn hello_and_start_failure_keep_client_strings_out_of_host_records() {
+    let records = capture();
+    let mut r = rig(true);
+    assert!(matches!(r.next(), Host::Hello { .. }));
+    let version = "client-version-private-71";
+    let profile = "unknown-profile-private-38";
+    r.send(&Client::Hello {
+        protocol: PROTOCOL,
+        version: version.into(),
+        size: Cells::default(),
+        profile: profile.into(),
+        folder: None,
+        caps: vec![],
+    });
+    let Host::Ended { kind, text, .. } = r.next_said() else {
+        panic!("expected the client's start diagnostic");
+    };
+    assert_eq!(kind, EndKind::NotStarted);
+    assert!(text.contains(profile));
+
+    // main's final pty.host record formats the returned end with Debug.
+    assert_eq!(format!("{:?}", r.end()), "NotStarted");
+    let records = records.lock();
+    assert!(records.iter().any(|s| s.contains("capabilities offered")));
+    assert!(
+        records
+            .iter()
+            .all(|s| !s.contains(version) && !s.contains(profile))
+    );
 }
 
 /// Flow control: a client that never acknowledges gets 2 MiB, then the host stops reading the pty; an ack lets it
@@ -950,6 +982,90 @@ fn capture() -> Arc<Mutex<Vec<String>>> {
         .clone()
 }
 
+/// Exercise the recorder's pure paths and the pty's queues, command line and child environment.
+#[test]
+fn private_recorder_and_pty_data_never_reaches_the_log() {
+    use crate::{form, queries, script};
+    use xiu_pty::{
+        cmdline, env,
+        rules::{Admit, Outbox},
+    };
+
+    let records = capture();
+    log::trace!("recorder trace capture is active");
+    let marker = "RecorderPrivacyMarker";
+    let mut queue = Outbox::default();
+    assert_eq!(queue.key(marker.as_bytes()), Admit::Queued);
+    assert_eq!(queue.paste(marker.as_bytes(), true), Admit::Queued);
+    let line = cmdline::command_line("program", &[marker.into()]);
+    assert_eq!(cmdline::split(&line), ["program", marker]);
+    let vars = env::child_vars(
+        &[(env::wide("TEST"), env::wide(marker))],
+        &Default::default(),
+    );
+    assert_eq!(
+        env::lookup(
+            &env::parse_windows_block(&env::windows_block(&vars)),
+            "TEST"
+        )
+        .as_deref(),
+        Some(marker)
+    );
+
+    let data = format!("\x1b]2;{marker}\x07\x1b[6n");
+    assert_eq!(
+        queries::Scanner::default().scan(data.as_bytes()),
+        [queries::Query::Cursor]
+    );
+    assert!(form::readable(data.as_bytes()).contains(marker));
+    assert!(form::json_bytes(data.as_bytes()).contains(marker));
+    assert!(form::json_text(marker).contains(marker));
+
+    // record::run logs parse diagnostics. Check the exact diagnostics, including short escapes
+    // whose individual bytes would otherwise be exposed even without an entire line being logged.
+    for (line, reason) in [
+        (format!("expect {marker} text"), "expect MS TEXT"),
+        (
+            format!(r"send \u{{{marker}}}"),
+            "a Unicode escape needs a scalar value",
+        ),
+        (r"send \xZZ".into(), "a hex escape needs two hex digits"),
+        (r"send \V".into(), "unknown escape"),
+    ] {
+        let error = script::parse(&line).unwrap_err();
+        assert_eq!(error, format!("line 1: {reason}"));
+    }
+    let all = records.lock();
+    assert!(
+        all.iter()
+            .any(|r| r.ends_with("recorder trace capture is active"))
+    );
+    assert!(!all.iter().any(|r| r.contains(marker)));
+}
+
+#[cfg(windows)]
+#[test]
+fn recorder_startup_errors_keep_arguments_and_source_lines_out_of_the_log() {
+    let records = capture();
+    let marker = "RecorderArgumentMarker";
+    let dir = std::env::temp_dir().join(format!("xiu-recorder-privacy-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join(marker);
+    let out = dir.join("recording");
+    let run = crate::record::run;
+    // Missing file; invalid simulated keystrokes; rejected DLL argument. None reaches a start.
+    assert_eq!(run(&source, &out, None), 2);
+    std::fs::write(&source, format!(r"send \u{{{marker}}}")).unwrap();
+    assert_eq!(run(&source, &out, None), 2);
+    std::fs::write(&source, "").unwrap();
+    assert_eq!(run(&source, &out, Some(std::path::Path::new(marker))), 2);
+    std::fs::remove_file(source).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let all = records.lock();
+    assert!(all.iter().any(|r| r.contains("record:")));
+    assert!(!all.iter().any(|r| r.contains(marker)));
+}
+
 /// Review B1: input the program does not read never stops the host hearing its client. The pty takes nothing; the
 /// client sends its whole credit (with output asking for cursor reports meanwhile, a DSR flood), then an ack, a
 /// resize, a busy query and the close: each is heard, and the close hangs up at once.
@@ -1193,7 +1309,7 @@ fn a_stop_before_the_hello_starts_nothing() {
     assert_eq!(kind, EndKind::NotStarted);
     assert!(text.contains("asked to stop"), "{text}");
     r.hello("login", 80, 24);
-    assert!(matches!(r.end(), HostEnd::NotStarted(_)));
+    assert_eq!(r.end(), HostEnd::NotStarted);
     assert!(r.seen.lock().starts.is_empty());
 }
 

@@ -176,7 +176,7 @@ fn record(_: &std::path::Path, _: &std::path::Path, _: Option<&std::path::Path>)
 
 #[cfg(windows)]
 fn pipe_check(distro: &str, out: Option<&std::path::Path>) -> i32 {
-    log::info!("pipe-check: wsl.exe -d {distro} --exec /bin/cat over pipes");
+    log::info!("pipe-check: wsl.exe over pipes");
     match pipecheck::run_wsl(distro) {
         Ok((report, how)) => {
             let summary = format!("pipe-check: {}; {how}", report.lines());
