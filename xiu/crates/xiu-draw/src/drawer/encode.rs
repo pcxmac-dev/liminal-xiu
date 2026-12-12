@@ -76,6 +76,8 @@ impl Masks {
                     shape: &nodes[node].shape,
                     target: self.bounds,
                     image: None,
+                    // Clip nodes intersect this parent in the shader. Only the final
+                    // paint multiplies premultiplied colour by the resulting mask.
                     mask: input.map(|slot| (&self.views[slot], self.bounds)),
                 },
             );

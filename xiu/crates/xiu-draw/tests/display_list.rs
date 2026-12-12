@@ -116,6 +116,8 @@ fn rounded_rect_scales_unequal_ellipses_and_antialiases() {
     );
     scene("rounded-rect", l, &mut (), 0, |im, _| {
         probe(im, 0, 0, WHITE, 0);
+        // Inside the scaled 6 x 4 ellipse, outside the original 12 x 8 ellipse.
+        probe(im, 2, 1, BLACK, 0);
         probe(im, 5, 2, BLACK, 0);
         probe(im, 1, 9, BLACK, 0);
         let edge = pixel(im, 3, 0);
@@ -191,6 +193,47 @@ fn unequal_mitred_sides_cover_their_shared_diagonal_once() {
         probe(im, 12, 8, WHITE, 0);
         probe(im, 0, 1, WHITE, 0);
     });
+}
+
+#[test]
+fn oversized_border_sides_cover_the_box_exactly_once() {
+    let Some(gpu) = headless_device() else { return };
+    let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+    let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    let black = Sides::all(Color::rgba(0, 0, 0, 128));
+    let mut mixed = black;
+    mixed.top = Color::rgba(255, 0, 0, 128);
+    for (widths, colors) in [
+        (Sides::all(8.), black),
+        (Sides::all(8.), mixed),
+        (Sides::all(14.), mixed),
+    ] {
+        let l = list(
+            12.,
+            12.,
+            vec![Item::Border {
+                rect: Rect::new(1., 1., 10., 10.),
+                widths,
+                styles: Sides::all(BorderStyle::Solid),
+                colors,
+                radii: None,
+            }],
+        );
+        let (im, _) = drawer
+            .render_offscreen(&l, 1., &mut cache, &mut (), &mut ())
+            .unwrap();
+        // Both colours have zero green. A second blend would drop 127 to 63.
+        for y in 0..12 {
+            for x in 0..12 {
+                if (1..11).contains(&x) && (1..11).contains(&y) {
+                    let green = pixel(&im, x, y)[1];
+                    assert!(green.abs_diff(127) <= 1, "green at ({x},{y}) was {green}");
+                } else {
+                    probe(&im, x, y, WHITE, 0);
+                }
+            }
+        }
+    }
 }
 
 #[test]

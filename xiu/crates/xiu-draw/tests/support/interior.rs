@@ -40,7 +40,15 @@ fn scaled(r: Rect, rad: Radii) -> [Size; 4] {
         rad.top_right,
         rad.bottom_right,
         rad.bottom_left,
-    ];
+    ]
+    .map(|s| {
+        // A square corner contributes neither radius to its neighbours' sums.
+        if s.width == 0. || s.height == 0. {
+            Size::default()
+        } else {
+            s
+        }
+    });
     let mut factor = 1f32;
     for (side, sum) in [
         (r.width, v[0].width + v[1].width),
@@ -48,7 +56,7 @@ fn scaled(r: Rect, rad: Radii) -> [Size; 4] {
         (r.width, v[2].width + v[3].width),
         (r.height, v[3].height + v[0].height),
     ] {
-        if sum > 0. {
+        if sum > side {
             factor = factor.min(side / sum);
         }
     }
@@ -57,6 +65,23 @@ fn scaled(r: Rect, rad: Radii) -> [Size; 4] {
         p.height *= factor;
     }
     v
+}
+
+#[test]
+fn radii_shrink_only_for_overlapping_ellipses() {
+    let size = |width, height| Size { width, height };
+    let rect = Rect::new(1., 1., 18., 16.);
+    let mut r = Radii {
+        top_left: size(6., 6.),
+        top_right: size(6., 4.),
+        bottom_right: size(5., 6.),
+        bottom_left: size(5., 4.),
+    };
+    assert_eq!(scaled(rect, r)[0], r.top_left);
+    r.top_right = size(30., 0.);
+    assert_eq!(scaled(rect, r)[0], r.top_left);
+    r.top_right.height = 4.;
+    assert_eq!(scaled(rect, r)[0], size(3., 3.));
 }
 
 fn outline(r: Rect, v: [Size; 4]) -> Vec<Point> {
@@ -182,8 +207,8 @@ pub(super) fn mask(list: &DisplayList, width: u32, height: u32) -> Vec<u8> {
                 radii,
             } => {
                 let inner = Rect::new(
-                    rect.x + widths.left,
-                    rect.y + widths.top,
+                    rect.x + widths.left.min(rect.width),
+                    rect.y + widths.top.min(rect.height),
                     (rect.width - widths.left - widths.right).max(0.),
                     (rect.height - widths.top - widths.bottom).max(0.),
                 );

@@ -270,20 +270,8 @@ impl Shape {
 
     fn vertices(&self) -> [[f32; 2]; 4] {
         let r = self.rect;
-        let [t, rt, b, l] = self.widths;
-        let (x, y, right, bottom) = if self.mode == Mode::Sides {
-            // The format also permits borders wider than their box.
-            (
-                (r.width - rt).min(0.),
-                (r.height - b).min(0.),
-                l.max(r.width),
-                t.max(r.height),
-            )
-        } else {
-            (0., 0., r.width, r.height)
-        };
-        [[x, y], [right, y], [right, bottom], [x, bottom]]
-            .map(|[x, y]| self.transform.point(r.x + x, r.y + y))
+        let (w, h) = (r.width, r.height);
+        [[0., 0.], [w, 0.], [w, h], [0., h]].map(|[x, y]| self.transform.point(r.x + x, r.y + y))
     }
 
     pub fn scissor_clip(&self) -> bool {
@@ -604,6 +592,25 @@ mod tests {
     use crate::{Drawer, headless_device};
     use lhtml_display_list::{DisplayItem, DisplayList};
     use xiu_glyphs::GlyphCache;
+
+    #[test]
+    fn oversized_sides_do_not_expand_layer_bounds() {
+        let viewport = Bounds::full([32, 32]);
+        let mut colors = Sides::all(Color::BLACK);
+        colors.right = Color::WHITE;
+        let (border, _) = Shape::border(
+            Affine::IDENTITY,
+            Rect::new(4., 6., 10., 10.),
+            Sides::all(14.),
+            Sides::all(BorderStyle::Solid),
+            colors,
+            None,
+        );
+        assert_eq!(
+            border.bounds(viewport),
+            Bounds::quad([4., 6., 10., 10.], viewport)
+        );
+    }
 
     #[test]
     fn subpixel_clips_and_ellipses_cover_pixels_on_both_sides() {

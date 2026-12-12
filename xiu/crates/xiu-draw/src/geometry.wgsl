@@ -35,12 +35,12 @@ struct Vertex {
         // The strip contains two adjacent outer corners then the corresponding
         // inner corners. The four instances share identical miter vertices.
         let outer = array<vec2f,4>(vec2f(0.),vec2f(size.x,0.),size,vec2f(0.,size.y));
-        let inset = array<vec2f,4>(
-            paint.widths.wx, vec2f(-paint.widths.y,paint.widths.x),
-            -paint.widths.yz, vec2f(paint.widths.w,-paint.widths.z)
-        );
-        let i = (side + (vertex & 1u)) % 4u;
-        local = outer[i] + inset[i] * uv.y;
+        // Opposite widths can exhaust either axis. Collapse that span so
+        // the strips meet without folding over or leaving the border box.
+        let low = min(paint.widths.wx, size);
+        let high = max(size - paint.widths.yz, low);
+        let point = outer[(side + (vertex & 1u)) % 4u];
+        local = select(point, clamp(point, low, high), vertex >= 2u);
     }
     let pixel = paint.view.zw + paint.affine.xy * local.x + paint.affine.zw * local.y;
     var out: Vertex;
@@ -161,7 +161,13 @@ fn box_coverage(p: vec2f, size: vec2f, rx: vec4f, ry: vec4f) -> f32 {
         if any(texel < vec2i(0)) || any(texel >= vec2i(textureDimensions(clip))) {
             return vec4f(0.);
         }
-        color *= textureLoad(clip, texel, 0).r;
+        let mask = textureLoad(clip, texel, 0).r;
+        if mode == CLIP {
+            // Intersect coverage, so repeating a fractional edge leaves it unchanged.
+            // For distinct edges in one pixel this is an upper bound on their overlap.
+            return vec4f(min(color.r, mask));
+        }
+        color *= mask;
     }
     return color;
 }

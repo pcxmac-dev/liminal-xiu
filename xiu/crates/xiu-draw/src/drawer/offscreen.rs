@@ -329,6 +329,48 @@ mod tests {
     }
 
     #[test]
+    fn fractional_clips_intersect_before_modulating_paint() {
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        let mut list = DisplayList::new(Size {
+            width: 4.,
+            height: 1.,
+        });
+        for x in [0.25, 0.5] {
+            list.items.push(DisplayItem::PushClip {
+                rect: Rect::new(x, 0., 2., 1.),
+                radii: None,
+            });
+        }
+        list.items.extend([
+            DisplayItem::Rect {
+                rect: Rect::new(0., 0., 4., 1.),
+                color: Color::rgba(0, 0, 0, 128),
+                radii: None,
+            },
+            DisplayItem::PopClip,
+            DisplayItem::PopClip,
+        ]);
+        let (image, _) = drawer
+            .render_offscreen(&list, 1., &mut cache, &mut (), &mut ())
+            .unwrap();
+        // The child limits the left edge, the parent the right. Apply alpha
+        // 128 to the resulting coverages (1/2, 1, 1/4, 0) just once.
+        for (pixel, grey) in image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip([191, 127, 223, 255])
+        {
+            assert!(pixel[0].abs_diff(grey) <= 1, "{pixel:?}, expected {grey}");
+        }
+    }
+
+    #[test]
     fn deep_clip_intersections_and_invalid_images_are_bounded() {
         use lhtml_display_list::{ImageDescriptor, ImageIndex, MAX_DEPTH};
         let Some(gpu) = crate::headless_device() else {
@@ -378,9 +420,11 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(report.skipped.image_limit, 2);
         let row = &result.pixels[16..32];
-        // Repeated multiplication and R8 quantization attenuate the partial edge.
-        assert!(row[0] >= 250, "deeply clipped row {row:?}");
+        // Intersecting a clip with itself must preserve both fractional edges.
+        // Black over white at 3/4 and 1/4 coverage gives the single-clip greys.
+        assert!(row[0].abs_diff(64) <= 2, "deeply clipped row {row:?}");
         assert_eq!(&row[4..8], &[0, 0, 0, 255]);
+        assert!(row[8].abs_diff(191) <= 2, "deeply clipped row {row:?}");
         assert_eq!(&row[12..16], &[255; 4]);
     }
 }
