@@ -4,6 +4,7 @@ struct Vertex {
     @location(1) tint: vec4f,
     @location(2) @interpolate(flat) kind: u32,
     @location(3) @interpolate(flat) limits: vec4f,
+    @location(4) @interpolate(flat) origin: vec2i,
 }
 
 @vertex fn vs(@builtin(vertex_index) index: u32, @location(0) origin: vec2f,
@@ -12,8 +13,8 @@ struct Vertex {
     let corner = vec2f(f32(index & 1u), f32(index >> 1u));
     let offset = mat2x2f(edges.xy, edges.zw) * corner;
     return Vertex(vec4f(origin + offset, 0, 1),
-                  atlas.xy + corner * atlas.zw, tint, kind,
-                  vec4f(atlas.xy, atlas.xy + atlas.zw - vec2f(1)));
+                  corner * atlas.zw, tint, kind,
+                  vec4f(vec2f(0), atlas.zw - vec2f(1)), vec2i(atlas.xy));
 }
 
 @group(0) @binding(0) var mask: texture_2d<f32>;
