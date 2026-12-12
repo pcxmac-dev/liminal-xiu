@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.23.5 (2026-12-12) · 0.24.0-preview
+
+The 1.0 plan's preview (PLAN-1.0, R1-R5): your shell in a Xiu tab, drawn by the new cell renderer, plus R6's commands,
+X10G's grapheme cells, T121's drawer fixes and R9a's scene model. Built by Codex (R5, R6, X10G, T121, R9a), merged
+and checked by Claude: 1003 workspace tests on Windows (RTX 5090), CI green on every leg.
+
+- R5: the renderer prepares a frame before it takes the surface (lock split); paste and close questions in trusted
+  window chrome, naming each affected tab; a session that ends says so; scrollback with the wheel and a thin
+  scrollbar; IME preedit in the cell; hollow cursor when unfocused; bell flash; Menu → Help.
+- R6: every built-in is a registered command (`help`, `help <command>`, `title`, `clear`, `echo`, `exit`, `whoami`,
+  the keyboard pages); Menu → Help shows the same lines as typed `help`; a command server for this window only:
+  an owner-only named pipe on Windows and a 0700 socket with SO_PEERCRED on Linux, account, integrity and session
+  checked per call. Claude: a PIPE_NOWAIT read that returns 0 bytes on a live pipe is "try again", not end of file
+  (a same-account client was refused in about half of the runs).
+- X10G: DEC mode 2027 grapheme clustering; the line shell draws a joined emoji as one two-column cell; program tabs
+  start with 2027 reset and can turn it on. Plain ASCII throughput 268 → 301 MB/s (median of six).
+- T121: fractional clip coverage, oversized border miters clamped, glyph strikes refused before rasterizing past
+  their limit; the two RTX goldens pass by allowing only exact 127↔128 half-grey ties on those two.
+- R9a: the 3D scene's model (camera, controls, ray → cell, panel uniforms, WGSL, DESIGN-scene.md); R9b wires it in.
+
 ## 0.23.4 (2026-12-10)
 
 Grok Bot's G1 and G2 (high, audits/2026-12-06 core-a-01, core-a-02): the login is this OS account's alone.
