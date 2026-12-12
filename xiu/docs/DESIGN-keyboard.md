@@ -1,5 +1,7 @@
 # Keyboard input in Xiu (T118, D60)
 
+For the native tab and its input ownership after T118, see [The first native terminal tab](DESIGN-tab.md).
+
 System is the initial layout. It preserves the host's logical key, text, input
 method and named-key encoding. Each explicit layout looks up the W3C physical
 code (winit KeyCode or DOM KeyboardEvent.code) and its Shift, AltGr and Caps
