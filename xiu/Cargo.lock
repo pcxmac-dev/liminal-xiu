@@ -150,7 +150,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
  "x11rb",
 ]
 
@@ -628,7 +628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2160,7 +2160,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3083,7 +3083,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3394,7 +3394,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xiu-app"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "arboard",
  "env_logger",
@@ -3426,14 +3426,14 @@ dependencies = [
 
 [[package]]
 name = "xiu-command"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "xiu-core"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "libc",
  "log",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-draw"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "lhtml-display-list",
  "png",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-glyphs"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "etagere",
  "libc",
@@ -3483,7 +3483,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "libc",
  "log",
@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-pty-host"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "libc",
  "log",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-render"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "cosmic-text",
  "js-sys",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-scheme"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "log",
  "wgpu",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-stream"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "hmac",
  "sha2",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "xiu-term"
-version = "0.23.5"
+version = "0.23.6"
 dependencies = [
  "memchr",
  "unicode-segmentation",

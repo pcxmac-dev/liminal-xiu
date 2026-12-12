@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.23.6 (2026-12-12)
+
+D2 run 2, R9b and the D61 guards (Codex; merged and checked by Claude: 1,074 workspace tests on the RTX 5090, CI green).
+
+- **D61 guards** (T125a; the user: a hosted client's terminal reaches only what that client may reach, never the
+  service account or the host). `LIMINAL_DEPLOYMENT=desktop|hosted`, fail-closed for any other value. The native
+  executable is the starting account's own terminal (root's when started as root); hosted applies only to processes
+  serving other clients, and a hosted pty host refuses to run as root. Children get an allowlisted environment, never
+  the parent's minus a denylist. Session URLs name grants, never targets (`shell://`, `wsl://`, `ssh://`, `file://`,
+  `https://` resolved per mode; hosted refuses `wsl://`, keeps `file://` beneath the session root, `ssh://` only to
+  granted hosts). The command server refuses `Act` commands in hosted mode until a Liminal user is bound to the tab.
+  OSC 8, 52 and 7 go to the viewer, never `xdg-open`/`ShellExecute` on the server. OSC 20463 key capture needs a
+  drawn approval (cx2-xiu-term-pty-01). The pty host's hello carries a signed spawn token and a confined cwd.
+- **R9b**: the console turns in 3D: Ctrl+drag turns, Ctrl+wheel pushes back, `scene reset` and Ctrl+Shift+0 return
+  to flat; re-raster at on-screen size with mips and anisotropy; a program with mouse reporting on owns the gestures.
+- **D2 run 2**: pages draw dashed, dotted, double, groove, ridge, inset and outset borders; rotated glyphs; variable
+  font weights; tiled readback for tall pages; preloaded page strikes. `every-item` golden blessed on WSL lavapipe.
+
 ## 0.23.5 (2026-12-12) · 0.24.0-preview
 
 The 1.0 plan's preview (PLAN-1.0, R1-R5): your shell in a Xiu tab, drawn by the new cell renderer, plus R6's commands,
