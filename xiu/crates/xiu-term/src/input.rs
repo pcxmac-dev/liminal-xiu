@@ -14,6 +14,7 @@ pub struct InputModes {
     pub bracketed_paste: bool,
     pub mouse: MouseMode,
     pub sgr_mouse: bool,
+    pub pixel_mouse: bool,
     pub focus: bool,
     pub alt_scroll: bool,
     pub alt_screen: bool,
@@ -333,7 +334,7 @@ pub enum MouseAction {
     Motion,
 }
 
-/// A mouse event over the cells, 0-based.
+/// Zero-based coordinates, in text-area pixels for mode 1016 and cells otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MouseInput {
     pub button: MouseButton,
@@ -385,7 +386,7 @@ pub fn encode_mouse(e: &MouseInput, m: &InputModes) -> Option<Vec<u8>> {
         code += 4 * e.mods.shift as u32 + 8 * e.mods.alt as u32 + 16 * e.mods.ctrl as u32;
     }
     let (x, y) = (e.col + 1, e.row + 1);
-    if m.sgr_mouse {
+    if m.sgr_mouse || m.pixel_mouse {
         let fin = if e.action == MouseAction::Release {
             'm'
         } else {
@@ -649,6 +650,27 @@ mod tests {
         assert_eq!(off(Keypad::Enter, &kpam), b"\x1bOM");
         assert_eq!(off(Keypad::Plus, &modes()), b"+");
         assert_eq!(off(Keypad::Enter, &modes()), b"\r");
+    }
+
+    #[test]
+    fn pixel_mouse_uses_sgr_without_requiring_1006_or_enabling_tracking() {
+        let mut t = crate::Term::new(crate::Config::default());
+        t.core.modes.pixel_mouse = true;
+        let event = MouseInput {
+            col: 640,
+            row: 432,
+            button: MouseButton::Right,
+            action: MouseAction::Release,
+            mods: ALT,
+        };
+        assert!(encode_mouse(&event, &t.input_modes()).is_none());
+        t.advance(b"\x1b[?1000h");
+        assert_eq!(
+            encode_mouse(&event, &t.input_modes()).unwrap(),
+            b"\x1b[<10;641;433m"
+        );
+        t.advance(b"\x1bc");
+        assert!(!t.input_modes().pixel_mouse);
     }
 
     #[test]

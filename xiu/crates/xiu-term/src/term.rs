@@ -211,6 +211,8 @@ pub struct Modes {
     /// them turns reporting off (review m1).
     pub mouse_mode: MouseMode,
     pub sgr_mouse: bool,
+    /// DEC 1016 selects SGR text-area pixels independently of tracking.
+    pub pixel_mouse: bool,
     pub focus: bool,
     pub alt_scroll: bool,
     pub bracketed_paste: bool,
@@ -234,6 +236,7 @@ impl Default for Modes {
             backspace_bs: false,
             mouse_mode: MouseMode::Off,
             sgr_mouse: false,
+            pixel_mouse: false,
             focus: false,
             // on at start and after RIS (design §5.7)
             alt_scroll: true,
@@ -631,6 +634,16 @@ impl Core {
     pub(crate) fn settle(&mut self) {
         self.primary.settle();
         self.alt.settle();
+        self.discard_evicted_selection();
+    }
+
+    fn discard_evicted_selection(&mut self) {
+        if self
+            .selection
+            .is_some_and(|s| !s.alt && s.ordered().0.line < self.sb.first_abs())
+        {
+            self.selection = None;
+        }
     }
 
     /// The absolute line of a primary screen row (the scrollback's numbering, design §8.2).
@@ -690,6 +703,7 @@ impl Term {
         let c = &mut self.core;
         let gone = c.sb.apply_budget(&mut c.row_extras);
         c.counts.scrollback_evicted += gone as u64;
+        c.discard_evicted_selection();
     }
 
     pub fn cols(&self) -> usize {
@@ -862,6 +876,7 @@ impl Term {
             bracketed_paste: m.bracketed_paste,
             mouse: m.mouse(),
             sgr_mouse: m.sgr_mouse,
+            pixel_mouse: m.pixel_mouse,
             focus: m.focus,
             alt_scroll: m.alt_scroll,
             alt_screen: self.core.alt_on,

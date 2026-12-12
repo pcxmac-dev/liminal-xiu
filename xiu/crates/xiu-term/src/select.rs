@@ -8,8 +8,9 @@
 use std::ops::Range;
 
 use crate::cell::{CLUSTER_BIT, Cell, flags};
+use crate::grid::Row;
 use crate::scrollback::SbRow;
-use crate::tables::Clusters;
+use crate::tables::{Clusters, Link};
 use crate::term::Term;
 use crate::width::Widths;
 
@@ -54,6 +55,25 @@ impl Selection {
         let (a, b) = self.ordered();
         alt == self.alt && a.line <= line && line <= b.line
     }
+
+    /// Half-open columns before widening to whole cells, for comparing damage
+    /// without unpacking history. An open right edge extends to the end of the row.
+    pub fn columns(&self, line: u64) -> Option<Range<usize>> {
+        let (a, b) = self.ordered();
+        if !(a.line..=b.line).contains(&line) {
+            return None;
+        }
+        if self.kind == SelKind::Block {
+            return Some(a.col.min(b.col)..a.col.max(b.col).saturating_add(1));
+        }
+        let start = if line == a.line { a.col } else { 0 };
+        let end = if line == b.line {
+            b.col.saturating_add(1)
+        } else {
+            usize::MAX
+        };
+        Some(start..end)
+    }
 }
 
 /// A run of cells a substitution replaces with its own text (objects' fallback line, later).
@@ -78,7 +98,7 @@ pub struct Match {
     pub end: Point,
 }
 
-const SEPARATORS: &str = " \t()[]{}<>'\"`|;:,";
+const SEPARATORS: &str = "()[]{}<>'\"`|;:,";
 
 pub(crate) fn push_cell(clusters: &Clusters, cell: &Cell, out: &mut String) {
     if cell.is_cluster() {
@@ -88,7 +108,12 @@ pub(crate) fn push_cell(clusters: &Clusters, cell: &Cell, out: &mut String) {
     }
 }
 
-/// One cell of a row as text: its column, its text's byte range in a buffer, and whether it is a blank.
+enum SourceRow<'a> {
+    Screen(&'a Row),
+    History(&'a SbRow),
+}
+
+/// One cell of a row as text: its column and its text's byte range in a buffer.
 #[derive(Clone, Debug)]
 struct TextCell {
     col: usize,
@@ -184,39 +209,28 @@ impl Term {
         }
     }
 
+    fn source_row(&self, line: u64) -> Option<SourceRow<'_>> {
+        let top = self.line_of(0, 0);
+        if line < top {
+            let i = usize::try_from(line.checked_sub(self.first_line())?).ok()?;
+            return self.scrollback().get(i).map(SourceRow::History);
+        }
+        let r = usize::try_from(line - top).ok()?;
+        (r < self.rows()).then(|| SourceRow::Screen(self.row(r)))
+    }
+
     fn row_text_at(&self, line: u64) -> Option<RowText> {
-        let c = &self.core;
-        if c.alt_on {
-            let r = c
-                .alt
-                .row(usize::try_from(line).ok().filter(|&l| l < c.rows)?);
-            return Some(screen_row_text(
-                &c.clusters,
-                &r.cells[..c.cols],
-                r.wrapped(),
-                r.extras,
-            ));
-        }
-        let first = c.sb.first_abs();
-        if line < first {
-            return None;
-        }
-        let i = (line - first) as usize;
-        if i < c.sb.len() {
-            return Some(sb_row_text(c.sb.get(i)?, c.widths));
-        }
-        let r = i - c.sb.len();
-        if r >= c.rows {
-            return None;
-        }
-        let row = c.primary.row(r);
-        let n = if row.never_rewrap() {
+        let row = match self.source_row(line)? {
+            SourceRow::History(sb) => return Some(sb_row_text(sb, self.widths())),
+            SourceRow::Screen(row) => row,
+        };
+        let n = if row.never_rewrap() && !self.alt_screen() {
             row.cells.len()
         } else {
-            c.cols
+            self.cols()
         };
         Some(screen_row_text(
-            &c.clusters,
+            &self.core.clusters,
             &row.cells[..n],
             row.wrapped(),
             row.extras,
@@ -297,8 +311,66 @@ impl Term {
 
     // ---- selection ----
 
+    /// Look up one cell using the same boundaries as copy. History owns its link
+    /// addresses and saved cluster spans, independently of the live intern tables.
+    fn cell_span(&self, line: u64, col: usize) -> Option<(Range<usize>, Option<&Link>)> {
+        if col >= self.cols() {
+            return None;
+        }
+        match self.source_row(line)? {
+            SourceRow::Screen(row) => {
+                let start = col.checked_sub(usize::from(row.cells[col].is_spacer()))?;
+                let cell = &row.cells[start];
+                let link = self.core.links.get(self.cell_extra(cell).link);
+                Some((start..start + 1 + usize::from(cell.is_wide()), link))
+            }
+            SourceRow::History(row) => {
+                let mut reader = row.reader(self.widths());
+                let mut start = 0;
+                for run in row.runs.iter() {
+                    for (_, width) in reader.run(run) {
+                        if col < start + width {
+                            return Some((start..start + width, run.link.as_ref()));
+                        }
+                        start += width;
+                    }
+                }
+                // Compact history omits plain trailing blanks. The panel pads them.
+                Some((col..col + 1, None))
+            }
+        }
+    }
+
+    /// A visible column on an absolute row, snapped to the lead of a wide cell.
+    pub fn selection_point(&self, line: u64, col: usize) -> Option<Point> {
+        let (span, _) = self.cell_span(line, col)?;
+        Some(Point {
+            line,
+            col: span.start,
+        })
+    }
+
+    /// The untrusted OSC 8 address at a point, without acting on it.
+    pub fn link_at_point(&self, p: Point) -> Option<&str> {
+        let (_, link) = self.cell_span(p.line, p.col)?;
+        Some(&link?.uri)
+    }
+
     pub fn selection(&self) -> Option<&Selection> {
         self.core.selection.as_ref()
+    }
+
+    /// Columns to highlight and copy. A rectangular edge may cut a different
+    /// wide cell in each row. Include both halves wherever that happens.
+    pub fn selected_columns(&self, line: u64) -> Option<Range<usize>> {
+        let mut cols = self.selection()?.columns(line)?;
+        if cols.start > 0 {
+            cols.start = self.cell_span(line, cols.start)?.0.start;
+        }
+        if cols.end < self.cols() {
+            cols.end = self.cell_span(line, cols.end - 1)?.0.end;
+        }
+        Some(cols)
     }
 
     pub fn clear_selection(&mut self) {
@@ -360,18 +432,32 @@ impl Term {
         self.row_door(line, &NoSubst).is_some_and(|r| r.wrapped)
     }
 
+    fn word_row(&self, line: u64) -> Option<RowText> {
+        let mut row = self.row_door(line, &NoSubst)?;
+        // Restore plain blanks discarded by compaction for double clicks in
+        // padding. A wrapped row's final gap before a wide cell is not text.
+        if !row.wrapped && row.width < self.cols() {
+            let space = row.buf.len();
+            row.buf.push(' ');
+            row.cells
+                .extend((row.width..self.cols()).map(|col| TextCell {
+                    col,
+                    text: space..space + 1,
+                }));
+        }
+        Some(row)
+    }
+
     /// The edge of the word at `p`, across wrapped rows.
     fn word_edge(&self, p: Point, right: bool) -> Point {
-        let is_sep = |s: &str| s.chars().all(|c| SEPARATORS.contains(c));
-        let Some(rt) = self.row_door(p.line, &NoSubst) else {
+        let is_sep = |s: &str| {
+            s.chars()
+                .all(|c| c.is_whitespace() || SEPARATORS.contains(c))
+        };
+        let Some(rt) = self.word_row(p.line) else {
             return p;
         };
-        let Some(k) = rt
-            .cells
-            .iter()
-            .position(|c| c.col >= p.col)
-            .or(rt.cells.len().checked_sub(1))
-        else {
+        let Some(k) = rt.cells.iter().rposition(|c| c.col <= p.col) else {
             return p;
         };
         let sep = is_sep(&rt.buf[rt.cells[k].text.clone()]);
@@ -386,7 +472,7 @@ impl Term {
                     }
                     k += 1;
                 } else if rt.wrapped && line < self.last_line() {
-                    let Some(next) = self.row_door(line + 1, &NoSubst) else {
+                    let Some(next) = self.word_row(line + 1) else {
                         break;
                     };
                     if next
@@ -408,7 +494,7 @@ impl Term {
                 }
                 k -= 1;
             } else if line > self.first_line() && self.wraps(line - 1) {
-                let Some(prev) = self.row_door(line - 1, &NoSubst) else {
+                let Some(prev) = self.word_row(line - 1) else {
                     break;
                 };
                 if prev
@@ -440,22 +526,11 @@ impl Term {
 
     /// [`Term::selection_text`] through a substitution (objects' design §15, 1.2).
     pub fn selection_text_with(&self, subst: &dyn RunSubst) -> Option<String> {
-        let s = self.core.selection?;
+        let s = self.selection()?;
         let (a, b) = s.ordered();
         let mut out = String::new();
         for line in a.line..=b.line {
-            let (from, to) = match s.kind {
-                SelKind::Block => (a.col.min(b.col), a.col.max(b.col).saturating_add(1)),
-                _ => (
-                    if line == a.line { a.col } else { 0 },
-                    if line == b.line {
-                        b.col.saturating_add(1)
-                    } else {
-                        usize::MAX
-                    },
-                ),
-            };
-            let wraps = self.row_text(line, from..to, subst, &mut out);
+            let wraps = self.row_text(line, self.selected_columns(line)?, subst, &mut out);
             if line != b.line && (!wraps || s.kind == SelKind::Block) {
                 out.push('\n');
             }
