@@ -164,6 +164,7 @@ pub struct CanvasGlyphs {
     context: OffscreenCanvasRenderingContext2d,
     os: FontOs,
     font: String,
+    powerline_font: String,
     font_px: f32,
     cell: CellSize,
     /// the canvas font's own baseline, and the one drawn on (the served font's when there is one)
@@ -193,6 +194,7 @@ impl CanvasGlyphs {
             context,
             os: browser_os(),
             font: String::new(),
+            powerline_font: String::new(),
             font_px: 0.0,
             cell: CellSize {
                 width: 1,
@@ -210,7 +212,7 @@ impl CanvasGlyphs {
     /// The context's state as each drawing needs it (a canvas resized loses it).
     fn prepare_context(&self, powerline: bool) {
         if powerline {
-            self.context.set_font(&format!("{}px 'Symbols Nerd Font Mono', 'Symbols Nerd Font', 'Cascadia Mono NF', 'Cascadia Code NF', 'Cascadia Mono PL', 'Cascadia Code PL', {}", self.font_px, css_families(self.os)));
+            self.context.set_font(&self.powerline_font);
         } else {
             self.context.set_font(&self.font);
         }
@@ -268,7 +270,11 @@ impl GlyphSource for CanvasGlyphs {
     fn set_scale(&mut self, scale: f64) {
         let px = font_px(scale);
         self.font_px = px;
-        self.font = format!("{px}px {}", css_families(self.os));
+        let families = css_families(self.os);
+        self.font = format!("{px}px {families}");
+        self.powerline_font = format!(
+            "{px}px 'Symbols Nerd Font Mono', 'Symbols Nerd Font', 'Cascadia Mono NF', 'Cascadia Code NF', 'Cascadia Mono PL', 'Cascadia Code PL', {families}"
+        );
         self.prepare_context(false);
         let height = (px * LINE_HEIGHT).round().max(1.0);
         let (width, baseline) = match self.context.measure_text("0") {

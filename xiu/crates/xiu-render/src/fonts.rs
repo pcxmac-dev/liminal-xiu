@@ -112,12 +112,15 @@ pub fn served_family(faces: &[String]) -> Option<String> {
 pub struct FontGlyphs {
     fonts: FontSystem,
     swash: SwashCache,
+    /// Reusable one-line shaping buffer, resized when `font_px` changes and shared between
+    /// `source` and `draw` so a cache miss shapes only once.
+    shape_buffer: Buffer,
+    /// Text currently shaped in `shape_buffer` at the current `font_px`, if any.
+    last_shaped: Option<String>,
     family: Option<String>,
     grid: Option<fontdb::ID>,
     grid_face: ([u8; 32], u32),
     faces: HashMap<fontdb::ID, ([u8; 32], u32)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pending_hashes: HashMap<fontdb::ID, std::thread::JoinHandle<[u8; 32]>>,
     powerline_faces: Vec<fontdb::ID>,
     font_px: f32,
     cell: CellSize,
@@ -125,23 +128,36 @@ pub struct FontGlyphs {
     what: &'static str,
     /// Whether each font a glyph came from has a COLR table, read once per font.
     colr: HashMap<fontdb::ID, bool>,
+    /// Number of `Buffer` shaping passes run (used by tests to verify single-pass shaping and
+    /// the ASCII charmap fast path).
+    #[cfg(test)]
+    buffer_shapes: usize,
 }
 
 impl FontGlyphs {
     /// Draws with `fonts` in `family` (or its generic monospace) at `scale`; `what` names the
     /// fonts for the log.
-    pub fn new(fonts: FontSystem, family: Option<String>, scale: f64, what: &'static str) -> Self {
+    pub fn new(
+        mut fonts: FontSystem,
+        family: Option<String>,
+        scale: f64,
+        what: &'static str,
+    ) -> Self {
+        let px = font_px(scale);
+        let mut shape_buffer =
+            Buffer::new(&mut fonts, Metrics::new(px, (px * LINE_HEIGHT).round()));
+        shape_buffer.set_size(None, None);
         let mut glyphs = FontGlyphs {
             fonts,
             swash: SwashCache::new(),
+            shape_buffer,
+            last_shaped: None,
             family,
             grid: None,
             grid_face: (xiu_glyphs::face_hash(b"no grid face"), 0),
             faces: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            pending_hashes: HashMap::new(),
             powerline_faces: Vec::new(),
-            font_px: font_px(scale),
+            font_px: px,
             cell: CellSize {
                 width: 1,
                 height: 1,
@@ -149,6 +165,8 @@ impl FontGlyphs {
             baseline: 0,
             what,
             colr: HashMap::new(),
+            #[cfg(test)]
+            buffer_shapes: 0,
         };
         glyphs.set_scale(scale);
         if let Some(id) = glyphs.grid {
@@ -222,56 +240,155 @@ impl FontGlyphs {
         }
     }
 
-    /// `text` shaped on one line at the current size, in the grid's font (and, for what it
-    /// lacks, cosmic-text's fallback among the fonts it holds).
-    fn shaped(&mut self, text: &str) -> Buffer {
+    /// Shapes `text` on one line into `self.shape_buffer` at the current size, in the grid's font
+    /// (and, for what it lacks, cosmic-text's fallback among the fonts it holds). When `text` is
+    /// already what `shape_buffer` holds (e.g. `source` followed immediately by `draw` on a glyph
+    /// cache miss), the previous pass is reused without re-shaping.
+    fn shape(&mut self, text: &str) {
+        if self.last_shaped.as_deref() == Some(text) {
+            return;
+        }
         let attrs = match &self.family {
             Some(name) => Attrs::new().family(Family::Name(name)),
             None => Attrs::new().family(Family::Monospace),
         };
-        let metrics = Metrics::new(self.font_px, (self.font_px * LINE_HEIGHT).round());
-        let mut buffer = Buffer::new(&mut self.fonts, metrics);
-        buffer.set_size(None, None);
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        buffer
+        self.shape_buffer
+            .set_text(text, &attrs, Shaping::Advanced, None);
+        self.shape_buffer.shape_until_scroll(&mut self.fonts, false);
+        match &mut self.last_shaped {
+            Some(cached) => {
+                cached.clear();
+                cached.push_str(text);
+            }
+            None => self.last_shaped = Some(text.to_owned()),
+        }
+        #[cfg(test)]
+        {
+            self.buffer_shapes += 1;
+        }
     }
 
-    /// Hash the banner's fallback faces while the native window requests its GPU.
-    /// The worker reads the same immutable font bytes used by the rasterizer.
+    /// Fast path for a single printable ASCII character present in the grid font's charmap,
+    /// returning `(grid_font_id, glyph_id, advance_px)` without invoking `cosmic_text::Buffer`
+    /// or HarfBuzz shaping.
+    fn ascii_grid_glyph(&mut self, grapheme: &str) -> Option<(fontdb::ID, u16, f32)> {
+        let &[b @ b' '..=b'~'] = grapheme.as_bytes() else {
+            return None;
+        };
+        let grid_id = self.grid?;
+        let font = self.fonts.get_font(grid_id, cosmic_text::Weight::NORMAL)?;
+        let swash_font = font.as_swash();
+        let glyph_id = swash_font.charmap().map(char::from(b));
+        if glyph_id == 0 {
+            return None;
+        }
+        let advance = swash_font
+            .glyph_metrics(&[])
+            .scale(self.font_px)
+            .advance_width(glyph_id);
+        Some((grid_id, glyph_id, advance))
+    }
+
+    /// Populate face identities for the banner's fallback faces before the first frame.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prefetch_banner_faces(&mut self) {
-        let banner = self.shaped(xiu_core::title::APP_TITLE);
-        for glyph in banner.layout_runs().flat_map(|run| run.glyphs) {
-            let id = glyph.font_id;
-            if self.faces.contains_key(&id) || self.pending_hashes.contains_key(&id) {
-                continue;
-            }
-            if let Some(font) = self.fonts.get_font(id, cosmic_text::Weight::NORMAL)
-                && let Ok(worker) = std::thread::Builder::new()
-                    .name("Xiu banner font hash".into())
-                    .spawn(move || xiu_glyphs::face_hash(font.data()))
-            {
-                self.pending_hashes.insert(id, worker);
-            }
+        self.shape(xiu_core::title::APP_TITLE);
+        let ids: Vec<fontdb::ID> = self
+            .shape_buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|g| g.font_id))
+            .collect();
+        for id in ids {
+            self.face(id);
         }
     }
 
     fn face(&mut self, id: fontdb::ID) -> ([u8; 32], u32) {
         *self.faces.entry(id).or_insert_with(|| {
             let index = self.fonts.db().face(id).expect("resolved face").index;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(worker) = self.pending_hashes.remove(&id)
-                && let Ok(hash) = worker.join()
-            {
-                return (hash, index);
-            }
             let font = self
                 .fonts
                 .get_font(id, cosmic_text::Weight::NORMAL)
                 .expect("resolved face");
-            (xiu_glyphs::face_hash(font.data()), index)
+            (face_identity(font.data(), index), index)
         })
+    }
+
+    fn single_face_signature(&mut self, id: fontdb::ID) -> [u8; 32] {
+        let (hash, index) = self.face(id);
+        let mut signature = [0u8; 36];
+        signature[..32].copy_from_slice(&hash);
+        signature[32..].copy_from_slice(&index.to_le_bytes());
+        xiu_glyphs::face_hash(&signature)
+    }
+
+    fn draw_shaped(
+        &mut self,
+        grapheme: &str,
+        w: i32,
+        h: i32,
+        mut out: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        self.shape(grapheme);
+        // a grapheme any part of which no font here holds is handed on whole (the browser's
+        // fallback on the web, Xiu's missing box natively), never drawn with a .notdef in it:
+        // shaping turns a missing VS16 or ZWJ into a space and a keycap's digit is in the grid
+        // font, so a sequence is rarely all .notdef
+        let has_missing = self
+            .shape_buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .any(|g| g.glyph_id == 0);
+        if has_missing {
+            return grapheme.trim().is_empty().then_some(out);
+        }
+        // every glyph is found: what they draw is the grapheme, a blank too (U+2800 is an empty
+        // glyph in Cascadia Mono, and in DejaVu Sans, which cosmic-text falls back to for it where
+        // the grid font is DejaVu Sans Mono), unless swash cannot render one of them or one from a
+        // colour font comes out without ink ([`inkless_counts_as_missing`])
+        let FontGlyphs {
+            fonts,
+            swash,
+            shape_buffer,
+            colr,
+            baseline,
+            ..
+        } = self;
+        let mut target = RasterTarget {
+            out: &mut out,
+            width: w,
+            height: h,
+            baseline: *baseline,
+        };
+        let mut rendered = true;
+        for run in shape_buffer.layout_runs() {
+            if run.glyphs.is_empty() {
+                continue;
+            }
+            // centred across its box: a glyph from a font wider or narrower than the grid's
+            // (修 from a CJK font in two cells) stays inside its own cells
+            let x0 = ((w as f32 - run.line_w) / 2.0).round().max(0.0);
+            for glyph in run.glyphs {
+                let physical = glyph.physical((x0, 0.0), 1.0);
+                let cluster = grapheme.get(glyph.start..glyph.end).unwrap_or(grapheme);
+                if !blit_glyph(
+                    fonts,
+                    swash,
+                    colr,
+                    BlitGlyph {
+                        font_id: glyph.font_id,
+                        cache_key: physical.cache_key,
+                        x: physical.x,
+                        y: physical.y,
+                        cluster,
+                    },
+                    &mut target,
+                ) {
+                    rendered = false;
+                }
+            }
+        }
+        (rendered || grapheme.trim().is_empty()).then_some(out)
     }
 
     fn powerline_glyph(&mut self, ch: char) -> Option<(fontdb::ID, u16)> {
@@ -354,6 +471,163 @@ fn coverage(image: &cosmic_text::SwashImage, i: usize) -> u8 {
             ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8
         }
     }
+}
+
+struct BlitGlyph<'a> {
+    font_id: fontdb::ID,
+    cache_key: cosmic_text::CacheKey,
+    x: i32,
+    y: i32,
+    cluster: &'a str,
+}
+
+struct RasterTarget<'a> {
+    out: &'a mut [u8],
+    width: i32,
+    height: i32,
+    baseline: i32,
+}
+
+/// Blits one rasterized glyph onto `target` without cloning `SwashImage`, returning `false` if
+/// swash could not render it or a colour-font glyph came out inkless when it should show.
+fn blit_glyph(
+    fonts: &mut FontSystem,
+    swash: &mut SwashCache,
+    colr_cache: &mut HashMap<fontdb::ID, bool>,
+    glyph: BlitGlyph<'_>,
+    target: &mut RasterTarget<'_>,
+) -> bool {
+    let colr = *colr_cache.entry(glyph.font_id).or_insert_with(|| {
+        fonts
+            .db()
+            .with_face_data(glyph.font_id, |data, index| {
+                has_table(data, index, *b"COLR")
+            })
+            .unwrap_or(false)
+    });
+    let Some(image) = swash.get_image(fonts, glyph.cache_key).as_ref() else {
+        return false;
+    };
+    let p = image.placement;
+    let inked = p.width > 0
+        && p.height > 0
+        && match image.content {
+            SwashContent::Mask => image.data.iter().any(|&c| c > 0),
+            // a colour pixel shows by its alpha; a subpixel mask by any channel
+            SwashContent::Color => image.data.chunks(4).any(|px| px[3] > 0),
+            SwashContent::SubpixelMask => image
+                .data
+                .chunks(4)
+                .any(|px| px[..3].iter().any(|&c| c > 0)),
+        };
+    if inkless_counts_as_missing(inked, colr, glyph.cluster) {
+        return false;
+    }
+    let left = glyph.x + p.left;
+    // on the grid font's baseline, whatever font drew it (not the run's own line,
+    // which a CJK or emoji font's taller box would move)
+    let top = target.baseline + glyph.y - p.top;
+    for y in 0..p.height as i32 {
+        for x in 0..p.width as i32 {
+            let (tx, ty) = (left + x, top + y);
+            if tx < 0 || ty < 0 || tx >= target.width || ty >= target.height {
+                continue;
+            }
+            let i = (y * p.width as i32 + x) as usize;
+            let cov = coverage(image, i);
+            let at = (ty * target.width + tx) as usize;
+            target.out[at] = target.out[at].max(cov);
+        }
+    }
+    true
+}
+
+/// Maximum font buffer size hashed in full. Tiny test fixtures omit OpenType table checksums;
+/// real font files are tens of KiB to tens of MiB and use the table-directory identity below.
+const FULL_HASH_LIMIT: usize = 4096;
+
+/// Fast, deterministic identity for face `index` of font bytes `data` (SFNT or TrueType
+/// collection).
+///
+/// For real-sized OpenType/TTC files this hashes only the face's offset table, 16-byte table
+/// directory records (each carrying tag, 32-bit OpenType checksum, offset and length), the
+/// `head` table when present (`fontRevision`, `checkSumAdjustment` and timestamps), the file
+/// length and the face index — typically a few hundred bytes instead of 15–30 MiB. Tiny buffers
+/// (`<= 4 KiB`) are hashed in full so synthetic fixtures with zeroed checksums still distinguish
+/// outline edits.
+pub fn face_identity(data: &[u8], index: u32) -> [u8; 32] {
+    if data.len() <= FULL_HASH_LIMIT {
+        let mut buf = Vec::with_capacity(16 + 4 + data.len());
+        buf.extend_from_slice(b"xiu-face-full-1\0");
+        buf.extend_from_slice(&index.to_le_bytes());
+        buf.extend_from_slice(data);
+        return xiu_glyphs::face_hash(&buf);
+    }
+    if let Some(digest) = sfnt_directory_identity(data, index) {
+        return digest;
+    }
+    // Non-SFNT or truncated large buffer: hash total length, face index, and head/mid/tail slices.
+    let mut buf = Vec::with_capacity(16 + 8 + 4 + 3 * 1024);
+    buf.extend_from_slice(b"xiu-face-raw-1\0\0");
+    buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&index.to_le_bytes());
+    let mid = data.len() / 2;
+    buf.extend_from_slice(&data[..1024]);
+    buf.extend_from_slice(&data[mid - 512..mid + 512]);
+    buf.extend_from_slice(&data[data.len() - 1024..]);
+    xiu_glyphs::face_hash(&buf)
+}
+
+fn sfnt_directory_identity(data: &[u8], index: u32) -> Option<[u8; 32]> {
+    let u32_at = |at: usize| {
+        data.get(at..at.checked_add(4)?)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let magic: [u8; 4] = data.get(0..4)?.try_into().ok()?;
+    let face_offset = if &magic == b"ttcf" {
+        let count = u32_at(8)?;
+        if index >= count {
+            return None;
+        }
+        let off_pos = 12usize.checked_add(4usize.checked_mul(index as usize)?)?;
+        u32_at(off_pos)? as usize
+    } else if matches!(&magic, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1") {
+        0
+    } else {
+        return None;
+    };
+    let count_bytes: [u8; 2] = data
+        .get(face_offset.checked_add(4)?..face_offset.checked_add(6)?)?
+        .try_into()
+        .ok()?;
+    let num_tables = usize::from(u16::from_be_bytes(count_bytes));
+    if num_tables == 0 {
+        return None;
+    }
+    let dir_start = face_offset.checked_add(12)?;
+    let dir_end = dir_start.checked_add(num_tables.checked_mul(16)?)?;
+    let header_and_dir = data.get(face_offset..dir_end)?;
+    let mut head_bytes: &[u8] = &[];
+    for rec in header_and_dir[12..].chunks_exact(16) {
+        if rec.starts_with(b"head") {
+            let head_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+            let head_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+            if head_len <= 128
+                && let Some(end) = head_off.checked_add(head_len)
+                && let Some(slice) = data.get(head_off..end)
+            {
+                head_bytes = slice;
+            }
+            break;
+        }
+    }
+    let mut buf = Vec::with_capacity(16 + 8 + 4 + header_and_dir.len() + head_bytes.len());
+    buf.extend_from_slice(b"xiu-face-dir-1\0\0");
+    buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&index.to_le_bytes());
+    buf.extend_from_slice(header_and_dir);
+    buf.extend_from_slice(head_bytes);
+    Some(xiu_glyphs::face_hash(&buf))
 }
 
 /// How a browser's fetch of the served grid font is bounded in time (`canvas.rs`), so a login
@@ -462,22 +736,27 @@ impl FontSource for FontGlyphs {
     }
 
     fn source(&mut self, grapheme: &str) -> Option<[u8; 32]> {
-        let ids = if crate::glyphs::is_powerline(grapheme) {
-            vec![self.powerline_glyph(grapheme.chars().next()?)?.0]
-        } else {
-            let buffer = self.shaped(grapheme);
-            let mut ids = Vec::new();
-            for glyph in buffer.layout_runs().flat_map(|run| run.glyphs) {
-                if glyph.glyph_id == 0 {
-                    return None;
-                }
-                if ids.last() != Some(&glyph.font_id) {
-                    ids.push(glyph.font_id);
-                }
+        if crate::glyphs::is_powerline(grapheme) {
+            let id = self.powerline_glyph(grapheme.chars().next()?)?.0;
+            return Some(self.single_face_signature(id));
+        }
+        if let Some((grid_id, _, _)) = self.ascii_grid_glyph(grapheme) {
+            return Some(self.single_face_signature(grid_id));
+        }
+        self.shape(grapheme);
+        let mut ids = Vec::new();
+        for glyph in self.shape_buffer.layout_runs().flat_map(|run| run.glyphs) {
+            if glyph.glyph_id == 0 {
+                return None;
             }
-            ids
-        };
-        let mut signature = Vec::new();
+            if ids.last() != Some(&glyph.font_id) {
+                ids.push(glyph.font_id);
+            }
+        }
+        if let [id] = ids.as_slice() {
+            return Some(self.single_face_signature(*id));
+        }
+        let mut signature = Vec::with_capacity(ids.len() * 36);
         for id in ids {
             let (hash, index) = self.face(id);
             signature.extend_from_slice(&hash);
@@ -491,14 +770,23 @@ impl FontSource for FontGlyphs {
     }
 
     fn set_scale(&mut self, scale: f64) {
-        self.font_px = font_px(scale);
-        let shaped = self.shaped("0");
-        self.grid = shaped
+        let px = font_px(scale);
+        if px.to_bits() != self.font_px.to_bits() {
+            self.font_px = px;
+            let metrics = Metrics::new(self.font_px, (self.font_px * LINE_HEIGHT).round());
+            self.shape_buffer = Buffer::new(&mut self.fonts, metrics);
+            self.shape_buffer.set_size(None, None);
+        }
+        self.last_shaped = None;
+        self.shape("0");
+        self.grid = self
+            .shape_buffer
             .layout_runs()
             .next()
             .and_then(|r| r.glyphs.first())
             .map(|g| g.font_id);
-        let zero = shaped
+        let zero = self
+            .shape_buffer
             .layout_runs()
             .next()
             .map(|run| (run.glyphs.iter().map(|g| g.w).sum::<f32>(), run.line_y));
@@ -524,84 +812,38 @@ impl FontSource for FontGlyphs {
         }
         let (w, h) = (i32::from(width), i32::from(height));
         let mut out = vec![0u8; usize::from(width) * usize::from(height)];
-        let buffer = self.shaped(grapheme);
-        // a grapheme any part of which no font here holds is handed on whole (the browser's
-        // fallback on the web, Xiu's missing box natively), never drawn with a .notdef in it:
-        // shaping turns a missing VS16 or ZWJ into a space and a keycap's digit is in the grid
-        // font, so a sequence is rarely all .notdef
-        let ids: Vec<u16> = buffer
-            .layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
-            .collect();
-        if !holds_every_glyph(&ids) {
-            return grapheme.trim().is_empty().then_some(out);
+        if let Some((grid_id, glyph_id, advance)) = self.ascii_grid_glyph(grapheme) {
+            let x0 = ((w as f32 - advance) / 2.0).round().max(0.0);
+            let (cache_key, px, py) = cosmic_text::CacheKey::new(
+                grid_id,
+                glyph_id,
+                self.font_px,
+                (x0, 0.0),
+                cosmic_text::Weight::NORMAL,
+                cosmic_text::CacheKeyFlags::empty(),
+            );
+            let mut target = RasterTarget {
+                out: &mut out,
+                width: w,
+                height: h,
+                baseline: self.baseline,
+            };
+            let rendered = blit_glyph(
+                &mut self.fonts,
+                &mut self.swash,
+                &mut self.colr,
+                BlitGlyph {
+                    font_id: grid_id,
+                    cache_key,
+                    x: px,
+                    y: py,
+                    cluster: grapheme,
+                },
+                &mut target,
+            );
+            return (rendered || grapheme.trim().is_empty()).then_some(out);
         }
-        // every glyph is found: what they draw is the grapheme, a blank too (U+2800 is an empty
-        // glyph in Cascadia Mono, and in DejaVu Sans, which cosmic-text falls back to for it where
-        // the grid font is DejaVu Sans Mono), unless swash cannot render one of them or one from a
-        // colour font comes out without ink ([`inkless_counts_as_missing`])
-        let mut rendered = true;
-        for run in buffer.layout_runs() {
-            if run.glyphs.is_empty() {
-                continue;
-            }
-            // centred across its box: a glyph from a font wider or narrower than the grid's
-            // (修 from a CJK font in two cells) stays inside its own cells
-            let x0 = ((w as f32 - run.line_w) / 2.0).round().max(0.0);
-            for glyph in run.glyphs {
-                let physical = glyph.physical((x0, 0.0), 1.0);
-                let Some(image) = self
-                    .swash
-                    .get_image(&mut self.fonts, physical.cache_key)
-                    .clone()
-                else {
-                    rendered = false;
-                    continue;
-                };
-                let p = image.placement;
-                let colr = *self.colr.entry(glyph.font_id).or_insert_with(|| {
-                    self.fonts
-                        .db()
-                        .with_face_data(glyph.font_id, |data, index| {
-                            has_table(data, index, *b"COLR")
-                        })
-                        .unwrap_or(false)
-                });
-                let inked = p.width > 0
-                    && p.height > 0
-                    && match image.content {
-                        SwashContent::Mask => image.data.iter().any(|&c| c > 0),
-                        // a colour pixel shows by its alpha; a subpixel mask by any channel
-                        SwashContent::Color => image.data.chunks(4).any(|px| px[3] > 0),
-                        SwashContent::SubpixelMask => image
-                            .data
-                            .chunks(4)
-                            .any(|px| px[..3].iter().any(|&c| c > 0)),
-                    };
-                let cluster = grapheme.get(glyph.start..glyph.end).unwrap_or(grapheme);
-                if inkless_counts_as_missing(inked, colr, cluster) {
-                    rendered = false;
-                    continue;
-                }
-                let left = physical.x + p.left;
-                // on the grid font's baseline, whatever font drew it (not the run's own line,
-                // which a CJK or emoji font's taller box would move)
-                let top = self.baseline + physical.y - p.top;
-                for y in 0..p.height as i32 {
-                    for x in 0..p.width as i32 {
-                        let (tx, ty) = (left + x, top + y);
-                        if tx < 0 || ty < 0 || tx >= w || ty >= h {
-                            continue;
-                        }
-                        let i = (y * p.width as i32 + x) as usize;
-                        let coverage = coverage(&image, i);
-                        let at = (ty * w + tx) as usize;
-                        out[at] = out[at].max(coverage);
-                    }
-                }
-            }
-        }
-        (rendered || grapheme.trim().is_empty()).then_some(out)
+        self.draw_shaped(grapheme, w, h, out)
     }
 
     fn describe(&self) -> String {
@@ -804,9 +1046,10 @@ mod tests {
 
     /// The glyph ids `text` shapes to in `font` (0: the font's .notdef).
     fn glyph_ids(font: &mut FontGlyphs, text: &str) -> Vec<u16> {
-        font.shaped(text)
+        font.shape(text);
+        font.shape_buffer
             .layout_runs()
-            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>())
+            .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
             .collect()
     }
 
@@ -946,14 +1189,16 @@ mod tests {
             let Some(drawn) = font.draw(text, w * cells, h) else {
                 continue;
             };
-            let buffer = font.shaped(text);
-            let run = buffer.layout_runs().next().unwrap();
-            let glyph = &run.glyphs[0];
-            let physical = glyph.physical((0.0, 0.0), 1.0);
+            font.shape(text);
+            let (physical, line_y) = {
+                let run = font.shape_buffer.layout_runs().next().unwrap();
+                (run.glyphs[0].physical((0.0, 0.0), 1.0), run.line_y)
+            };
+            let baseline = font.baseline();
             let image = font
                 .swash
                 .get_image(&mut font.fonts, physical.cache_key)
-                .clone()
+                .as_ref()
                 .unwrap();
             // the image's first row with anything in it (an emoji's may start transparent)
             let bytes = match image.content {
@@ -966,7 +1211,7 @@ mod tests {
                 .chunks(row)
                 .position(|r| r.iter().skip(bytes - 1).step_by(bytes).any(|&c| c > 0))
                 .unwrap() as i32;
-            let want = font.baseline() + physical.y - image.placement.top + lead;
+            let want = baseline + physical.y - image.placement.top + lead;
             let stride = usize::from(w * cells);
             let first = (0..usize::from(h))
                 .find(|&y| drawn[y * stride..(y + 1) * stride].iter().any(|&p| p > 0))
@@ -975,7 +1220,7 @@ mod tests {
                 first,
                 want.max(0),
                 "{text}: its own line puts its top at {}",
-                run.line_y.round() as i32 + physical.y - image.placement.top
+                line_y.round() as i32 + physical.y - image.placement.top
             );
         }
     }
@@ -1221,19 +1466,21 @@ mod tests {
         let mut db = fontdb::Database::new();
         db.load_font_data(test_font("Grid", '0', false, Some(true)));
         let cjk = test_font("Banner fallback", '修', false, Some(false));
-        let expected = xiu_glyphs::face_hash(&cjk);
+        let expected = face_identity(&cjk, 0);
         db.load_font_data(cjk);
         let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
         let mut glyphs = FontGlyphs::new(fonts, Some("Grid".into()), 1., "fixtures");
+        let grid_id = glyphs.grid.expect("grid face resolved");
         glyphs.prefetch_banner_faces();
         let id = *glyphs
-            .pending_hashes
+            .faces
             .keys()
-            .next()
-            .expect("banner fallback queued");
+            .find(|&&id| id != grid_id)
+            .expect("banner fallback cached");
         assert_eq!(glyphs.face(id), (expected, 0));
+        let count = glyphs.faces.len();
         glyphs.prefetch_banner_faces();
-        assert!(glyphs.pending_hashes.is_empty());
+        assert_eq!(glyphs.faces.len(), count);
     }
 
     #[test]
@@ -1453,5 +1700,197 @@ mod tests {
         let read = source.find(".array_buffer()").unwrap();
         assert!(held < fetched && fetched < read);
         assert!(!source.contains("let _ = AbortTimer"));
+    }
+
+    #[test]
+    fn cjk_miss_shapes_once_across_source_and_draw() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(test_font("Grid", '0', false, Some(true)));
+        db.load_font_data(test_font("CJK Fallback", '修', false, Some(false)));
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut glyphs = FontGlyphs::new(fonts, Some("Grid".into()), 1.0, "fixtures");
+        let (w, h) = (glyphs.cell().width as u16, glyphs.cell().height as u16);
+
+        let before = glyphs.buffer_shapes;
+        let grid_id = glyphs.grid.unwrap();
+        let src = glyphs.source("修").expect("CJK fallback supplies 修");
+        assert_ne!(src, glyphs.single_face_signature(grid_id));
+        let pixels = glyphs.draw("修", w * 2, h).expect("CJK fallback draws 修");
+        assert!(pixels.iter().any(|&p| p > 0), "修 draws ink");
+        assert_eq!(
+            glyphs.buffer_shapes - before,
+            1,
+            "source + draw on a CJK miss must shape once (2 without single-pass reuse)"
+        );
+    }
+
+    #[test]
+    fn ascii_grid_miss_skips_buffer_shaping_with_pixel_exact_parity() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(test_font("Grid", 'a', false, Some(true)));
+        let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut fixture = FontGlyphs::new(fonts, Some("Grid".into()), 1.0, "fixtures");
+        let (w, h) = (fixture.cell().width as u16, fixture.cell().height as u16);
+
+        let before = fixture.buffer_shapes;
+        let fast_src = fixture.source("a").expect("grid font has a");
+        let fast_pixels = fixture.draw("a", w, h).expect("grid font draws a");
+        assert_eq!(
+            fixture.buffer_shapes, before,
+            "ASCII grid-font miss must use 0 Buffer shapes"
+        );
+        assert!(fast_pixels.iter().any(|&p| p > 0), "a draws ink");
+
+        fixture.last_shaped = None;
+        let shaped_pixels = fixture
+            .draw_shaped(
+                "a",
+                i32::from(w),
+                i32::from(h),
+                vec![0; usize::from(w) * usize::from(h)],
+            )
+            .expect("shaped path draws a");
+        assert_eq!(fixture.buffer_shapes, before + 1);
+        assert_eq!(fast_pixels, shaped_pixels);
+        let run = fixture.shape_buffer.layout_runs().next().unwrap();
+        let shaped_id = run.glyphs[0].font_id;
+        assert_eq!(fast_src, fixture.single_face_signature(shaped_id));
+
+        // Full printable ASCII parity on the host's real grid font, when present.
+        let Some((bytes, _)) = served_grid_font() else {
+            return;
+        };
+        let mut served = FontGlyphs::from_bytes(bytes, 1.25).expect("grid font reads");
+        let (w, h) = (served.cell().width as u16, served.cell().height as u16);
+        let buf_len = usize::from(w) * usize::from(h);
+        for b in b' '..=b'~' {
+            let text = [b];
+            let grapheme = std::str::from_utf8(&text).unwrap();
+            let before = served.buffer_shapes;
+            let fast_src = served.source(grapheme).expect("grid font has ASCII");
+            let fast_pixels = served.draw(grapheme, w, h).expect("grid font draws ASCII");
+            assert_eq!(
+                served.buffer_shapes, before,
+                "ASCII {grapheme:?} must not use Buffer shaping"
+            );
+            served.last_shaped = None;
+            let shaped_pixels = served
+                .draw_shaped(grapheme, i32::from(w), i32::from(h), vec![0; buf_len])
+                .expect("shaped path draws ASCII");
+            assert_eq!(
+                fast_pixels, shaped_pixels,
+                "ASCII {grapheme:?} fast path must be pixel-identical to Buffer shaping"
+            );
+            let run = served.shape_buffer.layout_runs().next().unwrap();
+            let shaped_id = run.glyphs[0].font_id;
+            assert_eq!(
+                fast_src,
+                served.single_face_signature(shaped_id),
+                "ASCII {grapheme:?} source digest must match shaped path"
+            );
+        }
+    }
+
+    #[test]
+    fn face_identity_of_16_mib_synthetic_font_is_under_1_ms() {
+        const PAYLOAD: usize = 16 * 1024 * 1024;
+        let dir_end = 12 + 3 * 16;
+        let head_off = dir_end;
+        let head_len = 54usize;
+        let cmap_off = head_off + 56;
+        let cmap_len = 16usize;
+        let glyf_off = cmap_off + cmap_len;
+        let total = glyf_off + PAYLOAD;
+
+        let mut font = vec![0u8; total];
+        font[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        font[4..6].copy_from_slice(&3u16.to_be_bytes());
+        let write_rec = |buf: &mut [u8],
+                         slot: usize,
+                         tag: &[u8; 4],
+                         csum: u32,
+                         off: usize,
+                         len: usize| {
+            let at = 12 + slot * 16;
+            buf[at..at + 4].copy_from_slice(tag);
+            buf[at + 4..at + 8].copy_from_slice(&csum.to_be_bytes());
+            buf[at + 8..at + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            buf[at + 12..at + 16].copy_from_slice(&(len as u32).to_be_bytes());
+        };
+        write_rec(&mut font, 0, b"cmap", 0x1111_2222, cmap_off, cmap_len);
+        write_rec(&mut font, 1, b"glyf", 0x3333_4444, glyf_off, PAYLOAD);
+        write_rec(&mut font, 2, b"head", 0x5555_6666, head_off, head_len);
+        font[head_off..head_off + 4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        font[head_off + 8..head_off + 12].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+
+        assert!(font.len() >= PAYLOAD);
+        let began = std::time::Instant::now();
+        let id = face_identity(&font, 0);
+        let elapsed = began.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1),
+            "16 MiB face_identity took {elapsed:?} (expected < 1 ms)"
+        );
+        assert_eq!(face_identity(&font, 0), id);
+        // Directory checksum change invalidates identity.
+        font[12 + 16 + 4] ^= 1;
+        assert_ne!(face_identity(&font, 0), id);
+        font[12 + 16 + 4] ^= 1;
+        // head table revision / checkSumAdjustment change invalidates identity.
+        font[head_off + 8] ^= 1;
+        assert_ne!(face_identity(&font, 0), id);
+        font[head_off + 8] ^= 1;
+        assert_eq!(face_identity(&font, 0), id);
+
+        // Two-face 16 MiB TTC collection also stays under 1 ms and distinguishes faces.
+        let face0_off = 12 + 8;
+        let face1_off = face0_off + 12 + 16;
+        let ttc_glyf_off = face1_off + 12 + 16;
+        let mut ttc = vec![0u8; ttc_glyf_off + PAYLOAD];
+        ttc[0..4].copy_from_slice(b"ttcf");
+        ttc[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc[8..12].copy_from_slice(&2u32.to_be_bytes());
+        ttc[12..16].copy_from_slice(&(face0_off as u32).to_be_bytes());
+        ttc[16..20].copy_from_slice(&(face1_off as u32).to_be_bytes());
+        for (face_off, csum) in [(face0_off, 0xAAAA_0001u32), (face1_off, 0xBBBB_0002u32)] {
+            ttc[face_off..face_off + 4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc[face_off + 4..face_off + 6].copy_from_slice(&1u16.to_be_bytes());
+            let rec = face_off + 12;
+            ttc[rec..rec + 4].copy_from_slice(b"glyf");
+            ttc[rec + 4..rec + 8].copy_from_slice(&csum.to_be_bytes());
+            ttc[rec + 8..rec + 12].copy_from_slice(&(ttc_glyf_off as u32).to_be_bytes());
+            ttc[rec + 12..rec + 16].copy_from_slice(&(PAYLOAD as u32).to_be_bytes());
+        }
+        let began = std::time::Instant::now();
+        let f0 = face_identity(&ttc, 0);
+        let f1 = face_identity(&ttc, 1);
+        let ttc_elapsed = began.elapsed();
+        assert!(
+            ttc_elapsed < std::time::Duration::from_millis(1),
+            "16 MiB TTC face_identity took {ttc_elapsed:?} (expected < 1 ms)"
+        );
+        assert_ne!(f0, f1);
+    }
+
+    #[test]
+    fn canvas_preformats_powerline_font_in_set_scale() {
+        let source = include_str!("canvas.rs")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(source.contains("powerline_font: String,"));
+        assert!(source.contains("self.powerline_font = format!("));
+        let prep_start = source
+            .find("fn prepare_context(&self, powerline: bool)")
+            .expect("prepare_context present");
+        let prep_end = source[prep_start..]
+            .find("fn draw(")
+            .expect("draw follows prepare_context");
+        let prep = &source[prep_start..prep_start + prep_end];
+        assert!(prep.contains("self.context.set_font(&self.powerline_font);"));
+        assert!(
+            !prep.contains("format!("),
+            "prepare_context must not format the Powerline CSS font string on each draw"
+        );
     }
 }

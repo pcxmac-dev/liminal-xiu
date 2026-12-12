@@ -16,8 +16,8 @@ use xiu_glyphs::{Bitmap, Glyph, GlyphKey, Kind, RasterVersion, Strike, face_hash
 use xiu_core::grid::CellSize;
 
 /// Version of terminal bitmaps in the shared glyph cache. Bump for changes to
-/// font selection, rasterization, placement or procedural symbols.
-pub const TERMINAL_RASTER_VERSION: u32 = 2;
+/// font selection, face identity digests, rasterization, placement or procedural symbols.
+pub const TERMINAL_RASTER_VERSION: u32 = 3;
 
 /// What draws one grapheme into a cell's box.
 pub trait GlyphSource {
