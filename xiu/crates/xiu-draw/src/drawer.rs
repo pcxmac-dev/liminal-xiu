@@ -72,7 +72,7 @@ pub struct Skipped {
     pub missing_image: usize,
     pub atlas_full: usize,
     pub glyph_too_large: usize,
-    /// Number of visible border sides whose non-solid style was drawn solid.
+    /// Retained for callers tracking solid fallbacks. All current styles are supported.
     pub border_style_solid: usize,
     /// Image items refused for invalid decoded dimensions/data or the upload limit.
     pub image_limit: usize,

@@ -124,6 +124,7 @@ enum Mode {
     Image,
     Clip,
     Underlay,
+    StyledBorder,
 }
 
 #[derive(Clone)]
@@ -133,12 +134,13 @@ pub(crate) struct Shape {
     mode: Mode,
     corners: [Size; 4],
     widths: [f32; 4],
+    styles: [u8; 4],
     colors: [Color; 4],
     opacity: f32,
     nearest: bool,
 }
 
-/// CSS Backgrounds 3 §5.5 scales every corner by the same factor.
+/// CSS Backgrounds 3 §4.5 scales every corner by the same factor.
 fn corners(rect: Rect, radii: Radii) -> [Size; 4] {
     let [tl, tr, br, bl] = [
         radii.top_left,
@@ -190,6 +192,7 @@ impl Shape {
             },
             corners: corners(rect, radii),
             widths: [0.; 4],
+            styles: [0; 4],
             colors: [color; 4],
             opacity: 1.,
             nearest: true,
@@ -211,33 +214,49 @@ impl Shape {
         colors: Sides<Color>,
         radii: Option<Radii>,
     ) -> (Self, usize) {
-        let widths = widths.to_array();
+        let mut widths = widths.to_array();
+        let mut patterns = [0; 4];
         let mut colors = colors.to_array();
         let mut fallback = 0;
         let mut all_same = true;
         for (i, style) in styles.to_array().into_iter().enumerate() {
-            // A future style uses the same solid fallback as today's decorative styles.
+            // Match geometry.wgsl independently of the wire-format enum order.
+            // Keep the fallback counter for future styles in a patched engine.
             #[allow(unreachable_patterns)]
-            let drawn = match style {
-                BorderStyle::None | BorderStyle::Hidden => false,
-                BorderStyle::Solid => widths[i] > 0.,
+            let pattern = match style {
+                BorderStyle::None | BorderStyle::Hidden => {
+                    widths[i] = 0.;
+                    0
+                }
+                BorderStyle::Solid => 0,
+                BorderStyle::Dotted => 1,
+                BorderStyle::Dashed => 2,
+                BorderStyle::Double => 3,
+                BorderStyle::Groove => 4,
+                BorderStyle::Ridge => 5,
+                BorderStyle::Inset => 6,
+                BorderStyle::Outset => 7,
                 _ => {
                     fallback += usize::from(widths[i] > 0.);
-                    widths[i] > 0.
+                    0
                 }
             };
-            all_same &= drawn && colors[i] == colors[0];
-            if !drawn {
+            patterns[i] = pattern;
+            all_same &= widths[i] > 0. && colors[i] == colors[0];
+            if widths[i] == 0. {
                 colors[i] = Color::TRANSPARENT;
             }
         }
         let mut shape = Self::rect(transform, rect, colors[0], radii);
-        shape.mode = if all_same && shape.mode == Mode::Rounded {
+        shape.mode = if patterns != [0; 4] {
+            Mode::StyledBorder
+        } else if all_same && shape.mode == Mode::Rounded {
             Mode::Ring
         } else {
             Mode::Sides
         };
         shape.widths = widths;
+        shape.styles = patterns;
         shape.colors = colors;
         (shape, fallback)
     }
@@ -265,7 +284,10 @@ impl Shape {
     }
 
     fn antialias(&self) -> bool {
-        matches!(self.mode, Mode::Rounded | Mode::Ring | Mode::Clip)
+        matches!(
+            self.mode,
+            Mode::Rounded | Mode::Ring | Mode::Clip | Mode::StyledBorder
+        )
     }
 
     fn vertices(&self) -> [[f32; 2]; 4] {
@@ -363,6 +385,7 @@ impl Paint<'_> {
         data[4] = s.corners.map(|r| r.width);
         data[5] = s.corners.map(|r| r.height);
         data[6] = s.widths;
+        data[11] = s.styles.map(f32::from);
         for (row, color) in data[7..11].iter_mut().zip(s.colors) {
             let a = f32::from(color.a) / 255. * s.opacity;
             *row = [

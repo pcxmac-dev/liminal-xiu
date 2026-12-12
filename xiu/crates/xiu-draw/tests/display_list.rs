@@ -57,7 +57,6 @@ fn scene(
     name: &str,
     list: DisplayList,
     source: &mut dyn ImageSource,
-    style_fallbacks: usize,
     probes: impl FnOnce(&Rgba8Image, &DrawReport),
 ) {
     let Some(gpu) = headless_device() else { return };
@@ -66,14 +65,7 @@ fn scene(
     let (im, report) = drawer
         .render_offscreen(&list, 1., &mut cache, &mut (), source)
         .unwrap();
-    assert_eq!(
-        report.skipped,
-        Skipped {
-            border_style_solid: style_fallbacks,
-            ..Default::default()
-        },
-        "{name} skips"
-    );
+    assert_eq!(report.skipped, Skipped::default(), "{name} skips");
     assert!(report.draws > 0);
     probes(&im, &report);
     golden(&gpu, name, &list, &im, matches!(name, "hello" | "login"));
@@ -89,7 +81,7 @@ fn half_pixel_rects_use_top_left_coverage() {
             rect(0.5, 2., 0.5, 2., Color::BLACK),
         ],
     );
-    scene("half-pixel", l, &mut (), 0, |im, _| {
+    scene("half-pixel", l, &mut (), |im, _| {
         for y in 0..4 {
             probe(im, 0, y, BLACK, 0);
             probe(im, 1, y, WHITE, 0);
@@ -114,7 +106,7 @@ fn rounded_rect_scales_unequal_ellipses_and_antialiases() {
             color: Color::BLACK,
         }],
     );
-    scene("rounded-rect", l, &mut (), 0, |im, _| {
+    scene("rounded-rect", l, &mut (), |im, _| {
         probe(im, 0, 0, WHITE, 0);
         // Inside the scaled 6 x 4 ellipse, outside the original 12 x 8 ellipse.
         probe(im, 2, 1, BLACK, 0);
@@ -184,7 +176,7 @@ fn unequal_mitred_sides_cover_their_shared_diagonal_once() {
             radii: Some(r),
         }],
     );
-    scene("mitred-border", l, &mut (), 0, |im, _| {
+    scene("mitred-border", l, &mut (), |im, _| {
         for p in 1..4 {
             probe(im, p, p, [127, 127, 127, 255], 1);
         }
@@ -262,7 +254,7 @@ fn equal_colour_rounded_ring_uses_each_side_width() {
             radii: Some(radii),
         }],
     );
-    scene("rounded-border", l, &mut (), 1, |im, _| {
+    scene("rounded-border", l, &mut (), |im, _| {
         probe(im, 1, 1, WHITE, 0);
         probe(im, 9, 1, BLACK, 0);
         probe(im, 15, 8, BLACK, 0);
@@ -304,7 +296,7 @@ fn clips_intersect_and_stay_in_the_space_where_pushed() {
             Item::PopClip,
         ],
     );
-    scene("nested-clips", l, &mut (), 0, |im, _| {
+    scene("nested-clips", l, &mut (), |im, _| {
         probe(im, 5, 5, BLACK, 0);
         probe(im, 10, 6, WHITE, 0);
         probe(im, 3, 6, WHITE, 0);
@@ -328,7 +320,7 @@ fn nested_opacity_composites_inside_parent_in_srgb_space() {
             Item::PopStackingContext,
         ],
     );
-    scene("nested-opacity", l, &mut (), 0, |im, report| {
+    scene("nested-opacity", l, &mut (), |im, report| {
         assert_eq!(report.layers, 2);
         probe(im, 1, 5, WHITE, 0);
         probe(im, 2, 3, [127, 127, 127, 255], 1);
@@ -372,7 +364,7 @@ fn pixelated_and_crisp_edges_sample_nearest() {
         ("pixelated", ImageRendering::Pixelated),
         ("crisp-edges", ImageRendering::CrispEdges),
     ] {
-        scene(name, image_scene(rendering), &mut gradient, 0, |im, _| {
+        scene(name, image_scene(rendering), &mut gradient, |im, _| {
             probe(im, 7, 7, BLACK, 0);
             probe(im, 8, 6, [255, 0, 0, 255], 0);
             probe(im, 6, 8, [0, 255, 0, 255], 0);
@@ -388,7 +380,6 @@ fn smooth_image_filters_premultiplied_texels_and_clamps_edges() {
         "bilinear",
         image_scene(ImageRendering::Smooth),
         &mut gradient,
-        0,
         |im, _| {
             probe(im, 7, 7, [123, 123, 0, 255], 1);
             probe(im, 1, 1, BLACK, 0);
@@ -406,7 +397,6 @@ fn smooth_image_filters_premultiplied_texels_and_clamps_edges() {
                 pixels: vec![255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255, 0],
             })
         },
-        0,
         |im, _| {
             probe(im, 7, 7, [255, 123, 123, 255], 1);
             probe(im, 13, 13, WHITE, 0);
@@ -436,7 +426,7 @@ fn fixed_glyphs_round_the_baseline_and_multiply_tint_alpha() {
         text: text.into(),
         clusters: text.char_indices().map(|(i, _)| i as u32).collect(),
     }));
-    scene("fixed-glyphs", l, &mut (), 0, |im, _| {
+    scene("fixed-glyphs", l, &mut (), |im, _| {
         let blue = [127, 127, 255, 255];
         probe(im, 1, 1, WHITE, 0);
         probe(im, 1, 2, blue, 1);
@@ -458,7 +448,6 @@ fn hello_and_login_match_the_tiny_skia_oracles() {
                 assert_eq!(index, ImageIndex(0));
                 Some(read_png(&fixtures().join("marker.png")))
             },
-            0,
             |_, report| assert!(report.atlas_misses > 0),
         );
     }
@@ -536,7 +525,6 @@ fn every_item_uses_a_viewport_and_reports_unavailable_resources() {
             missing_face: 2,
             missing_image: 4,
             glyph_too_large: 2,
-            border_style_solid: 7,
             ..Default::default()
         }
     );
