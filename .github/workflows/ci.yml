@@ -109,6 +109,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Mesa extraction failed" }
           $icd = (Get-Item "$mesa/x64/lvp_icd.x86_64.json").FullName
           "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
+          # The runner is elevated, and the Vulkan loader ignores VK_DRIVER_FILES in an elevated
+          # process: register lavapipe in this throwaway VM's registry as well.
+          $drivers = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+          if (!(Test-Path $drivers)) { New-Item -Path $drivers -Force | Out-Null }
+          New-ItemProperty -Path $drivers -Name $icd -Value 0 -PropertyType DWord -Force | Out-Null
           $dirs = Get-Content "$env:RUNNER_TEMP/test-dirs.txt"
           foreach ($dir in $dirs) { Copy-Item "$mesa/x64/opengl32.dll","$mesa/x64/libgallium_wgl.dll" -Destination $dir }
           Write-Host "Mesa $version, ICD $icd"
