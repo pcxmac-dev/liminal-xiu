@@ -100,6 +100,38 @@ fn overlapping_page_glyphs_preserve_display_order_and_reuse_colour_hits() {
 }
 
 #[test]
+fn oversized_physical_strikes_skip_the_rasterizer() {
+    struct Calls(usize);
+    impl PageRasterizer for Calls {
+        fn rasterize(&mut self, _: &FontDescriptor, _: &GlyphKey) -> PageGlyph {
+            self.0 += 1;
+            PageGlyph::Empty
+        }
+    }
+
+    let Some(gpu) = headless_device() else { return };
+    let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+    let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+    for (size, scale, expected_calls) in [
+        (128., 2., 3),
+        (128.125, 2., 0),
+        (lhtml_display_list::MAX_TEXT_SIZE, 1., 0),
+    ] {
+        let mut list = page_order_list();
+        let DisplayItem::Text(run) = &mut list.items[0] else {
+            unreachable!()
+        };
+        run.size = size;
+        let mut calls = Calls(0);
+        let (_, report) = drawer
+            .render_offscreen(&list, scale, &mut cache, &mut calls, &mut ())
+            .unwrap();
+        assert_eq!(calls.0, expected_calls, "size={size} scale={scale}");
+        assert_eq!(report.skipped.glyph_too_large, 3 - expected_calls);
+    }
+}
+
+#[test]
 fn page_atlas_full_and_oversized_bitmap_have_distinct_reports() {
     let Some(gpu) = headless_device() else { return };
     let mut list = page_order_list();

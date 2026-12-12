@@ -418,6 +418,141 @@ fn upload_image(drawer: &Drawer, data: Option<Rgba8Image>, used: &mut u64) -> Im
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decoded_image_budget_is_cumulative_and_memoizes_rejections() {
+        use lhtml_display_list::{ImageDescriptor, Rect, Size};
+
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        // One red pixel, then 64 MiB of transparent pixels. Split the latter
+        // on small devices so only the byte cap can reject the last image.
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        let tile: u32 = if max >= 4096 { 4096 } else { 2048 };
+        assert!(tile <= max);
+        let mut list = DisplayList::new(Size {
+            width: 1.,
+            height: 1.,
+        });
+        for index in 0..=(4096 / tile).pow(2) {
+            let side = if index == 0 { 1 } else { tile };
+            list.images.push(ImageDescriptor {
+                url: format!("image-{index}"),
+                media_type: None,
+                width: side,
+                height: side,
+                fingerprint: None,
+            });
+            let image = DisplayItem::Image {
+                image: ImageIndex(index),
+                rect: Rect::new(0., 0., 1., 1.),
+                rendering: Default::default(),
+            };
+            list.items.extend([image.clone(), image]);
+        }
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        let mut calls = vec![0; list.images.len()];
+        let (image, report) = drawer
+            .render_offscreen(&list, 1., &mut cache, &mut (), &mut |index: ImageIndex| {
+                calls[index.0 as usize] += 1;
+                let side = list.images[index.0 as usize].width;
+                Some(Rgba8Image {
+                    width: side,
+                    height: side,
+                    pixels: if index.0 == 0 {
+                        vec![255, 0, 0, 255]
+                    } else {
+                        vec![0; 4 * side.pow(2) as usize]
+                    },
+                })
+            })
+            .unwrap();
+        assert_eq!(calls, vec![1; list.images.len()]);
+        assert_eq!(report.skipped.image_limit, 2);
+        assert_eq!(image.pixels, [255, 0, 0, 255]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pin_limits_glyph_instances_across_valid_runs() {
+        use lhtml_display_list::{FontIndex, Glyph, MAX_RUN_GLYPHS, TextRun};
+
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut list =
+            DisplayList::from_bytes(include_bytes!("../../tests/fixtures/hello.lhdl")).unwrap();
+        // A single run cannot reach 16 MiB. Spaces exercise the pinning limit
+        // without wasting atlas space or producing quads for the later check.
+        let space = Glyph {
+            id: ' ' as u32,
+            x: 0.,
+            y: 0.,
+        };
+        let run = DisplayItem::Text(TextRun {
+            font: FontIndex(0),
+            size: 12.,
+            color: Color::BLACK,
+            origin: Default::default(),
+            glyphs: vec![space; MAX_RUN_GLYPHS],
+            text: " ".into(),
+            clusters: vec![0; MAX_RUN_GLYPHS],
+        });
+        list.items = vec![run; 5];
+        list.validate().unwrap();
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        cache.begin_frame();
+        let mut check =
+            |list: &DisplayList| pin(&gpu.device, &mut cache, list, &mut (), Affine::IDENTITY, 1.);
+        assert!(matches!(
+            check(&list),
+            Err(DrawError::Budget("glyph instances"))
+        ));
+        list.items.pop();
+        check(&list).unwrap();
+    }
+
+    fn empty_frame() -> Frame {
+        Frame {
+            ops: vec![],
+            masks: vec![],
+            images: HashMap::new(),
+            layer_sizes: vec![],
+            report: DrawReport::default(),
+        }
+    }
+
+    #[test]
+    fn glyph_instances_share_the_draw_budget_with_whole_command_chunks() {
+        let clip = Clip {
+            scissor: Bounds::full([1; 2]),
+            mask: None,
+        };
+        // Leave half a command chunk free. A single command costs a full chunk.
+        let stride = Text::page_bytes(1) - Text::page_bytes(0);
+        let count = ((16 << 20) - CHUNK_BYTES / 2) / stride;
+        let quads = (0..count)
+            .map(|_| Quad {
+                rect: [0., 0., 1., 1.],
+                tint: [1.; 4],
+                placement: None,
+            })
+            .collect();
+        let mut frame = empty_frame();
+        frame.ops.push(Op::Paint(clip, Primitive::Glyphs(quads)));
+        frame.budget().unwrap();
+        let shape = Shape::underlay(clip.scissor, Color::WHITE);
+        frame
+            .ops
+            .push(Op::Paint(clip, Primitive::Shape(Box::new(shape), None)));
+        assert!(matches!(
+            frame.budget(),
+            Err(DrawError::Budget("draw data"))
+        ));
+    }
+
     #[test]
     fn layer_reservations_reuse_siblings_and_bound_nested_surfaces() {
         let begin = || Op::Begin {
@@ -426,13 +561,8 @@ mod tests {
             end: 0,
             slot: 0,
         };
-        let mut frame = Frame {
-            ops: vec![begin(), Op::End(0), begin(), Op::End(2)],
-            masks: vec![],
-            images: HashMap::new(),
-            layer_sizes: vec![],
-            report: DrawReport::default(),
-        };
+        let mut frame = empty_frame();
+        frame.ops = vec![begin(), Op::End(0), begin(), Op::End(2)];
         frame.budget().unwrap();
         assert_eq!(frame.layer_sizes, [[8192, 4096]]);
         frame.layer_sizes.clear();

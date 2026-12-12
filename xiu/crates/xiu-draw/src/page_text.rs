@@ -24,7 +24,8 @@ pub trait PageRasterizer {
         face.variations.is_empty().then(Box::default)
     }
 
-    /// The key carries the physical size, synthesis and one of four horizontal subpixel bins.
+    /// The key carries the physical size (at most 256 px), synthesis and one of four
+    /// horizontal subpixel bins.
     /// Its initial kind is Mask. Return the actual kind discovered while rasterizing.
     fn rasterize(&mut self, face: &FontDescriptor, key: &GlyphKey) -> PageGlyph;
 }
@@ -174,6 +175,8 @@ pub(crate) fn prepare_run(
     let mut quads = Vec::new();
     let key = &mut run.template;
     let size = f32::from_bits(key.strike.pixel_size_bits);
+    // Only the fixed face rounds its strike before allocating a bitmap.
+    let raster_size = if run.fixed { size.round() } else { size };
     for glyph in run.glyphs {
         key.glyph = Glyph::Font(glyph.id);
         key.subpixel_x = glyph.bin;
@@ -189,12 +192,13 @@ pub(crate) fn prepare_run(
                 continue;
             }
             stats.atlas_misses += 1;
+            // A rasterizer may allocate an em square before returning any dimensions.
+            if raster_size > f32::from(PAGE_HEIGHT) {
+                stats.glyph_too_large += 1;
+                continue;
+            }
             let (kind, image) = if run.fixed {
-                if size.round() > f32::from(PAGE_HEIGHT) {
-                    stats.glyph_too_large += 1;
-                    continue;
-                }
-                let side = size.round() as u16;
+                let side = raster_size as u16;
                 (
                     Kind::Mask,
                     Bitmap {
