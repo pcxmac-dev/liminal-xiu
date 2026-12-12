@@ -125,7 +125,7 @@ impl<'a> Row<'a> {
         }
     }
 
-    pub fn text(self, term: &Term, cell: &Cell, out: &mut String) {
+    pub fn cell_text(self, term: &Term, cell: &Cell, out: &mut String) {
         if let Some(c) = cell.char() {
             out.push(c);
         } else if let Some(tables) = self.history {
@@ -156,7 +156,7 @@ impl<'a> Row<'a> {
                 c.hash(&mut key);
             } else {
                 cluster.clear();
-                self.text(term, cell, &mut cluster);
+                self.cell_text(term, cell, &mut cluster);
                 cluster.hash(&mut key);
             }
         }
@@ -326,7 +326,7 @@ mod tests {
             assert!(row.cells[0].is_wide() && row.cells[1].is_spacer());
             assert_eq!(row.cells[0].char(), Some('界'));
             let mut cluster = String::new();
-            row.text(&term, &row.cells[2], &mut cluster);
+            row.cell_text(&term, &row.cells[2], &mut cluster);
             assert_eq!(
                 cluster,
                 format!("{}\u{301}", char::from(b'a' + (i % 23) as u8))

@@ -55,7 +55,7 @@ impl GlyphRef {
         }
         let row = source.unwrap_or_else(|| Row::screen(term, self.row));
         scratch.clear();
-        row.text(term, &row.cells[self.col], scratch);
+        row.cell_text(term, &row.cells[self.col], scratch);
         scratch
     }
 }
@@ -143,7 +143,7 @@ fn glyph(
         has_ink(c)
     } else {
         cluster.clear();
-        source.text(term, cell, cluster);
+        source.cell_text(term, cell, cluster);
         cluster.chars().any(has_ink)
     };
     visible.then(|| GlyphRef {
