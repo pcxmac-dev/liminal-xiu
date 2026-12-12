@@ -1,4 +1,5 @@
 //! The window owns the tab's lifecycle; its session workers only parse, queue, and wake.
+mod closing;
 pub(crate) mod io;
 mod start;
 #[cfg(test)]
@@ -7,6 +8,8 @@ pub(super) mod tests;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use xiu_core::menu::Menu;
+use xiu_core::question;
 use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_pty::lifecycle::{Do, Kind, Life, Phase, ended_hint, ended_line};
 use xiu_pty::rules::FairLock;
@@ -87,7 +90,11 @@ pub(crate) struct Tab {
     pub profile: String,
     pub title: String,
     pub state: Arc<FairLock<TabState>>,
-    pub session: Session,
+    pub session: Arc<Session>,
+    pub widget: Option<Menu>,
+    pub(crate) widget_generation: u64,
+    close: Option<closing::Close>,
+    chrome_dirty: bool,
     kind: Kind,
     life: Life,
     pub(crate) io: io::TabIo,
@@ -139,17 +146,17 @@ impl Tab {
             })?;
         let mut life = Life::new(kind);
         life.spawned();
-        log::info!(
-            "term.open: tab {id} pid {} {}",
-            session.pid(),
-            started.profile
-        );
+        log::info!("term.open: tab {id} pid {}", session.pid());
         Ok(Self {
             id,
             profile: started.profile,
             title: String::new(),
             state,
-            session,
+            session: Arc::new(session),
+            widget: None,
+            widget_generation: 0,
+            close: None,
+            chrome_dirty: false,
             kind,
             life,
             io: io::TabIo::new(size),
@@ -192,7 +199,7 @@ impl Tab {
             match event {
                 Event::Exited(how) => {
                     self.release_keyboard();
-                    update.close_ack = true;
+                    self.discard_paste();
                     let action = self.life.exited(
                         how,
                         running::besides_shell(
@@ -200,19 +207,19 @@ impl Tab {
                             self.session.pid(),
                         ),
                     );
-                    self.act(action, now, &mut update);
+                    update.close_ack = !matches!(action, Do::AskLeftBehind(_));
+                    self.act(action, now);
                 }
                 Event::OutputEnded => {
                     self.release_keyboard();
                     let action = self.life.output_ended();
-                    self.act(action, now, &mut update);
+                    self.act(action, now);
                 }
                 Event::Closed => update.close_ack = true,
-                Event::CloseIgnored => update
-                    .notices
-                    .push("The program is still running after the tab's graceful close.".into()),
+                Event::CloseIgnored => {} // Closer owns the second question and its deadline.
                 Event::FeedFailed | Event::WriteFailed if !self.failed => {
                     self.failed = true;
+                    self.discard_paste();
                     self.release_keyboard();
                     update.failed = true;
                     let failure = if event == Event::FeedFailed {
@@ -236,21 +243,25 @@ impl Tab {
         self.state.with(|s| s.term.keyboard_release());
     }
 
-    fn act(&mut self, action: Do, now: u64, update: &mut Update) {
+    fn act(&mut self, action: Do, now: u64) {
         match action {
             Do::ClosePty => {
                 if let Err(e) = self.session.close() {
-                    update
-                        .notices
-                        .push(format!("The tab could not close ({}).", e.kind()));
+                    self.show_widget(question::notice(format!(
+                        "The tab could not close ({}).",
+                        e.kind()
+                    )));
                 }
             }
             Do::AskLeftBehind(names) => {
                 self.poll_left_at = Some(now.saturating_add(500));
-                self.arm_close(now);
-                update.notices.push(format!("The shell ended with programs still in the tab: {}. Close again within 10 s to send the console's graceful close.", names.join(", ")));
+                if self.close.is_none() {
+                    self.show_widget(question::left_behind(&names));
+                }
             }
             Do::Ended(how) => {
+                self.discard_paste();
+                self.clear_widget();
                 let time = xiu_core::stamp::now();
                 let at = time
                     .split_once('T')
@@ -278,21 +289,36 @@ impl Tab {
         self.poll_left_at
     }
 
-    pub(crate) fn poll_left_behind(&mut self, now: u64) -> Option<String> {
-        if now < self.poll_left_at? {
-            return None;
+    pub(crate) fn poll_left_behind(&mut self, now: u64) -> bool {
+        if !self.poll_left_at.is_some_and(|due| now >= due) {
+            return false;
         }
         let left = running::besides_shell(self.session.running().as_deref(), self.session.pid());
         if left.is_some_and(|names| names.is_empty()) {
             self.poll_left_at = None;
-            return self
-                .session
-                .close()
-                .err()
-                .map(|e| format!("The tab could not close ({}).", e.kind()));
+            self.clear_widget();
+            self.act(Do::ClosePty, now);
+            return true;
         }
         self.poll_left_at = Some(now.saturating_add(500));
-        None
+        false
+    }
+
+    fn show_widget(&mut self, menu: Menu) {
+        self.widget_generation = self.widget_generation.wrapping_add(1);
+        self.widget = Some(menu);
+        self.chrome_dirty = true;
+    }
+
+    fn clear_widget(&mut self) {
+        if self.widget.take().is_some() {
+            self.widget_generation = self.widget_generation.wrapping_add(1);
+            self.chrome_dirty = true;
+        }
+    }
+
+    pub(crate) fn take_chrome_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.chrome_dirty)
     }
 
     pub(crate) fn restart<P: Send + Sync + 'static>(
@@ -340,7 +366,11 @@ impl Tab {
             Ok(session)
         })?;
         self.state = state;
-        self.session = session;
+        self.session = Arc::new(session);
+        self.widget = None;
+        self.close = None;
+        self.poll_left_at = None;
+        self.chrome_dirty = true;
         self.events = events;
         self.kind = kind;
         self.profile = profile;
@@ -350,12 +380,7 @@ impl Tab {
         self.failed = false;
         life.spawned();
         self.life = life;
-        log::info!(
-            "term.open: tab {} pid {} {}",
-            self.id,
-            self.session.pid(),
-            self.profile
-        );
+        log::info!("term.open: tab {} pid {}", self.id, self.session.pid());
         Ok(())
     }
 }

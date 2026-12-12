@@ -39,6 +39,7 @@ pub mod glyphs;
 pub mod page;
 pub mod paint;
 pub use paint::Prepared;
+pub use paint::chrome::Widgets;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 pub mod toggle;
@@ -413,11 +414,27 @@ impl Renderer {
     /// corner the four symbols (the overlay's circle, then the window's controls: the triangle,
     /// the square, the X), coloured or grey as `chrome` has them (`xiu_core::controls`).
     pub fn render(&mut self, view: &View, animation: Option<f64>, chrome: Chrome) -> FrameOutcome {
+        self.render_with_widgets(view, animation, chrome, Widgets::default())
+    }
+
+    pub fn menu_layout(&self, menu: &xiu_core::menu::Menu) -> xiu_core::menu::Layout {
+        paint::chrome::menu_layout(menu, self.size(), self.cell(), self.painter.scale())
+    }
+
+    /// Root and the hidden-text view can both own a question.
+    pub fn render_with_widgets(
+        &mut self,
+        view: &View,
+        animation: Option<f64>,
+        chrome: Chrome,
+        widgets: Widgets<'_>,
+    ) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
             input: SurfaceInput::View(view),
             animation,
             chrome,
+            widgets,
         })
     }
 
@@ -430,7 +447,7 @@ impl Renderer {
         chrome: Chrome,
     ) -> FrameOutcome {
         let prepared = self.prepare_term(term, look);
-        self.present_prepared(prepared, animation, chrome)
+        self.present_prepared(prepared, animation, chrome, Widgets::default())
     }
 
     /// Record console texture updates while the caller holds the terminal lock.
@@ -453,12 +470,14 @@ impl Renderer {
         prepared: Prepared,
         animation: Option<f64>,
         chrome: Chrome,
+        widgets: Widgets<'_>,
     ) -> FrameOutcome {
         present(&mut WgpuSurface {
             renderer: self,
             input: SurfaceInput::Prepared(&mut Some(prepared)),
             animation,
             chrome,
+            widgets,
         })
     }
 
@@ -468,6 +487,7 @@ impl Renderer {
         input: &mut SurfaceInput<'_>,
         animation: Option<f64>,
         chrome: Chrome,
+        widgets: Widgets<'_>,
     ) {
         let target = frame
             .texture
@@ -513,6 +533,14 @@ impl Renderer {
                 chrome.overlay,
             );
         }
+        self.painter.paint_widgets(
+            &self.device,
+            &self.queue,
+            &mut self.glyph_cache,
+            &target,
+            size,
+            widgets,
+        );
         self.queue.present(frame);
     }
 }
@@ -528,6 +556,7 @@ struct WgpuSurface<'a> {
     input: SurfaceInput<'a>,
     animation: Option<f64>,
     chrome: Chrome,
+    widgets: Widgets<'a>,
 }
 
 impl FrameSurface for WgpuSurface<'_> {
@@ -551,8 +580,13 @@ impl FrameSurface for WgpuSurface<'_> {
     }
 
     fn draw(&mut self, texture: wgpu::SurfaceTexture) {
-        self.renderer
-            .draw(texture, &mut self.input, self.animation, self.chrome);
+        self.renderer.draw(
+            texture,
+            &mut self.input,
+            self.animation,
+            self.chrome,
+            self.widgets,
+        );
     }
 }
 

@@ -26,6 +26,9 @@ use crate::glyphs::{Face, GlyphSource, bitmap_for, key_for, strike};
 use crate::toggle;
 use crate::view_term::ViewTerm;
 
+#[path = "chrome.rs"]
+pub mod chrome;
+
 /// A colour as sRGB bytes.
 pub type Rgb = (u8, u8, u8);
 
@@ -400,6 +403,7 @@ pub(crate) enum TestPath {
 /// Persistent row buffers, console texture and panel for one target format.
 pub struct Painter {
     glyphs: Box<dyn GlyphSource>,
+    widget_layers: Option<[xiu_draw::text::Text; 2]>,
     frame_glyphs: [HashMap<Box<str>, FrameEntry>; 4],
     back: RowText,
     text: RowText,
@@ -443,6 +447,7 @@ impl Painter {
         log::info!("glyphs from {}", glyphs.describe());
         Painter {
             glyphs,
+            widget_layers: None,
             frame_glyphs: Default::default(),
             back: RowText::new(device, cache, format, Layer::Back),
             text: RowText::new(device, cache, format, Layer::Text),

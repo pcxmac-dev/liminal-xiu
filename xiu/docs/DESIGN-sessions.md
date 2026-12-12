@@ -172,6 +172,8 @@ Use the same D48 cache for menu labels, tab text, λ and glyph icons as for term
 
 **Menu model.** Xiu owns a tree of commands. Each item has a stable namespaced ID, label, optional glyph, scope, required capability, enabled reason and action target. A root-owned registry supplies the same ordered entries to the CUI, keyboard and pointer. The renderer measures text with the shared cache, draws a clipped backdrop/focus row, and places the popup inside the viewport above the tab or below the circle. Hit-test the exact rectangles used to draw, with larger touch targets at small scales. Root, End and trust/consent prompts have reserved identities.
 
+The command model lives in `xiu-core/src/menu.rs`. See [Questions in Xiu’s window](DESIGN-question.md).
+
 ```text
 Circle / Menu                       Tab / lab (SSH)
   Root terminal                       Switch here

@@ -185,4 +185,23 @@ impl TestConsole {
         )
         .unwrap()
     }
+
+    /// The complete offscreen frame, including the same post-panel chrome pass
+    /// used after optional page drawing on a window surface.
+    pub(crate) fn full_frame(
+        &mut self,
+        gpu: &HeadlessDevice,
+        grid: &Term,
+        widgets: crate::Widgets<'_>,
+    ) {
+        self.paint(gpu, grid);
+        self.painter.paint_widgets(
+            &gpu.device,
+            &gpu.queue,
+            &mut self.cache,
+            &self.target.create_view(&Default::default()),
+            self.size,
+            widgets,
+        );
+    }
 }

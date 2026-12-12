@@ -1,12 +1,11 @@
 //! UI-side admission and deadlines for one native tab. Times are milliseconds on the window's clock.
 
 use xiu_core::grid::{CellSize, Margins};
+use xiu_core::question;
 use xiu_pty::Size;
-use xiu_pty::close::{Runs, question};
-use xiu_pty::lifecycle::{Kind, Phase};
+use xiu_pty::lifecycle::Kind;
 use xiu_pty::rules::Admit;
-use xiu_pty::running::{besides_shell, is_opaque};
-use xiu_term::input::{PASTE_MAX, clean_paste, encode_focus, encode_paste, paste_asks};
+use xiu_term::input::{InputModes, PASTE_MAX, clean_paste, encode_focus, encode_paste, paste_asks};
 use xiu_term::key_event::RawKey;
 use xiu_term::keyboard::Activity;
 
@@ -82,15 +81,17 @@ impl SyncHold {
 #[derive(Default)]
 struct Bell {
     next: u64,
+    until: Option<u64>,
 }
 
 impl Bell {
-    fn attention(&mut self, now: u64, focused: bool) -> bool {
-        if focused || now < self.next {
+    fn ring(&mut self, now: u64, focused: bool) -> bool {
+        if now < self.next {
             return false;
         }
         self.next = now.saturating_add(200);
-        true
+        self.until = focused.then_some(now.saturating_add(100));
+        !focused
     }
 }
 
@@ -103,34 +104,32 @@ pub(crate) enum CloseTarget {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CloseAction {
     Wait,
-    Notice(String),
     Finish(CloseTarget),
 }
 
-// A multiline paste is admitted only in bracketed mode, where its bytes retain
-// their line breaks. For single-line text the two encodings have identical bodies.
+// Retain the source while waiting: mode 2004 can change before admission.
+// Keep the encoded body across retries if the mode stays the same.
 struct WaitingPaste {
+    text: String,
     bytes: Vec<u8>,
-    needs_brackets: bool,
+    bracketed: bool,
+    approved: bool,
     retry_at: u64,
 }
-
-const ASK_PASTE: &str = "Paste held because it contains line breaks and the program has not requested bracketed paste. R5 will ask before pasting.";
 
 pub(crate) struct TabIo {
     resize: Debounce,
     hold: SyncHold,
     bell: Bell,
     pending_paste: Option<WaitingPaste>,
-    refused_pastes: u64,
+    held_paste: Option<String>,
+    stopped: Option<(String, u64)>,
     dropped_paste_bytes: u64,
     dropped_keys: u64,
     foreground: Option<Option<Vec<u32>>>,
     generation: u64,
     sample_after: u64,
     closing_key: Option<String>,
-    confirm_until: Option<u64>,
-    closing: Option<(CloseTarget, u64)>,
 }
 
 impl TabIo {
@@ -144,15 +143,14 @@ impl TabIo {
             hold: SyncHold::default(),
             bell: Bell::default(),
             pending_paste: None,
-            refused_pastes: 0,
+            held_paste: None,
+            stopped: None,
             dropped_paste_bytes: 0,
             dropped_keys: 0,
             foreground: None,
             generation: 1,
             sample_after: 0,
             closing_key: None,
-            confirm_until: None,
-            closing: None,
         }
     }
 }
@@ -181,7 +179,9 @@ impl Tab {
     }
 
     pub(crate) fn ring_bell(&mut self, now: u64, focused: bool) -> bool {
-        self.io.bell.attention(now, focused)
+        let attention = self.io.bell.ring(now, focused);
+        self.chrome_dirty |= self.flashing(now);
+        attention
     }
 
     pub(crate) fn observe_foreground(&mut self, now: u64, before_key: bool) {
@@ -240,26 +240,31 @@ impl Tab {
         }
         self.flush_resize();
         if bytes == [3] {
-            self.discard_waiting();
-            self.io.dropped_paste_bytes += self.session.interrupt() as u64;
+            self.interrupt(now);
         } else {
-            self.write_key(&bytes);
+            self.write_key(now, &bytes);
         }
         if !reply.is_empty() {
             self.session.reply(reply);
         }
     }
 
-    fn write_key(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() && self.session.key(bytes) == Admit::Dropped {
+    fn write_key(&mut self, now: u64, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.chrome_dirty |= self.io.stopped.take().is_some();
+        if self.session.key(bytes) == Admit::Dropped {
             self.io.dropped_keys += 1;
+            self.ring_bell(now, true);
         }
     }
 
     pub(crate) fn ime_commit(&mut self, text: &str) {
         if self.accepts_input() {
             self.flush_resize();
-            self.write_key(text.as_bytes());
+            let now = self.state.with(|s| s.epoch.elapsed().as_millis() as u64);
+            self.write_key(now, text.as_bytes());
         }
     }
 
@@ -276,88 +281,150 @@ impl Tab {
         }
     }
 
-    fn discard_waiting(&mut self) {
+    pub(super) fn discard_paste(&mut self) -> usize {
+        let mut count = 0;
+        if let Some(text) = self.io.held_paste.take() {
+            self.clear_widget();
+            count += text.len();
+        }
         if let Some(waiting) = self.io.pending_paste.take() {
-            self.io.dropped_paste_bytes += waiting.bytes.len() as u64;
+            count += waiting.bytes.len();
+            self.chrome_dirty = true;
+        }
+        self.io.dropped_paste_bytes += count as u64;
+        count
+    }
+
+    pub(crate) fn interrupt(&mut self, now: u64) {
+        self.flush_resize();
+        let held = self.discard_paste();
+        let queued = self.session.interrupt();
+        self.io.dropped_paste_bytes += queued as u64;
+        let count = held + queued;
+        self.io.stopped = (count != 0).then(|| {
+            (
+                format!("paste stopped: {count} bytes not sent"),
+                now.saturating_add(5000),
+            )
+        });
+        self.chrome_dirty = true;
+    }
+
+    pub(crate) fn status(&self) -> Option<&str> {
+        if self.close.as_ref().is_some_and(|c| c.in_progress()) {
+            Some("closing")
+        } else if self.io.pending_paste.is_some() {
+            Some("paste waiting for room · Ctrl+C cancels")
+        } else {
+            self.io.stopped.as_ref().map(|(s, _)| s.as_str())
         }
     }
 
-    pub(crate) fn paste(&mut self, now: u64, text: &str) -> Option<String> {
-        self.discard_waiting();
-        if !self.accepts_input() {
-            return None;
+    pub(crate) fn flashing(&self, now: u64) -> bool {
+        self.io.bell.until.is_some_and(|due| now < due)
+    }
+
+    pub(crate) fn paste(&mut self, now: u64, text: &str) {
+        if self.close.is_some() || self.poll_left_at.is_some() || !self.accepts_input() {
+            return;
         }
-        let modes = self.state.with(|s| s.term.input_modes());
+        self.discard_paste();
+        self.io.stopped = None;
         if text.len() > PASTE_MAX {
-            return self.refuse_paste("Paste refused: the text exceeds 1 MiB.");
+            let bytes = text.len();
+            let cap = PASTE_MAX;
+            log::info!(
+                "term.cap: tab {} kind=oversize bytes={bytes} cap={cap}",
+                self.id
+            );
+            self.show_widget(question::oversize(bytes));
+            return;
         }
-        if paste_asks(text, &modes, false) {
-            return self.refuse_paste(ASK_PASTE);
+        self.start_paste(now, text.to_string(), false);
+    }
+
+    pub(super) fn answer_paste(&mut self, now: u64) {
+        if let Some(text) = self.io.held_paste.take() {
+            self.clear_widget();
+            if self.accepts_input() {
+                self.start_paste(now, text, true);
+            }
         }
-        let bytes = if modes.bracketed_paste {
-            clean_paste(text).into_bytes()
-        } else {
-            encode_paste(text, &modes).expect("paste size checked above")
-        };
+    }
+
+    fn start_paste(&mut self, now: u64, text: String, approved: bool) {
+        let modes = self.state.with(|s| s.term.input_modes());
+        if !approved && paste_asks(&text, &modes, false) {
+            self.ask_paste(text);
+            return;
+        }
+        let bytes = paste_body(&text, &modes);
         let waiting = WaitingPaste {
+            text,
             bytes,
-            needs_brackets: text.contains(['\r', '\n']),
+            approved,
+            bracketed: modes.bracketed_paste,
             retry_at: now,
         };
-        self.admit_paste(now, waiting, modes.bracketed_paste, false)
+        self.admit_paste(now, waiting);
     }
 
-    fn refuse_paste(&mut self, notice: &str) -> Option<String> {
-        self.io.refused_pastes += 1;
-        Some(notice.into())
+    fn ask_paste(&mut self, text: String) {
+        // CR, LF and CRLF each represent one line break.
+        let breaks = text.bytes().filter(|&b| b == b'\r' || b == b'\n').count();
+        let lines = 1 + breaks - text.matches("\r\n").count();
+        let first = text.split(['\r', '\n']).next().unwrap_or("");
+        self.show_widget(question::paste(first, lines));
+        self.io.held_paste = Some(text);
     }
 
-    fn admit_paste(
-        &mut self,
-        now: u64,
-        mut waiting: WaitingPaste,
-        bracketed: bool,
-        retry: bool,
-    ) -> Option<String> {
-        if waiting.needs_brackets && !bracketed {
-            return self.refuse_paste(ASK_PASTE);
-        }
+    fn admit_paste(&mut self, now: u64, mut waiting: WaitingPaste) {
         self.flush_resize();
-        match self.session.paste(&waiting.bytes, bracketed) {
-            Admit::Queued => None,
+        match self.session.paste(&waiting.bytes, waiting.bracketed) {
+            Admit::Queued => {}
             Admit::Wait => {
                 waiting.retry_at = now.saturating_add(50);
                 self.io.pending_paste = Some(waiting);
-                (!retry).then(|| "Paste waiting for room.".into())
             }
             Admit::Dropped | Admit::Refused => {
-                self.refuse_paste("Paste refused: the tab cannot take input.")
+                self.show_widget(question::notice(
+                    "Paste refused: the tab cannot take input.",
+                ));
             }
         }
     }
 
-    /// Try again on output, or at the deadline if the program drains its input
-    /// silently. Unrelated window events do not resubmit up to a MiB to the outbox.
-    pub(crate) fn poll_io(&mut self, now: u64, output_wake: bool) -> (bool, Option<String>) {
+    /// Try again on output, or at the deadline if the program drains silently.
+    pub(crate) fn poll_io(&mut self, now: u64, output_wake: bool) -> bool {
         if self.io.resize.due.is_some_and(|due| now >= due) {
             self.flush_resize();
         }
         let was_held = self.io.hold.due.is_some();
         let held = self.held(now);
-        let notice = if !self.accepts_input() {
-            self.discard_waiting();
-            None
-        } else if let Some(waiting) = self
+        let mut changed = was_held && !held;
+        changed |= self.io.bell.until.take_if(|due| now >= *due).is_some();
+        changed |= self.io.stopped.take_if(|(_, due)| now >= *due).is_some();
+        if !self.accepts_input() {
+            changed |= self.discard_paste() != 0;
+        } else if let Some(mut waiting) = self
             .io
             .pending_paste
             .take_if(|p| output_wake || now >= p.retry_at)
         {
-            let bracketed = self.state.with(|s| s.term.input_modes().bracketed_paste);
-            self.admit_paste(now, waiting, bracketed, true)
-        } else {
-            None
-        };
-        (was_held && !held, notice)
+            let modes = self.state.with(|s| s.term.input_modes());
+            if !waiting.approved && paste_asks(&waiting.text, &modes, false) {
+                self.ask_paste(waiting.text);
+            } else {
+                if waiting.bracketed != modes.bracketed_paste {
+                    waiting.bytes = paste_body(&waiting.text, &modes);
+                    waiting.bracketed = modes.bracketed_paste;
+                }
+                self.admit_paste(now, waiting);
+            }
+            changed |= self.io.pending_paste.is_none();
+        }
+        self.chrome_dirty |= changed;
+        changed
     }
 
     pub(crate) fn io_deadline(&self) -> Option<u64> {
@@ -365,62 +432,21 @@ impl Tab {
             self.io.resize.due,
             self.io.hold.due,
             self.io.pending_paste.as_ref().map(|p| p.retry_at),
-            self.io.closing.map(|c| c.1),
+            self.io.bell.until,
+            self.io.stopped.as_ref().map(|(_, due)| *due),
+            self.close.as_ref().map(|c| c.deadline()),
         ]
         .into_iter()
         .flatten()
         .min()
     }
+}
 
-    pub(crate) fn arm_close(&mut self, now: u64) {
-        self.io.confirm_until = Some(now.saturating_add(10_000));
-    }
-
-    pub(crate) fn awaiting_close(&self, now: u64) -> bool {
-        self.io.confirm_until.is_some_and(|due| now <= due)
-    }
-
-    pub(crate) fn request_close(&mut self, now: u64, target: CloseTarget) -> CloseAction {
-        if self.life.phase() == Phase::Ended {
-            return CloseAction::Finish(target);
-        }
-        if let Some((waiting_for, _)) = &mut self.io.closing {
-            if target == CloseTarget::Window {
-                *waiting_for = target;
-            }
-            return CloseAction::Wait;
-        }
-        let confirmed = self.io.confirm_until.take().is_some_and(|due| now <= due);
-        if !confirmed {
-            let names = besides_shell(self.session.running().as_deref(), self.session.pid());
-            let opaque = is_opaque(&self.profile).then_some(self.profile.as_str());
-            if let Some(q) = question(&Runs::from(names, opaque), false) {
-                self.arm_close(now);
-                return CloseAction::Notice(format!(
-                    "{}. Close again within 10 s to close now (the hang-up, or the console's close event, after which Windows gives programs about 5 s).",
-                    q.words
-                ));
-            }
-        }
-        if self.session.close().is_err() {
-            return CloseAction::Notice(
-                "The tab could not begin its close. Close again to retry.".into(),
-            );
-        }
-        self.life.close_asked();
-        self.discard_waiting();
-        self.io.closing = Some((target, now.saturating_add(5_000)));
-        CloseAction::Wait
-    }
-
-    pub(crate) fn finish_close(&mut self, now: u64, acknowledged: bool) -> Option<CloseTarget> {
-        let (target, due) = self.io.closing?;
-        if acknowledged || self.session.is_closed() || now >= due {
-            self.io.closing = None;
-            Some(target)
-        } else {
-            None
-        }
+fn paste_body(text: &str, modes: &InputModes) -> Vec<u8> {
+    if modes.bracketed_paste {
+        clean_paste(text).into_bytes()
+    } else {
+        encode_paste(text, modes).expect("size checked before holding paste")
     }
 }
 

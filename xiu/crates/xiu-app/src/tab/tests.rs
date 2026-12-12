@@ -73,7 +73,7 @@ impl Pty for FakePty {
     }
     fn end_forcibly(&self) -> stdio::Result<()> {
         self.forced.fetch_add(1, Ordering::SeqCst);
-        panic!("a tab attempted to end its stand-in forcibly")
+        Ok(())
     }
     fn close_gated(&self) -> bool {
         false
@@ -466,14 +466,18 @@ fn conpty_closes_to_finish_output_and_waits_for_left_behind_jobs() {
         let update = h.wake();
         assert!(!h.tab.ended());
         if busy {
-            assert!(update.notices[0].contains("editor"));
-            assert!(h.tab.awaiting_close(9_999));
+            assert!(update.notices.is_empty());
+            assert!(h.tab.widget.as_ref().unwrap().title_lines[0].contains("editor"));
+            assert!(h.tab.awaiting_close());
+            h.tab.answer_widget(1, xiu_core::menu::Action::KeepTab);
+            assert!(h.tab.widget.is_none());
             assert_eq!(h.tab.left_behind_deadline(), Some(500));
             h.tab.poll_left_behind(500);
             assert!(h.closed.try_recv().is_err());
             assert!(!screen(&h.tab).contains("the shell ended"));
             *h.running.lock().unwrap() = Some(vec![]);
-            h.tab.poll_left_behind(1000);
+            assert!(h.tab.poll_left_behind(1000));
+            assert!(h.tab.widget.is_none());
         } else {
             assert!(update.notices.is_empty());
         }
@@ -614,8 +618,16 @@ fn stand_in_session_records_no_program_or_input_content() {
     h.wake();
     assert_eq!(h.tab.title, "private-title-marker");
     assert_eq!(h.tab.state.with(|s| s.clipboard_discarded), 1);
-    assert!(h.tab.paste(0, "private-paste-marker").is_none());
-    assert_eq!(received(&h.writes), b"private-paste-marker");
+    h.tab.paste(0, "private-paste-marker\nsecond-line");
+    h.tab.answer_widget(0, xiu_core::menu::Action::Paste);
+    assert_eq!(received(&h.writes), b"private-paste-marker\rsecond-line");
+    h.running.lock().unwrap().as_mut().unwrap().push(Proc {
+        pid: 72,
+        name: "private-program-marker".into(),
+    });
+    h.tab.request_close(0, super::io::CloseTarget::Tab);
+    h.tab.answer_widget(1, xiu_core::menu::Action::Cancel);
+    assert!(h.tab.widget.is_none());
     h.tab.program_key(
         0,
         &xiu_term::key_event::RawKey {
@@ -640,6 +652,7 @@ fn stand_in_session_records_no_program_or_input_content() {
         "cHJpdmF0ZS1vc2MtbWFya2Vy",
         "private-paste-marker",
         "private-key-marker",
+        "private-program-marker",
     ] {
         assert!(!records.contains(marker));
     }

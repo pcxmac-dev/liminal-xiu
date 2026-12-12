@@ -1,0 +1,250 @@
+//! One close per tab. The PTY closer owns the questions, choices and timeouts.
+use super::Tab;
+use super::io::{CloseAction, CloseTarget};
+use std::time::Duration;
+use xiu_core::menu::Action;
+use xiu_core::question;
+use xiu_pty::close::{Act, Choice, Closer, Runs};
+use xiu_pty::running::{besides_shell, is_opaque};
+
+pub(super) struct Close {
+    target: CloseTarget,
+    closer: Closer,
+    next: u64,
+    idle_until: Option<u64>,
+    keep_ended_tab: bool,
+    in_progress: bool,
+    question: &'static str,
+    answer: &'static str,
+    how: &'static str,
+}
+
+impl Close {
+    pub(super) fn deadline(&self) -> u64 {
+        self.idle_until.unwrap_or(self.next)
+    }
+
+    pub(super) fn in_progress(&self) -> bool {
+        self.in_progress
+    }
+}
+
+fn action(choice: Choice) -> Action {
+    match choice {
+        Choice::InterruptAndClose => Action::InterruptAndClose,
+        Choice::CloseNow => Action::CloseNow,
+        Choice::Cancel => Action::Cancel,
+        Choice::EndForcibly => Action::EndForcibly,
+    }
+}
+
+impl Tab {
+    fn runs(&self) -> Runs {
+        let besides = besides_shell(self.session.running().as_deref(), self.session.pid());
+        let opaque = is_opaque(&self.profile).then_some(self.profile.as_str());
+        Runs::from(besides, opaque)
+    }
+
+    pub(crate) fn close_target(&self) -> Option<CloseTarget> {
+        self.close.as_ref().map(|c| c.target)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn awaiting_close(&self) -> bool {
+        self.close.is_some() || self.poll_left_at.is_some()
+    }
+
+    pub(crate) fn request_close(&mut self, now: u64, target: CloseTarget) -> CloseAction {
+        if self.ended() {
+            return CloseAction::Finish(target);
+        }
+        if let Some(c) = &self.close {
+            // A window request supersedes the tab's question (including for an
+            // opaque tab that ignored Close now). Repeated requests just focus it.
+            if c.target == CloseTarget::Window || target == CloseTarget::Tab {
+                return CloseAction::Wait;
+            }
+        }
+        let runs = self.runs();
+        self.begin_close(now, target, &runs, false);
+        CloseAction::Wait
+    }
+
+    fn begin_close(&mut self, now: u64, target: CloseTarget, runs: &Runs, keep_ended_tab: bool) {
+        self.discard_paste();
+        self.clear_widget();
+        let prompt = self
+            .state
+            .with(|s| matches!(s.term.prompt_mark(), Some('A' | 'B')));
+        let (closer, act) = Closer::ask(runs, prompt);
+        let idle_until = (act == Act::Hangup).then_some(now.saturating_add(5000));
+        let kind = match runs {
+            Runs::Idle => "idle",
+            Runs::Programs(_) if keep_ended_tab => "left-behind",
+            Runs::Programs(_) => "programs",
+            Runs::Unknown => "unknown",
+            Runs::Opaque(_) => "opaque",
+        };
+        self.close = Some(Close {
+            target,
+            closer,
+            next: now.saturating_add(500),
+            idle_until,
+            keep_ended_tab,
+            in_progress: false,
+            question: kind,
+            answer: "none",
+            how: "graceful",
+        });
+        self.apply_close(act);
+    }
+
+    pub(crate) fn answer_widget(&mut self, now: u64, answer: Action) {
+        // An answer from a stale hit rectangle cannot apply to a new question.
+        if !self.widget.as_ref().is_some_and(|m| {
+            m.items
+                .iter()
+                .any(|i| i.action == answer && i.enabled.is_ok())
+        }) {
+            return;
+        }
+        match answer {
+            Action::Paste => self.answer_paste(now),
+            Action::CloseThem => {
+                let runs = self.runs();
+                self.begin_close(now, CloseTarget::Tab, &runs, true);
+                if !matches!(runs, Runs::Idle) {
+                    self.answer_close(now, Choice::CloseNow);
+                }
+            }
+            Action::KeepTab | Action::Ok => self.clear_widget(),
+            Action::Cancel if self.close.is_none() => {
+                self.discard_paste();
+                self.clear_widget();
+            }
+            Action::Cancel => self.answer_close(now, Choice::Cancel),
+            Action::InterruptAndClose => self.answer_close(now, Choice::InterruptAndClose),
+            Action::CloseNow => self.answer_close(now, Choice::CloseNow),
+            Action::EndForcibly => self.answer_close(now, Choice::EndForcibly),
+            _ => {}
+        }
+    }
+
+    fn answer_close(&mut self, now: u64, choice: Choice) {
+        let Some(c) = &mut self.close else { return };
+        let Some(act) = c.closer.answer(choice, Duration::from_millis(now)) else {
+            return;
+        };
+        c.next = now.saturating_add(500);
+        c.answer = match choice {
+            Choice::Cancel => "cancel",
+            Choice::InterruptAndClose => "interrupt",
+            Choice::CloseNow => "close-now",
+            Choice::EndForcibly => "end-forcibly",
+        };
+        self.clear_widget();
+        self.apply_close(act);
+    }
+
+    fn apply_close(&mut self, act: Act) {
+        let c = self.close.as_mut().expect("act belongs to this close");
+        self.chrome_dirty = true;
+        match act {
+            Act::Ask(q) => {
+                let choices: Vec<_> = q.choices.iter().copied().map(action).collect();
+                if q.choices.contains(&Choice::EndForcibly) {
+                    c.question = "still-running";
+                }
+                self.show_widget(question::close(q.words, &choices, action(q.default)));
+            }
+            Act::Interrupt => {
+                c.in_progress = true;
+                c.how = "after-ctrl-c";
+                self.session.interrupt();
+            }
+            Act::Hangup => {
+                c.in_progress = true;
+                if c.answer == "close-now" {
+                    c.how = "close-event";
+                }
+                if self.session.close().is_err() {
+                    self.close = None;
+                    self.show_widget(question::notice(
+                        "The tab could not begin its close. Close again to retry.",
+                    ));
+                } else {
+                    self.life.close_asked();
+                    self.poll_left_at = None;
+                }
+            }
+            Act::EndForcibly => {
+                c.how = "forced-at-your-order";
+                if let Err(e) = self.session.end_forcibly() {
+                    self.close = None;
+                    self.show_widget(question::notice(format!(
+                        "The tab could not close ({}).",
+                        e.kind()
+                    )));
+                }
+            }
+            Act::Cancelled => {
+                log::info!(
+                    "term.close: tab={} question={} answer={} how=cancelled",
+                    self.id,
+                    c.question,
+                    c.answer
+                );
+                self.close = None;
+            }
+        }
+    }
+
+    pub(crate) fn finish_close(&mut self, now: u64, acknowledged: bool) -> Option<CloseTarget> {
+        let c = self.close.as_ref()?;
+        let ended = acknowledged || self.ended() || self.session.is_closed();
+        if let Some(until) = c.idle_until {
+            if !ended && now < until {
+                return None;
+            }
+        } else {
+            if !ended && now < c.next {
+                return None;
+            }
+            let runs = if ended { Runs::Idle } else { self.runs() };
+            let c = self.close.as_mut().unwrap();
+            c.next = now.saturating_add(500);
+            let clock = Duration::from_millis(now);
+            if let Some(act) = c.closer.tick(clock, &runs) {
+                self.apply_close(act);
+            }
+            let c = self.close.as_mut()?;
+            if runs == Runs::Idle && (ended || self.widget.is_some()) && !c.closer.done() {
+                // Asked/AskedAgain do not transition on tick. The premise is gone.
+                // Re-assess with Closer; an idle tab receives its graceful hang-up.
+                let (idle, act) = Closer::ask(&runs, false);
+                c.closer = idle;
+                self.clear_widget();
+                self.apply_close(act);
+            }
+            let c = self.close.as_mut()?;
+            if ended && !c.closer.done() {
+                // Interrupted may have just become HungUp on the end notification.
+                c.closer.tick(clock, &Runs::Idle);
+            }
+            if !ended || !c.closer.done() {
+                return None;
+            }
+        }
+        let c = self.close.take().unwrap();
+        self.clear_widget();
+        self.chrome_dirty = true;
+        log::info!(
+            "term.close: tab={} question={} answer={} how={}",
+            self.id,
+            c.question,
+            c.answer,
+            c.how
+        );
+        (!c.keep_ended_tab).then_some(c.target)
+    }
+}

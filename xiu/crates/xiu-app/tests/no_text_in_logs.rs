@@ -218,21 +218,9 @@ fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
 fn log_macros_do_not_carry_private_fields() {
     let app = Path::new(env!("CARGO_MANIFEST_DIR"));
     let crates = app.parent().unwrap();
-    let mut files: Vec<_> = [
-        "window.rs",
-        "web.rs",
-        "web_input.rs",
-        "input.rs",
-        "keyboard.rs",
-        "os.rs",
-        "keyboard_page.rs",
-        "web_keys.rs",
-        "web_keyboard_settings.rs",
-    ]
-    .iter()
-    .map(|f| app.join("src").join(f))
-    .collect();
-    rust_files(&app.join("src/tab"), &mut files);
+    // Includes native OS glue, browser input and every per-tab module.
+    let mut files = Vec::new();
+    rust_files(&app.join("src"), &mut files);
     for name in ["xiu-term", "xiu-pty", "xiu-pty-host"] {
         rust_files(&crates.join(name).join("src"), &mut files);
     }

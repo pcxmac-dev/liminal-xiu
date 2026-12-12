@@ -32,7 +32,7 @@ impl StartError {
     pub(crate) fn notice(&self) -> String {
         match self {
             Self::Io { profile, kind } => {
-                log::warn!("term.open: {profile} {kind:?}");
+                log::warn!("term.open: {kind:?}");
                 format!("{profile} could not start ({kind}).")
             }
             #[cfg(any(test, not(any(windows, target_os = "linux"))))]

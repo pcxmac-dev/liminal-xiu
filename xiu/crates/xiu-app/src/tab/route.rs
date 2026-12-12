@@ -42,6 +42,8 @@ pub enum TabKey {
     Paste,
     Copy,
     Close,
+    Widget,
+    InterruptPaste,
     Consumed,
 }
 

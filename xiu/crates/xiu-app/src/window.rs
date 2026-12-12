@@ -34,6 +34,7 @@ use xiu_core::frame::{
 };
 use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
+use xiu_core::menu::{Menu, MenuOutcome};
 use xiu_core::mystify::keeps_drawing;
 use xiu_core::overlay::{self, Follow};
 use xiu_core::redact::ImeDescription;
@@ -58,6 +59,10 @@ use crate::tab::{
 };
 use crate::{account, monitors, notice, os};
 
+#[path = "tab/widget_input.rs"]
+mod widget_input;
+use widget_input::{Owner, WidgetPointer};
+
 /// The exit code when neither Vulkan nor OpenGL could draw.
 pub const EXIT_NO_RENDERER: i32 = 2;
 /// The exit code when the window could not be made at all.
@@ -77,6 +82,7 @@ pub(crate) struct Surfaces {
     pub(crate) tab: Option<Tab>,
     pub(crate) front: Front,
     attempted: bool,
+    menu: Option<Menu>,
 }
 
 impl Surfaces {
@@ -107,7 +113,7 @@ impl Surfaces {
         now: u64,
         renderer: &mut R,
         prepare: impl FnOnce(&mut R, &xiu_term::Term, CellLook) -> P,
-        present: impl FnOnce(&mut R, P) -> O,
+        present: impl FnOnce(&mut R, P, &Self) -> O,
     ) -> FrameInput<O> {
         let Some(tab) = &mut self.tab else {
             return FrameInput::Root;
@@ -138,7 +144,7 @@ impl Surfaces {
         match frame {
             FrameInput::Tab(prepared) => {
                 let began = Instant::now();
-                let outcome = present(renderer, prepared);
+                let outcome = present(renderer, prepared, self);
                 log::trace!(
                     "frame.present tab={id} ms={:.3}",
                     began.elapsed().as_secs_f64() * 1000.0
@@ -198,7 +204,7 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     focused: bool,
     composing: bool,
     discard_ime_commit: bool,
-    /// A tab paste can bring root forward before the physical key is released.
+    /// A shortcut or an answer owns its physical key through release.
     paste_key: Option<String>,
     last_title: String,
     keyboard: Keyboard,
@@ -214,6 +220,7 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     /// The symbols, the top strip and the border: the pointer over them, a press or a touch that
     /// began on a symbol, whether the window is maximised.
     pointer: Pointer,
+    widget_pointer: WidgetPointer,
     /// The input method, allowed while the shell's text is shown and off while it is hidden.
     ime: Follow,
     /// The refresh rate the schemes were last told, and whether a drawn frame asks again
@@ -256,6 +263,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             started: Instant::now(),
             occluded: false,
             pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),
+            widget_pointer: WidgetPointer::default(),
             ime: Follow::new(overlay::SHOWN_AT_START),
             refresh: crate::schemes::RefreshAsk::default(),
         }
@@ -491,6 +499,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let now = self.started.elapsed().as_millis() as u64;
         let (layout, exclusive, _) = self.key_state(now);
         let shown = self.shown()
+            && self.surfaces.owner().is_none()
             && (!self.tab_visible() || self.focused)
             && !exclusive
             && layout == xiu_term::layout::Layout::System;
@@ -787,18 +796,30 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 };
                 (renderer.prepare_term(term, look), area)
             },
-            |renderer, (prepared, cursor)| {
-                (
-                    cursor,
-                    renderer.present_prepared(prepared, animation, chrome),
-                )
+            |renderer, (prepared, cursor), surfaces| {
+                let outcome = surfaces.draw_chrome(
+                    renderer,
+                    &mut self.widget_pointer,
+                    now,
+                    |renderer, widgets| {
+                        renderer.present_prepared(prepared, animation, chrome, widgets)
+                    },
+                );
+                (cursor, outcome)
             },
         );
         let outcome = match frame {
             FrameInput::Root => {
                 let Some(shell) = &self.shell else { return };
                 let view = self.keyboard.view(shell, now);
-                let outcome = renderer.render(&view, animation, chrome);
+                let outcome = self.surfaces.draw_chrome(
+                    renderer,
+                    &mut self.widget_pointer,
+                    now,
+                    |renderer, widgets| {
+                        renderer.render_with_widgets(&view, animation, chrome, widgets)
+                    },
+                );
                 self.place_ime(view.cursor);
                 outcome
             }
@@ -855,6 +876,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn ask_close(&mut self, event_loop: &ActiveEventLoop, target: CloseTarget) {
         let now = self.started.elapsed().as_millis() as u64;
+        self.surfaces.menu = None;
         let action = self
             .surfaces
             .tab
@@ -863,12 +885,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 tab.request_close(now, target)
             });
         match action {
-            CloseAction::Wait => {}
-            CloseAction::Notice(line) => {
-                if let Some(shell) = &mut self.shell {
-                    shell.set_overlay(true);
+            CloseAction::Wait => {
+                if target == CloseTarget::Tab
+                    && self
+                        .surfaces
+                        .tab
+                        .as_ref()
+                        .is_some_and(|t| t.widget.is_some())
+                {
+                    self.surfaces.front = Front::Tab;
                 }
-                self.tell_in_root(&[line]);
+                self.after(event_loop, Effect::Redraw);
             }
             CloseAction::Finish(target) => self.finish_close(event_loop, target),
         }
@@ -898,6 +925,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn focus_lost(&mut self) {
         self.focused = false;
+        self.surfaces.menu = None;
+        self.widget_pointer = WidgetPointer::default();
         self.cancel_composition();
         self.paste_key = None;
         self.keyboard.focus_lost(&mut self.modifiers);
@@ -910,6 +939,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn ime_event(&mut self, event: Ime) -> Effect {
+        if self.surfaces.owner().is_some() {
+            return Effect::None;
+        }
         match &event {
             Ime::Preedit(text, _) => {
                 self.composing = !text.is_empty();
@@ -962,10 +994,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let now = self.started.elapsed().as_millis() as u64;
         let visible = self.tab_visible();
         let tab = self.surfaces.get_mut(id)?;
-        let mut update = tab.take_wake(now);
+        let update = tab.take_wake(now);
         tab.observe_foreground(now, false);
-        let (expired, notice) = tab.poll_io(now, true);
-        update.notices.extend(notice);
+        let expired = tab.poll_io(now, true);
         if update.bell
             && tab.ring_bell(now, self.focused)
             && let Some(window) = &self.window
@@ -975,7 +1006,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if let Some(target) = tab.finish_close(now, update.close_ack) {
             return Some(target);
         }
-        let redraw = visible && (expired || !tab.held(now));
+        let redraw = tab.take_chrome_dirty() || (visible && (expired || !tab.held(now)));
         if !update.notices.is_empty() {
             self.tell_in_root(&update.notices);
         }
@@ -987,13 +1018,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         None
     }
 
-    fn route_stroke(
-        &mut self,
-        stroke: &Stroke,
-        now: u64,
-        exclusive: bool,
-        alternate: bool,
-    ) -> TabKey {
+    fn route_stroke(&mut self, stroke: &Stroke, exclusive: bool, alternate: bool) -> TabKey {
         if consume_closing_edge(
             &mut self.paste_key,
             &stroke.code,
@@ -1007,16 +1032,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             tab_exists: self.surfaces.tab.as_ref().is_some_and(|tab| !tab.failed),
             tab_front: self.surfaces.front == Front::Tab,
             page: self.keyboard.page.active(),
-            confirm_close: self
-                .surfaces
-                .tab
-                .as_ref()
-                .is_some_and(|t| t.awaiting_close(now)),
+            confirm_close: self.surfaces.tab.is_some(),
             exclusive,
             alternate,
             platform: crate::input::Platform::native(),
         };
-        let route = route_tab_key(stroke, ctx, None);
+        let route = self
+            .surfaces
+            .widget_route(stroke, ctx)
+            .unwrap_or_else(|| route_tab_key(stroke, ctx, None));
         if route == TabKey::Paste {
             self.paste_key = Some(stroke.code.clone());
         }
@@ -1024,10 +1048,30 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn paste_in_tab(&mut self, now: u64, text: &str) {
-        if let Some(tab) = &mut self.surfaces.tab
-            && let Some(line) = tab.paste(now, text)
-        {
-            self.tell_in_root(&[line]);
+        if let Some(tab) = &mut self.surfaces.tab {
+            tab.paste(now, text);
+        }
+    }
+
+    fn switch_surface(&mut self) {
+        self.surfaces.menu = None;
+        self.surfaces.front = match self.surfaces.front {
+            Front::Root => Front::Tab,
+            Front::Tab => Front::Root,
+        };
+        self.widget_pointer.layout = None;
+        self.transfer_owner();
+    }
+
+    fn answer_widget(&mut self, now: u64, outcome: MenuOutcome) {
+        match (self.surfaces.owner(), outcome) {
+            (Some(Owner::Window | Owner::Tab), MenuOutcome::Activate(action)) => {
+                if let Some(tab) = &mut self.surfaces.tab {
+                    tab.answer_widget(now, action);
+                }
+            }
+            (Some(Owner::Menu), MenuOutcome::Back) => self.surfaces.menu = None,
+            _ => {}
         }
     }
 
@@ -1045,20 +1089,39 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let stroke = self
             .keyboard
             .stroke_for_layout(&event, self.modifiers, layout);
-        match self.route_stroke(&stroke, now, exclusive, alternate) {
+        match self.route_stroke(&stroke, exclusive, alternate) {
             TabKey::Toggle => self.toggle_overlay(event_loop),
             TabKey::Switch => {
-                self.surfaces.front = match self.surfaces.front {
-                    Front::Root => Front::Tab,
-                    Front::Tab => Front::Root,
-                };
+                self.switch_surface();
                 self.after(event_loop, Effect::Redraw);
             }
-            TabKey::Close => self.ask_close(event_loop, CloseTarget::Tab),
+            TabKey::Close => {
+                let target = match self.surfaces.owner() {
+                    Some(Owner::Window | Owner::Menu) => CloseTarget::Window,
+                    _ => CloseTarget::Tab,
+                };
+                self.ask_close(event_loop, target);
+            }
             TabKey::Paste => {
                 if let Some(text) = clipboard_text() {
                     self.paste_in_tab(now, &text);
+                    self.after(event_loop, Effect::Redraw);
                 }
+            }
+            TabKey::Widget => {
+                let outcome = self.surfaces.widget_key(&stroke);
+                if matches!(outcome, MenuOutcome::Back | MenuOutcome::Activate(_)) {
+                    self.paste_key = Some(stroke.code.clone());
+                }
+                self.answer_widget(now, outcome);
+                self.after(event_loop, Effect::Redraw);
+            }
+            TabKey::InterruptPaste => {
+                if let Some(tab) = &mut self.surfaces.tab {
+                    tab.interrupt(now);
+                }
+                self.paste_key = Some(stroke.code.clone());
+                self.after(event_loop, Effect::Redraw);
             }
             TabKey::Copy | TabKey::Consumed => {}
             TabKey::Program => {
@@ -1133,7 +1196,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.finish_close(event_loop, target);
                     return;
                 }
-                let (changed, notice) = tab.poll_io(now, false);
+                let changed = tab.poll_io(now, false);
                 let (tick, keyboard_at) = tab.state.with(|s| {
                     (
                         s.term.keyboard_tick(now).is_some(),
@@ -1141,7 +1204,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     )
                 });
                 redraw |= visible && (changed || tick);
-                let orphan_notice = tab.poll_left_behind(now);
+                redraw |= tab.poll_left_behind(now);
+                redraw |= tab.take_chrome_dirty();
                 deadline = [
                     deadline,
                     keyboard_at,
@@ -1151,9 +1215,6 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 .into_iter()
                 .flatten()
                 .min();
-                for line in notice.into_iter().chain(orphan_notice) {
-                    self.tell_in_root(&[line]);
-                }
             }
             if redraw {
                 self.after(event_loop, Effect::Redraw);
@@ -1272,6 +1333,14 @@ impl ApplicationHandler<UserEvent> for Xiu {
             | WindowEvent::Touch(_) => {
                 log::debug!("pointer {event:?}");
                 let now = self.started.elapsed().as_secs_f64() * 1000.0;
+                if let Some(outcome) =
+                    self.widget_pointer
+                        .event(&mut self.surfaces, self.pointer.layout(), &event)
+                {
+                    self.answer_widget(now as u64, outcome);
+                    self.after(event_loop, Effect::Redraw);
+                    return;
+                }
                 if self.keyboard.page.active()
                     && let Some(r) = &self.renderer
                 {
@@ -1288,6 +1357,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {
+                if self.surfaces.owner().is_some() {
+                    return;
+                }
                 if self.keyboard.page.active() {
                     if let Some(r) = &self.renderer {
                         self.keyboard.pointer(
@@ -1375,6 +1447,7 @@ mod tests {
     use super::*;
     use crate::tab::tests::Harness;
     use std::sync::mpsc::Receiver;
+    use xiu_core::menu;
     use xiu_pty::lifecycle::Kind;
     use xiu_term::layout::Layout as KeyLayout;
 
@@ -1400,6 +1473,7 @@ mod tests {
             attempted: true,
             front: Front::Tab,
             tab: Some(tab),
+            menu: None,
         };
         x.transfer_owner();
         x
@@ -1458,9 +1532,9 @@ mod tests {
             h.output.send(bytes.to_vec()).unwrap();
             recv(&h.wakes);
             x.tab_wake(1);
-            let frame = x
-                .surfaces
-                .frame(x.shown(), 0, &mut (), |_, _, look| look, |_, look| look);
+            let frame =
+                x.surfaces
+                    .frame(x.shown(), 0, &mut (), |_, _, look| look, |_, look, _| look);
             assert_eq!(frame, expected);
         }
     }
@@ -1499,7 +1573,7 @@ mod tests {
                 surface.0.push("prepared");
                 cursor
             },
-            |surface, prepared| {
+            |surface, prepared, _| {
                 let (tx, rx) = mpsc::channel();
                 let reader = std::thread::spawn(move || {
                     lock.with_fair(|s| {
@@ -1603,16 +1677,17 @@ mod tests {
         let mut x = ui(h.tab);
         let mut insert = stroke("Insert", "Insert");
         insert.mods = ModifiersState::SHIFT;
-        assert_eq!(x.route_stroke(&insert, 0, false, false), TabKey::Paste);
+        assert_eq!(x.route_stroke(&insert, false, false), TabKey::Paste);
         x.paste_in_tab(0, "exit\n");
-        assert_eq!(x.surfaces.front, Front::Root);
+        assert_eq!(x.surfaces.front, Front::Tab);
+        assert!(x.surfaces.widget().is_some());
         insert.repeat = true;
-        assert_eq!(x.route_stroke(&insert, 1, false, false), TabKey::Consumed);
+        assert_eq!(x.route_stroke(&insert, false, false), TabKey::Consumed);
         insert.repeat = false;
         insert.pressed = false;
-        assert_eq!(x.route_stroke(&insert, 2, false, false), TabKey::Consumed);
+        assert_eq!(x.route_stroke(&insert, false, false), TabKey::Consumed);
         insert.pressed = true;
-        assert_eq!(x.route_stroke(&insert, 3, false, false), TabKey::Root);
+        assert_eq!(x.route_stroke(&insert, false, false), TabKey::Paste);
     }
 
     #[test]
@@ -1623,6 +1698,147 @@ mod tests {
             change_title(&mut last, name.into(), |value| calls.push(value.to_owned()));
         }
         assert_eq!(calls, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_hidden_paste_question_takes_enter_and_releases_no_program_keys() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        x.paste_in_tab(0, "alpha\nbeta");
+        x.shell.as_mut().unwrap().set_overlay(false);
+        x.focus_lost();
+        let enter = stroke("Enter", "Enter");
+        assert_eq!(x.route_stroke(&enter, true, false), TabKey::Widget);
+        assert_eq!(x.ime_event(Ime::Commit("x".into())), Effect::None);
+        let answer = x.surfaces.widget_key(&enter);
+        assert_eq!(answer, MenuOutcome::Activate(menu::Action::Cancel));
+        x.answer_widget(2, answer);
+        assert!(x.surfaces.owner().is_none());
+        assert!(h.writes.try_recv().is_err());
+        assert_eq!(x.surfaces.front, Front::Tab);
+    }
+
+    #[test]
+    fn overlay_switch_close_and_paste_chords_follow_the_questions_scope() {
+        let h = Harness::new(Kind::Linux);
+        *h.running.lock().unwrap() = None;
+        let mut x = ui(h.tab);
+        let chord = |code, name, mods| Stroke {
+            mods,
+            ..stroke(code, name)
+        };
+        let ctrl = ModifiersState::CONTROL;
+        let both = ctrl | ModifiersState::SHIFT;
+        let overlay = chord("Backquote", "`", both);
+        let switch = chord("Tab", "Tab", ctrl);
+        let prev = chord("Tab", "Tab", both);
+        let close = chord("KeyW", "W", both);
+        let paste = chord("KeyV", "V", both);
+        let other = stroke("KeyA", "a");
+        x.paste_in_tab(0, "old\nline");
+        assert_eq!(x.route_stroke(&paste, false, false), TabKey::Paste);
+        x.paste_in_tab(1, "replacement\nline");
+        assert!(
+            x.surfaces
+                .widget()
+                .unwrap()
+                .title_lines
+                .iter()
+                .any(|l| l == "replacement")
+        );
+        for scope in [Owner::Tab, Owner::Window] {
+            let target = if scope == Owner::Tab {
+                CloseTarget::Tab
+            } else {
+                CloseTarget::Window
+            };
+            let t = x.surfaces.tab.as_mut().unwrap();
+            t.request_close(2, target);
+            let question = t.widget.clone().unwrap();
+            t.request_close(3, CloseTarget::Tab);
+            assert_eq!(t.widget.as_ref(), Some(&question));
+            assert_eq!(x.surfaces.owner(), Some(scope));
+            for (key, want) in [
+                (&overlay, TabKey::Toggle),
+                (&prev, TabKey::Switch),
+                (&switch, TabKey::Switch),
+                (&close, TabKey::Close),
+                (&paste, TabKey::Widget),
+                (&other, TabKey::Widget),
+            ] {
+                assert_eq!(x.route_stroke(key, true, false), want);
+            }
+            x.switch_surface();
+            assert_eq!(
+                x.surfaces.owner(),
+                (scope == Owner::Window).then_some(scope)
+            );
+            x.switch_surface();
+            assert_eq!(x.surfaces.owner(), Some(scope));
+        }
+        x.answer_widget(4, MenuOutcome::Activate(menu::Action::Cancel));
+        let plain = || Menu::new(menu::Identity::Menu, vec![], vec![], 0);
+        x.surfaces.menu = Some(plain());
+        assert_eq!(x.route_stroke(&paste, false, false), TabKey::Widget);
+        x.switch_surface();
+        assert!(x.surfaces.menu.is_none());
+        x.surfaces.menu = Some(plain());
+        x.focus_lost();
+        assert!(x.surfaces.menu.is_none());
+        assert!(h.writes.try_recv().is_err());
+        assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_click_consents_only_to_the_paste_visible_when_the_press_began() {
+        use winit::event::{DeviceId, ElementState, MouseButton};
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        x.paste_in_tab(0, "old\nline");
+        let layout = menu::layout(
+            x.surfaces.widget().unwrap(),
+            (400, 264),
+            xiu_core::grid::CellSize {
+                width: 8,
+                height: 16,
+            },
+            1.0,
+            menu::Anchor::Center,
+            |c| xiu_term::width::Widths::default().width(c),
+        );
+        let row = layout.rows[0];
+        x.widget_pointer.point = Some((row.x as f64 + 1., row.y as f64 + 1.));
+        x.widget_pointer
+            .presented(&x.surfaces, Some(layout.clone()));
+        let click = |x: &mut Xiu<()>, state| {
+            x.widget_pointer.event(
+                &mut x.surfaces,
+                x.pointer.layout(),
+                &WindowEvent::MouseInput {
+                    device_id: DeviceId::dummy(),
+                    button: MouseButton::Left,
+                    state,
+                },
+            )
+        };
+        assert_eq!(
+            click(&mut x, ElementState::Pressed),
+            Some(MenuOutcome::Stay)
+        );
+        x.paste_in_tab(1, "new\nline");
+        x.widget_pointer.presented(&x.surfaces, Some(layout));
+        assert_eq!(
+            click(&mut x, ElementState::Released),
+            Some(MenuOutcome::Stay)
+        );
+        assert_eq!(
+            click(&mut x, ElementState::Pressed),
+            Some(MenuOutcome::Stay)
+        );
+        let pick = click(&mut x, ElementState::Released).unwrap();
+        assert_eq!(pick, MenuOutcome::Activate(menu::Action::Paste));
+        x.answer_widget(2, pick);
+        assert_eq!(recv(&h.writes), b"new\rline");
     }
 
     #[test]
