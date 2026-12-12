@@ -18,6 +18,7 @@ xiu-scheme.workspace = true
 log.workspace = true
 wgpu.workspace = true
 cosmic-text.workspace = true
+xiu-term = { path = "../xiu-term" }
 xiu-glyphs = { path = "../xiu-glyphs" }
 xiu-draw = { path = "../xiu-draw", default-features = false }
 

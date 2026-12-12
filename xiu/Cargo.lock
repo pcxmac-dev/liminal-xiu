@@ -3498,6 +3498,7 @@ dependencies = [
  "xiu-draw",
  "xiu-glyphs",
  "xiu-scheme",
+ "xiu-term",
 ]
 
 [[package]]

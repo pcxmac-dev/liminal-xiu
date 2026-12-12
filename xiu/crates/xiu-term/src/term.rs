@@ -750,6 +750,11 @@ impl Term {
         crate::select::push_cell(&self.core.clusters, cell, out);
     }
 
+    /// The underline colour and link of a cell from this terminal.
+    pub fn cell_extra(&self, cell: &Cell) -> crate::tables::Extra {
+        self.core.extras.get(cell.extra)
+    }
+
     /// The pixels of one cell, for XTWINOPS 14 and 16.
     pub fn set_cell_pixels(&mut self, w: u32, h: u32) {
         self.core.cell_px = (w.max(1), h.max(1));
@@ -813,5 +818,27 @@ impl Term {
             crate::cell::ColorKind::Indexed(i) => self.core.palette[i as usize],
             crate::cell::ColorKind::Rgb(rgb) => rgb,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_extra_reads_the_cells_underline_colour_and_link() {
+        let mut term = Term::new(Config::default());
+        term.advance(b"\x1b]8;;https://example.org\x07\x1b[58;2;4;5;6mX\x1b]8;;\x07\x1b[59mY");
+        let row = term.row_cells(0);
+        let extra = term.cell_extra(&row[0]);
+        assert_eq!(extra.ul, Color::rgb(4, 5, 6));
+        assert_ne!(extra.link, 0);
+        assert_eq!(
+            term.cell_extra(&row[1]),
+            crate::tables::Extra {
+                ul: Color::DEFAULT,
+                link: 0
+            }
+        );
     }
 }
