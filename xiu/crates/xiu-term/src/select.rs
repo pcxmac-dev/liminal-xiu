@@ -130,38 +130,24 @@ fn screen_row_text(clusters: &Clusters, cells: &[Cell], wrapped: bool, extras: u
 
 fn sb_row_text(sb: &SbRow, widths: Widths) -> RowText {
     let mut out = Vec::new();
-    let text = &sb.text;
+    let mut reader = sb.reader(widths);
+    let mut offset = 0;
     let mut col = 0;
-    let mut it = text.char_indices().peekable();
-    // the leading blanks the runs mark
-    let leading: Vec<bool> = sb
-        .runs
-        .iter()
-        .flat_map(|r| std::iter::repeat_n(r.flags & flags::LEADING != 0, r.cells as usize))
-        .collect();
-    while let Some((i, c)) = it.next() {
-        let mut end = i + c.len_utf8();
-        if widths.joins_zero_width() {
-            while let Some(&(j, m)) = it.peek() {
-                if widths.width(m) != 0 {
-                    break;
-                }
-                it.next();
-                end = j + m.len_utf8();
+    for run in sb.runs.iter() {
+        for (s, width) in reader.run(run) {
+            let end = offset + s.len();
+            if run.flags & flags::LEADING == 0 {
+                out.push(TextCell {
+                    col,
+                    text: offset..end,
+                });
             }
+            offset = end;
+            col += width;
         }
-        let w = if leading.get(col).copied().unwrap_or(false) {
-            1
-        } else {
-            widths.width(c).max(1)
-        };
-        if !leading.get(col).copied().unwrap_or(false) {
-            out.push(TextCell { col, text: i..end });
-        }
-        col += w;
     }
     RowText {
-        buf: text.to_string(),
+        buf: sb.text.clone(),
         cells: out,
         wrapped: sb.wrapped(),
         extras: sb.extras,

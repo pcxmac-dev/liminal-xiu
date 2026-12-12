@@ -94,6 +94,7 @@ impl Term {
             (!m.autowrap, "nowrap"),
             (m.insert, "irm"),
             (m.bracketed_paste, "2004"),
+            (m.grapheme, "2027"),
             (m.reverse, "decscnm"),
         ] {
             if on {

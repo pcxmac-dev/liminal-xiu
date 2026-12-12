@@ -3,9 +3,10 @@
 
 use crate::cell::{CLUSTER_BIT, Cell, flags};
 use crate::grid::WRAPPED;
-use crate::scrollback::Tables;
-use crate::tables::{CLUSTER_MAX, Extra, Link};
+use crate::scrollback::{ScrollUndo, Tables, compact};
+use crate::tables::{CLUSTER_MAX, Extra, Link, RowExtra};
 use crate::term::{Charset, Core, Cursor, Modes, Saved, reset_tabs};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// What a row moved by a budgeted scroll costs of the work budget REP shares, beside the cells written in the row
 /// it lets go (0.23.2): about what pushing a blank row into the scrollback costs, in cells.
@@ -16,6 +17,69 @@ const GRAPHICS: [char; 32] = [
     ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└', '┼', '⎺', '⎻', '─',
     '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
 ];
+
+/// Before-image of the cells a width correction may have to restore. Ordinary overwrites
+/// touch at most two columns and their wide neighbours. Insert mode can shift the row's tail.
+#[derive(Debug)]
+struct SavedCells {
+    row: usize,
+    start: usize,
+    cells: Vec<Cell>,
+    flags: u8,
+    time: u64,
+    extras: u32,
+}
+
+impl SavedCells {
+    fn capture(core: &mut Core, row: usize, col: usize, whole: bool) -> Self {
+        core.grid_mut().settle_row(row);
+        let r = core.grid().row(row);
+        let start = if whole { 0 } else { col.saturating_sub(1) };
+        let end = if whole || core.modes.insert {
+            r.cells.len()
+        } else {
+            (col + 3).min(core.cols)
+        };
+        Self {
+            row,
+            start,
+            cells: r.cells[start..end].to_vec(),
+            flags: r.flags,
+            time: r.time,
+            extras: r.extras,
+        }
+    }
+
+    fn restore(self, core: &mut Core) {
+        let end = self.start + self.cells.len();
+        if end > core.grid().row_held(self.row).cells.len() {
+            core.grid_mut()
+                .row_mut(self.row)
+                .cells
+                .resize(end, Cell::BLANK);
+        }
+        let r = core.grid_mut().row_mut_upto(self.row, end);
+        r.cells[self.start..end].copy_from_slice(&self.cells);
+        r.flags = self.flags;
+        r.time = self.time;
+        r.extras = self.extras;
+        core.touch(self.row);
+    }
+}
+
+/// A provisional width may have overwritten a neighbour or even wrapped/scrolled. Keep only
+/// its affected cells and the row that would leave the scrolling region. A new base or a VT
+/// control commits this placement simply by dropping the before-image.
+#[derive(Debug)]
+pub(crate) struct GraphemeBackup {
+    col: usize,
+    origin: SavedCells,
+    displaced: Option<SavedCells>,
+    scrolled: bool,
+    displaced_extra: Option<RowExtra>,
+    history: Option<ScrollUndo>,
+    hidden: bool,
+}
 
 impl Core {
     #[inline]
@@ -60,6 +124,10 @@ impl Core {
 
     #[inline]
     pub(crate) fn print_char(&mut self, c: char) {
+        if self.modes.grapheme {
+            self.print_grapheme_char(self.map_charset(c));
+            return;
+        }
         // the common case first: printable ASCII in ASCII, no pending wrap, no insert mode, no selection, a screen
         // with no row erased to another blank and not yet written and not new from RIS (review M3), over a cell that
         // is not half of a wide character
@@ -106,18 +174,169 @@ impl Core {
 
     #[inline(never)]
     fn print_char_slow(&mut self, c: char) {
-        let c =
-            if self.cur.g[self.cur.gl & 1] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
-                GRAPHICS[c as usize - 0x5f]
-            } else {
-                c
-            };
+        let c = self.map_charset(c);
         let w = self.widths.width(c);
         if w == 0 {
             self.print_zero_width(c);
-        } else {
-            self.print_cell(c, w);
+        } else if self.print_cell(c as u32, w).is_some() {
+            self.last_char = Some(c);
         }
+    }
+
+    fn map_charset(&self, c: char) -> char {
+        if self.cur.g[self.cur.gl & 1] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
+            GRAPHICS[c as usize - 0x5f]
+        } else {
+            c
+        }
+    }
+
+    fn print_grapheme_char(&mut self, c: char) {
+        if self.extend_grapheme(c) {
+            return;
+        }
+        let w = self.widths.width(c).max(1);
+        self.place_grapheme(c as u32, w);
+        self.last_char = Some(c);
+        self.last_cluster = None;
+    }
+
+    #[inline]
+    pub(crate) fn end_grapheme(&mut self) {
+        if self.grapheme_col.take().is_some() {
+            self.grapheme_backup = None;
+            self.grapheme_tail.clear();
+        }
+    }
+
+    fn place_grapheme(&mut self, ch: u32, w: usize) {
+        self.end_grapheme();
+        self.resolve_pending_wrap();
+        let (row, col) = (self.cur.row, self.cur.col);
+        let margin = col + 1 == self.cols;
+        if w == 2 || margin || self.modes.insert {
+            let wraps = w == 2 && margin && self.modes.autowrap;
+            let scrolled = wraps && row == self.bottom;
+            let origin = SavedCells::capture(self, row, col, false);
+            let displaced = wraps.then(|| {
+                let target = if scrolled {
+                    self.top
+                } else {
+                    (row + 1).min(self.rows - 1)
+                };
+                SavedCells::capture(self, target, 0, scrolled)
+            });
+            let displaced_extra = if scrolled {
+                displaced
+                    .as_ref()
+                    .and_then(|r| self.row_extras.get(r.extras))
+                    .cloned()
+            } else {
+                None
+            };
+            self.grapheme_backup = Some(Box::new(GraphemeBackup {
+                col,
+                origin,
+                displaced,
+                scrolled,
+                displaced_extra,
+                history: None,
+                hidden: w == 2 && margin && !self.modes.autowrap,
+            }));
+        }
+        // Even a dropped wide prefix can acquire a text selector and fit the last column.
+        self.grapheme_col = Some(self.print_cell(ch, w).unwrap_or(col));
+    }
+
+    /// Only the most recently printed character can grow. Its stored prefix supplies the
+    /// bounded UAX #29 lookbehind, including when its next scalar arrives in a later read.
+    fn extend_grapheme(&mut self, c: char) -> bool {
+        let Some(col) = self.grapheme_col else {
+            return false;
+        };
+        if !self.grapheme_tail.is_empty() {
+            return self.extend_dropped_grapheme(c);
+        }
+        let row = self.cur.row;
+        let Some(base) = self.last_char else {
+            return false;
+        };
+        if c.is_ascii() && base.is_ascii() && self.last_cluster.is_none() {
+            return false;
+        }
+        let mut text = String::new();
+        let (len, old_width) = if let Some((ch, width)) = self.last_cluster {
+            let chars = self.clusters.get(ch & !CLUSTER_BIT);
+            text.extend(chars);
+            (chars.len(), width)
+        } else {
+            text.push(base);
+            (1, self.widths.width(base).max(1))
+        };
+        text.push(c);
+        if text.graphemes(true).nth(1).is_some() {
+            return false;
+        }
+        if len >= CLUSTER_MAX {
+            self.counts.marks_dropped += 1;
+            self.remember_dropped_grapheme(&text);
+            return true;
+        }
+        let w = self.widths.cluster_width(&text);
+        let ch = self.store_cluster(text.chars().collect());
+        if ch == 0 {
+            self.remember_dropped_grapheme(&text);
+            return true;
+        }
+        if w == old_width {
+            if !self.grapheme_backup.as_ref().is_some_and(|b| b.hidden) {
+                self.grid_mut().row_mut_upto_narrow(row, col + 1).cells[col].ch = ch;
+                self.touch(row);
+            }
+        } else {
+            self.rewind_grapheme(col);
+            self.place_grapheme(ch, w);
+        }
+        self.last_cluster = Some((ch, w));
+        true
+    }
+
+    /// A presentation selector or another scalar can change the width of the visible prefix.
+    /// Move the cursor back to the head before applying the same margin rules as an ordinary wide cell.
+    fn rewind_grapheme(&mut self, col: usize) {
+        self.cur.col = col;
+        self.cur.pending = false;
+        let Some(b) = self.grapheme_backup.take() else {
+            return;
+        };
+        if b.scrolled {
+            let (top, bottom) = (self.top, self.bottom);
+            self.grid_mut().rotate_region(top, bottom, 1, false);
+            self.touch_rows(top, bottom);
+        }
+        let history_kept_extra = b.history.is_some() && !self.sb.is_empty();
+        if let Some(undo) = b.history {
+            self.counts.scrollback_evicted = self
+                .counts
+                .scrollback_evicted
+                .saturating_add_signed(self.sb.rollback(undo, &mut self.row_extras));
+        }
+        let mut origin = b.origin;
+        if let Some(mut r) = b.displaced {
+            if let Some(extra) = b.displaced_extra
+                && !history_kept_extra
+            {
+                self.row_extras.released -= 1;
+                r.extras = self.row_extras.add(extra);
+                if origin.row == r.row {
+                    origin.extras = r.extras;
+                }
+            }
+            r.restore(self);
+        }
+        self.cur.row = origin.row;
+        self.cur.col = b.col;
+        origin.restore(self);
     }
 
     /// Writes a run of printable ASCII bytes (`0x20..=0x7E`) with the current pen as one span per row
@@ -143,6 +362,24 @@ impl Core {
             }
             return;
         }
+        // A UAX #29 Prepend character can join the first ASCII byte of a span. All remaining
+        // printable ASCII pairs break, so the rest still uses the bulk writer.
+        if self.modes.grapheme {
+            let joined = self.last_char.is_some_and(|c| !c.is_ascii())
+                && self.extend_grapheme(bytes[0] as char);
+            let (last, prefix) = bytes[usize::from(joined)..].split_last().unwrap();
+            self.end_grapheme();
+            if !prefix.is_empty() {
+                self.print_ascii_run(prefix);
+            }
+            // The final base can still grow in the next read, including at the right margin.
+            self.print_grapheme_char(*last as char);
+            return;
+        }
+        self.print_ascii_run(bytes);
+    }
+
+    fn print_ascii_run(&mut self, bytes: &[u8]) {
         let pen = self.cur.pen;
         let template = Cell {
             ch: 0,
@@ -234,8 +471,7 @@ impl Core {
         self.last_char = Some(bytes[bytes.len() - 1] as char);
     }
 
-    fn print_cell(&mut self, c: char, w: usize) {
-        let cols = self.cols;
+    fn resolve_pending_wrap(&mut self) {
         if self.cur.pending {
             if self.modes.autowrap {
                 self.wrap_line();
@@ -243,11 +479,16 @@ impl Core {
                 self.cur.pending = false;
             }
         }
+    }
+
+    fn print_cell(&mut self, ch: u32, w: usize) -> Option<usize> {
+        self.resolve_pending_wrap();
+        let cols = self.cols;
         if w == 2 && self.cur.col + 1 >= cols {
             if !self.modes.autowrap || cols < 2 {
                 // with autowrap off a wide character at the last column is dropped and the cursor stays (as
                 // Alacritty does; xterm's own rule is the same in effect: nothing straddles the edge)
-                return;
+                return None;
             }
             let row = self.cur.row;
             let lead = Cell {
@@ -266,7 +507,14 @@ impl Core {
         if self.modes.insert {
             self.insert_blanks(self.cur.row, self.cur.col, w);
         }
+        let col = self.cur.col;
+        self.write_cell(ch, w);
+        Some(col)
+    }
+
+    fn write_cell(&mut self, ch: u32, w: usize) {
         let (row, col) = (self.cur.row, self.cur.col);
+        let cols = self.cols;
         if self.grid().row_has_wide(row) {
             let occ = self.grid().occ(row);
             if col < occ {
@@ -284,7 +532,7 @@ impl Core {
             self.grid_mut().row_mut_upto_narrow(row, col + 1)
         };
         r.cells[col] = Cell {
-            ch: c as u32,
+            ch,
             fg: pen.fg,
             bg: pen.bg,
             flags: pen.flags | ((w as u16 - 1) * flags::WIDE),
@@ -306,7 +554,6 @@ impl Core {
         if self.selection.is_some() {
             self.selection_touched(row);
         }
-        self.last_char = Some(c);
         let next = col + w;
         if next >= cols {
             self.cur.col = cols - 1;
@@ -346,11 +593,7 @@ impl Core {
             if col == 0 {
                 let pen = self.cur.pen;
                 let chars = vec![' ', c];
-                let ch = if !self.clusters.is_full(2) {
-                    CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
-                } else {
-                    self.full_clusters(chars)
-                };
+                let ch = self.store_cluster(chars);
                 if ch == 0 {
                     return;
                 }
@@ -383,24 +626,23 @@ impl Core {
             let mut chars = Vec::with_capacity(existing.len() + 1);
             chars.extend_from_slice(existing);
             chars.push(c);
-            if !self.clusters.is_full(chars.len()) {
-                CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
-            } else {
-                self.full_clusters(chars)
-            }
+            self.store_cluster(chars)
         } else {
-            let chars = vec![char::from_u32(cell.ch).unwrap_or(' '), c];
-            if !self.clusters.is_full(2) {
-                CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
-            } else {
-                self.full_clusters(chars)
-            }
+            self.store_cluster(vec![cell.char().unwrap_or(' '), c])
         };
         if ch == 0 {
             return;
         }
         self.grid_mut().row_mut_upto_narrow(row, col + 1).cells[col].ch = ch;
         self.touch(row);
+    }
+
+    fn store_cluster(&mut self, chars: Vec<char>) -> u32 {
+        if self.clusters.is_full(chars.len()) {
+            self.full_clusters(chars)
+        } else {
+            CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
+        }
     }
 
     /// The cluster table is full: collect what nothing on the screens holds when the gate allows it (review M2), then
@@ -413,6 +655,18 @@ impl Core {
         }
         self.counts.cluster_scans += 1;
         let mut used = vec![false; self.clusters.capacity_index()];
+        if let Some((ch, _)) = self.last_cluster {
+            used[(ch & !CLUSTER_BIT) as usize] = true;
+        }
+        if let Some(backup) = &self.grapheme_backup {
+            for r in std::iter::once(&backup.origin).chain(&backup.displaced) {
+                for c in &r.cells {
+                    if c.is_cluster() {
+                        used[(c.ch & !CLUSTER_BIT) as usize] = true;
+                    }
+                }
+            }
+        }
         for g in [&self.primary, &self.alt] {
             for r in g.iter() {
                 for c in &r.cells {
@@ -445,6 +699,22 @@ impl Core {
         let left =
             (self.bottom.saturating_sub(self.cur.row)) * self.cols + (self.cols - self.cur.col);
         let max = (left + self.rows * self.cols).min(self.work_budget);
+        if self.modes.grapheme {
+            let (ch, w) = self
+                .last_cluster
+                .unwrap_or_else(|| (c as u32, self.widths.width(c).max(1)));
+            let count = n.min(max / w);
+            self.counts.rep_clamped += u64::from(count < n);
+            self.work_budget -= count * w;
+            if count > 0 {
+                self.end_grapheme();
+                for _ in 1..count {
+                    self.print_cell(ch, w);
+                }
+                self.place_grapheme(ch, w);
+            }
+            return;
+        }
         if n > max {
             self.counts.rep_clamped += 1;
         }
@@ -560,11 +830,22 @@ impl Core {
         }
         let r = self.primary.row_held(row);
         let t = Tables {
+            widths: self.widths,
             clusters: &mut self.clusters,
             extras: &mut self.extras,
             links: &mut self.links,
         };
-        let gone = self.sb.push_compact(r, n, &t, &mut self.row_extras);
+        let gone = if let Some(backup) = &mut self.grapheme_backup
+            && backup.scrolled
+        {
+            let (gone, undo) = self
+                .sb
+                .push_reversible(compact(r, &t), &mut self.row_extras);
+            backup.history = Some(undo);
+            gone
+        } else {
+            self.sb.push_compact(r, n, &t, &mut self.row_extras)
+        };
         self.counts.scrollback_evicted += gone as u64;
         n
     }
@@ -1064,6 +1345,7 @@ impl Core {
         self.cur = Cursor::default();
         self.saved = [Saved::default(); 2];
         self.modes = Modes::default();
+        self.modes.grapheme = self.cfg.grapheme_always_on;
         self.top = 0;
         self.bottom = self.rows - 1;
         reset_tabs(&mut self.tabs, self.cols);
@@ -1080,6 +1362,8 @@ impl Core {
         self.blink_last = None;
         self.decscusr = 0;
         self.last_char = None;
+        self.last_cluster = None;
+        self.end_grapheme();
         self.selection = None;
         self.palette_dirty = true;
         self.touch_rows(0, self.rows - 1);
@@ -1213,5 +1497,66 @@ mod tests {
             repaint.contains(&0),
             "the LEADING cell is on row 0, which the next paint skipped: {repaint:?}"
         );
+mod grapheme_tests {
+    use crate::{Config, Term};
+
+    fn term(cols: usize, rows: usize) -> Term {
+        Term::new(Config {
+            cols,
+            rows,
+            scrollback_rows: 1,
+            grapheme_always_on: true,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn late_presentation_restores_margin_and_scrollback() {
+        for mode in ["\x1b[?7h", "\x1b[?7l"] {
+            let mut t = term(4, 1);
+            t.advance(format!("old\r\nabcX{mode}\x1b[4G⌚").as_bytes());
+            t.advance("\u{fe0e}".as_bytes());
+            assert_eq!(t.screen_lines(), ["abc⌚︎"]);
+            assert_eq!(t.scrollback_lines(), ["old"]);
+            assert_eq!(t.counts().scrollback_evicted, 0);
+            assert!(!t.row_cells(0)[3].is_wide());
+            assert_eq!(t.cursor().pending, mode.ends_with('h'));
+        }
+        let mut t = term(4, 1);
+        t.advance("abcX\x1b[?7l\x1b[4G❤".as_bytes());
+        t.advance("\u{fe0f}".as_bytes());
+        assert_eq!(t.screen_lines(), ["abcX"]);
+    }
+
+    #[test]
+    fn narrowing_keeps_overwritten_and_inserted_neighbours() {
+        for (mode, expected) in [("", "A⌚︎CDEF"), ("\x1b[4h", "A⌚︎BCDE")] {
+            let mut t = term(6, 2);
+            t.advance(format!("ABCDEF\x1b[2G{mode}⌚").as_bytes());
+            t.advance("\u{fe0e}".as_bytes());
+            assert_eq!(t.screen_lines()[0], expected);
+        }
+    }
+
+    #[test]
+    fn rep_spends_the_columns_of_the_whole_cluster() {
+        let mut t = term(12, 2);
+        t.advance("👩‍💻".as_bytes());
+        t.core.work_budget = 5;
+        t.core.repeat(4);
+        assert_eq!(t.screen_lines()[0], "👩‍💻👩‍💻👩‍💻");
+        assert_eq!(t.core.work_budget, 1);
+        assert_eq!(t.counts().rep_clamped, 1);
+    }
+
+    #[test]
+    fn prepend_character_joins_the_first_ascii_in_a_span() {
+        let mut t = term(12, 2);
+        t.advance("\u{0605}".as_bytes());
+        t.advance(b"abcdefgh");
+        let mut first = String::new();
+        t.cell_text(&t.row_cells(0)[0], &mut first);
+        assert_eq!(first, "\u{0605}a");
+        assert_eq!(t.cursor().col, 8);
     }
 }

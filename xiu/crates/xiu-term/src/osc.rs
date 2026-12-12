@@ -32,6 +32,8 @@ pub trait OscSink {
     fn print_ascii(&mut self, _bytes: &[u8]) -> bool {
         false
     }
+    /// ESC left Ground, including sequences that `vte` will ignore without a dispatch callback.
+    fn escape(&mut self) {}
     /// An OSC string begins: the reader hands `vte` a CAN in place of its `]` next.
     fn osc_begin(&mut self) {}
     /// A whole string within its cap; `bel` when BEL ended it (an answer ends as its query did).
@@ -291,6 +293,7 @@ impl OscReader {
                         }
                         i += len;
                     } else if b == 0x1B {
+                        perf.escape();
                         match bytes.get(i + 1).copied() {
                             Some(b'[') => match scan_csi(bytes, i + 2) {
                                 Some((end, next_state)) => {

@@ -27,7 +27,8 @@
 //! U+13430 to U+1343F; U+17A4 and U+17D8 (1 in glibc, 2 here).
 //! Inbox ConPTY tabs keep conhost's count.
 
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// glibc's width where glibc decides a character on purpose and `unicode-width` answers otherwise (the module's list).
 /// Linux and WSL tabs only, before `unicode-width` is asked; `None` for every other character.
@@ -70,6 +71,38 @@ fn is_regional_indicator(c: char) -> bool {
 }
 
 impl Widths {
+    /// Columns occupied by one extended grapheme in DEC mode 2027. Keep the profile's scalar
+    /// overrides, and measure sequences together (emoji presentation, ZWJ, Hangul and flags).
+    /// An isolated zero-width grapheme occupies one cell, as in the shell's text layout.
+    pub fn cluster_width(self, grapheme: &str) -> usize {
+        let mut chars = grapheme.chars();
+        if let Some(base) = chars.next()
+            && chars.next().is_none()
+        {
+            return self.width(base).max(1);
+        }
+        // An explicit text presentation of a pictograph is narrow even in a wide-ambiguous
+        // profile. UAX #29's GB11 identifies Extended_Pictographic using the same Unicode tables
+        // as the print path. An unrelated ideograph followed by VS15 retains its normal width.
+        if let Some((before, after)) = grapheme.split_once('\u{fe0e}')
+            && !after.contains('\u{200d}')
+            && let Some(base) = before.chars().next_back()
+        {
+            let mut probe = String::from(base);
+            probe.push_str("\u{200d}🙂");
+            if probe.graphemes(true).nth(1).is_none() {
+                return 1;
+            }
+        }
+        let width = match self {
+            Self::Program {
+                ambiguous_wide: true,
+            } => grapheme.width_cjk(),
+            _ => grapheme.width(),
+        };
+        width.clamp(1, 2)
+    }
+
     /// The columns `c` takes: 0 (it joins the cell before), 1 or 2. `c` is never a control: those are executed.
     #[inline]
     pub fn width(self, c: char) -> usize {
@@ -198,5 +231,14 @@ mod tests {
         assert_eq!(w("ｱ"), 1); // halfwidth kana
         assert_eq!(w("Ａ"), 2); // fullwidth A
         assert_eq!(w("한"), 2);
+    }
+
+    #[test]
+    fn vs15_narrows_pictographs_in_either_width_profile() {
+        for widths in [NARROW, WIDE, Widths::Conhost] {
+            assert_eq!(widths.cluster_width("⌚︎"), 1);
+            assert_eq!(widths.cluster_width("🈚︎"), 1);
+            assert_eq!(widths.cluster_width("修︎"), 2);
+        }
     }
 }

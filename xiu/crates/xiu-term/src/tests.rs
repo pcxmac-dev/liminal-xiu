@@ -657,7 +657,7 @@ fn decrqm_for_every_mode() {
         (1049, 2),
         (2004, 2),
         (2026, 2),
-        (2027, 0),
+        (2027, 2),
         (2031, 0),
         (9001, 4),
         (31337, 0),
@@ -681,6 +681,120 @@ fn decrqm_for_every_mode() {
         replies(&mut t, "\x1b[4h\x1b[4$p\x1b[20$p\x1b[2$p"),
         "\x1b[4;1$y\x1b[20;2$y\x1b[2;0$y"
     );
+}
+
+#[test]
+fn grapheme_mode_replies_follow_pty_and_fixed_layout_policy() {
+    const QUERY: &str = "\x1b[?2027$p";
+    for kind in [TabKind::Program, TabKind::ConptyInbox] {
+        let mut t = Term::new(Config {
+            kind,
+            ..Default::default()
+        });
+        for (command, expected) in [
+            ("", 2),
+            ("\x1b[?2027h", 1),
+            ("\x1b[?2027l", 2),
+            ("\x1b[?2027h\x1bc", 2),
+        ] {
+            feed(&mut t, command);
+            assert_eq!(replies(&mut t, QUERY), format!("\x1b[?2027;{expected}$y"));
+            assert_eq!(t.modes().grapheme, expected == 1);
+        }
+    }
+    let mut t = Term::new(Config {
+        grapheme_always_on: true,
+        ..Default::default()
+    });
+    for command in ["", "\x1b[?2027l", "\x1b[?2027h", "\x1bc"] {
+        feed(&mut t, command);
+        assert_eq!(replies(&mut t, QUERY), "\x1b[?2027;3$y");
+        assert!(t.modes().grapheme);
+    }
+}
+
+#[test]
+fn terminal_controls_end_an_open_grapheme() {
+    for control in [
+        "\x1b[1?2m",              // CSI ignored by vte without dispatch
+        "\x07",                   // C0
+        "\x1b7",                  // ESC
+        "\x1b[0m",                // CSI
+        "\x1b]0;title\x07",       // OSC intercepted by the reader
+        "\x1bP$qm\x1b\\",         // DCS
+        "\x1b[?2027l\x1b[?2027h", // width policy changed
+    ] {
+        let mut t = term(8, 1);
+        feed(&mut t, "\x1b[?2027h👩\u{200d}");
+        feed(&mut t, control);
+        feed(&mut t, "💻");
+        let mut text = String::new();
+        t.cell_text(&t.row_cells(0)[0], &mut text);
+        assert_eq!(text, "👩\u{200d}", "{control:?}");
+        assert_eq!(t.row_cells(0)[2].char(), Some('💻'), "{control:?}");
+        assert_eq!(t.cursor().col, 4, "{control:?}");
+    }
+}
+
+#[test]
+fn resizing_ends_an_open_grapheme_only_when_dimensions_change() {
+    for (cols, end) in [(6, 2), (7, 4)] {
+        let mut t = term(6, 1);
+        feed(&mut t, "\x1b[?2027h👩\u{200d}");
+        t.resize(cols, 1);
+        feed(&mut t, "💻");
+        assert_eq!(t.cursor().col, end);
+    }
+}
+
+#[test]
+fn dropped_continuations_still_obey_grapheme_boundaries() {
+    use crate::tables::CLUSTER_MAX;
+    // Overflow repeatedly, then exercise long lookbehind in GB11 and GB9c. The next ASCII
+    // character starts its own cell exactly after the retained prefix.
+    for (base, mark, tail, width) in [
+        ("👩", "\u{301}", "\u{200d}💻", 2),
+        ("क", "\u{93c}", "्क", 1),
+        ("क्", "\u{93c}", "क", 1),
+        ("\u{1100}", "\u{1161}", "\u{11a8}", 2),
+        ("\u{605}", "\u{605}", "🇸🇪", 1),
+    ] {
+        let mut t = term(10, 1);
+        let kept = format!("{base}{}", mark.repeat(CLUSTER_MAX - base.chars().count()));
+        feed(&mut t, &format!("\x1b[?2027h{kept}"));
+        feed(&mut t, &mark.repeat(200));
+        assert!(t.core.grapheme_tail.len() <= 4 * CLUSTER_MAX);
+        for c in tail.chars() {
+            feed(&mut t, &c.to_string());
+        }
+        assert_eq!(t.cursor().col, width);
+        assert_eq!(t.counts().marks_dropped, 200 + tail.chars().count() as u64);
+        feed(&mut t, "x");
+        assert_eq!(line(&t, 0), format!("{kept}x"));
+        assert_eq!(t.row_cells(0)[width].char(), Some('x'));
+    }
+}
+
+#[test]
+fn host_row_updates_commit_the_provisional_placement() {
+    for set_extra in [false, true] {
+        let mut t = term(4, 2);
+        feed(&mut t, "\x1b[?2027habc⌚");
+        let extra = if set_extra {
+            t.set_row_extra(0, RowExtra { data: vec![37] })
+        } else {
+            t.set_never_rewrap(0, true);
+            0
+        };
+        feed(&mut t, "\u{fe0e}");
+        assert_eq!(t.row_cells(1)[0].char(), Some('⌚'));
+        if set_extra {
+            assert_eq!(t.row(0).extras, extra);
+            assert_eq!(t.row_extra(extra).unwrap().data, [37]);
+        } else {
+            assert!(t.row(0).never_rewrap());
+        }
+    }
 }
 
 #[test]

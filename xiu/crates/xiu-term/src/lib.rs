@@ -11,6 +11,7 @@
 pub mod cell;
 mod dispatch;
 mod dump;
+mod grapheme;
 pub mod grid;
 pub mod input;
 pub mod key_event;

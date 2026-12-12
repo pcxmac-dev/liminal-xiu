@@ -3521,6 +3521,7 @@ name = "xiu-term"
 version = "0.23.4"
 dependencies = [
  "memchr",
+ "unicode-segmentation",
  "unicode-width",
  "vt100",
  "vte",

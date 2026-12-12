@@ -13,6 +13,8 @@ repository.workspace = true
 # SGR. MIT taken of its Apache-2.0 OR MIT (D21); it brings arrayvec and memchr, both in the lock already
 vte = { version = "0.15", default-features = false, features = ["std"] }
 memchr = "2.8"
+# UAX #29 for DEC mode 2027; shared with xiu-core, MIT taken (D21).
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
 # tests only, never shipped (D21): a second emulator to compare against (design §16.1; the verify's question 4 (a)).

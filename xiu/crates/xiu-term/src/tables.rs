@@ -294,11 +294,13 @@ impl RowExtras {
 
     /// Lets an index go; 0 and an index already let go do nothing.
     pub fn release(&mut self, idx: u32) {
-        if let Some(i) = idx.checked_sub(1)
-            && self.slots.remove(i).is_some()
-        {
-            self.released += 1;
-        }
+        self.take(idx);
+    }
+
+    pub(crate) fn take(&mut self, idx: u32) -> Option<RowExtra> {
+        let value = self.slots.remove(idx.checked_sub(1)?)?;
+        self.released += 1;
+        Some(value)
     }
 
     /// Two rows joined into one logical line by reflow: `b`'s data goes on after `a`'s, and the result is `a` (or

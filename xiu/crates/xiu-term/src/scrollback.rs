@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cell::{Cell, Color, flags};
 use crate::grid::{NEVER_REWRAP, Row, WRAPPED};
-use crate::tables::{CLUSTER_MAX, Clusters, Extra, Extras, Link, Links, RowExtras};
+use crate::tables::{Clusters, Extra, Extras, Link, Links, RowExtras};
 use crate::width::Widths;
 
 pub const ROWS_MAX: usize = 10_000;
@@ -28,11 +28,24 @@ pub struct StyleRun {
     pub link: Option<Link>,
 }
 
+/// A cell whose boundaries or width differ from the tab's scalar-width rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterSpan {
+    start: u32,
+    bytes: u8,
+    width: u8,
+}
+
 /// A row's style runs: most rows have one, kept without an allocation of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Runs {
     One(StyleRun),
     Many(Vec<StyleRun>),
+    /// Only rows with geometry that scalar widths cannot reproduce need this allocation.
+    WithLayout {
+        runs: Vec<StyleRun>,
+        spans: Vec<ClusterSpan>,
+    },
 }
 
 impl std::ops::Deref for Runs {
@@ -41,7 +54,7 @@ impl std::ops::Deref for Runs {
     fn deref(&self) -> &[StyleRun] {
         match self {
             Runs::One(r) => std::slice::from_ref(r),
-            Runs::Many(b) => b,
+            Runs::Many(b) | Runs::WithLayout { runs: b, .. } => b,
         }
     }
 }
@@ -92,6 +105,9 @@ impl SbRow {
         let runs = match &self.runs {
             Runs::One(_) => 0,
             Runs::Many(b) => b.len() * std::mem::size_of::<StyleRun>(),
+            Runs::WithLayout { runs, spans } => {
+                std::mem::size_of_val(&runs[..]) + std::mem::size_of_val(&spans[..])
+            }
         };
         let links: usize = self
             .runs
@@ -107,8 +123,94 @@ impl SbRow {
     }
 }
 
+/// Walk saved text and cell boundaries together for copy, search and reflow.
+pub(crate) struct RowReader<'a> {
+    text: &'a str,
+    offset: usize,
+    spans: &'a [ClusterSpan],
+    widths: Widths,
+}
+
+impl SbRow {
+    pub(crate) fn reader(&self, widths: Widths) -> RowReader<'_> {
+        let spans = match &self.runs {
+            Runs::WithLayout { spans, .. } => spans.as_slice(),
+            _ => &[],
+        };
+        RowReader {
+            text: &self.text,
+            offset: 0,
+            spans,
+            widths,
+        }
+    }
+}
+
+impl<'a> RowReader<'a> {
+    fn next_cell(&mut self) -> (&'a str, usize) {
+        let Some(c) = self.text.chars().next() else {
+            return ("", 1);
+        };
+        let mut bytes = c.len_utf8();
+        let mut width = self.widths.width(c).max(1);
+        if let Some((span, rest)) = self.spans.split_first()
+            && span.start as usize == self.offset
+        {
+            bytes = usize::from(span.bytes);
+            width = usize::from(span.width);
+            self.spans = rest;
+        } else if self.widths.joins_zero_width() {
+            // A saved cell may start with a combining mark printed after a cursor movement.
+            let limit = self.spans.first().map_or(self.text.len(), |s| {
+                (s.start as usize).saturating_sub(self.offset)
+            });
+            for mark in self.text[bytes..].chars() {
+                if bytes >= limit || self.widths.width(mark) != 0 {
+                    break;
+                }
+                bytes += mark.len_utf8();
+            }
+        }
+        // SbRow::text is public. Replacing it can invalidate a saved byte boundary.
+        let (cell, rest) = self
+            .text
+            .split_at_checked(bytes)
+            .unwrap_or_else(|| self.text.split_at(c.len_utf8()));
+        self.text = rest;
+        self.offset += cell.len();
+        (cell, width)
+    }
+
+    pub(crate) fn run(&mut self, run: &StyleRun) -> impl Iterator<Item = (&'a str, usize)> {
+        let mut left = usize::from(run.cells);
+        std::iter::from_fn(move || {
+            if left == 0 {
+                return None;
+            }
+            let (s, w) = self.next_cell();
+            let width = if run.flags & flags::LEADING != 0 {
+                1
+            } else {
+                w
+            };
+            left = left.saturating_sub(width);
+            Some((s, width))
+        })
+    }
+}
+
+impl Runs {
+    /// Release the sparse layout before recycling a compact row's text and style buffers.
+    fn discard_layout(&mut self) {
+        if let Runs::WithLayout { runs, .. } = self {
+            *self = Runs::Many(std::mem::take(runs));
+        }
+    }
+}
+
 /// The tables a row's cells point into.
 pub struct Tables<'a> {
+    pub widths: Widths,
     pub clusters: &'a mut Clusters,
     pub extras: &'a mut Extras,
     pub links: &'a mut Links,
@@ -162,6 +264,7 @@ fn compact_within_into(
     out: &mut SbRow,
     spare_runs: &mut Vec<StyleRun>,
 ) {
+    out.runs.discard_layout();
     let len = kept_len_within(row, n);
     let cells = &row.cells[..len];
     let row_flags = row.flags & (WRAPPED | NEVER_REWRAP | crate::grid::XIU_WROTE);
@@ -182,9 +285,7 @@ fn compact_within_into(
                     *v = Vec::new();
                 }
             }
-            Runs::One(_) => {
-                out.runs = Runs::Many(Vec::new());
-            }
+            Runs::One(_) | Runs::WithLayout { .. } => out.runs = Runs::Many(Vec::new()),
         }
         return;
     };
@@ -248,7 +349,7 @@ fn compact_within_into(
         };
         match &mut out.runs {
             Runs::One(existing) => *existing = run,
-            Runs::Many(v) => {
+            Runs::Many(v) | Runs::WithLayout { runs: v, .. } => {
                 let old = std::mem::take(v);
                 stash_runs(old, spare_runs);
                 out.runs = Runs::One(run);
@@ -276,8 +377,34 @@ fn compact_within_into(
     let mut prev_bg = Color::DEFAULT;
     let mut prev_style = 0u16;
     let mut prev_extra = 0u16;
+    let mut spans = Vec::new();
     for (i, cell) in cells.iter().enumerate() {
         let style = cell.flags & (flags::STYLE | flags::LEADING);
+        let start = out.text.len();
+        let width = 1 + usize::from(cell.is_wide());
+        let save = if cell.is_spacer() {
+            false
+        } else if cell.is_cluster() {
+            let chars = t.clusters.get(cell.ch & !crate::cell::CLUSTER_BIT);
+            out.text.extend(chars);
+            chars.split_first().is_some_and(|(base, tail)| {
+                !t.widths.joins_zero_width()
+                    || t.widths.width(*base) != width
+                    || tail.iter().any(|&c| t.widths.width(c) != 0)
+            })
+        } else {
+            let c = cell.char().unwrap_or(' ');
+            out.text.push(c);
+            // A zero-width scalar can start its own cell after a control in 2027.
+            !c.is_ascii() && t.widths.width(c) != width
+        };
+        if save {
+            spans.push(ClusterSpan {
+                start: start as u32,
+                bytes: (out.text.len() - start) as u8, // at most CLUSTER_MAX UTF-8 scalars
+                width: width as u8,
+            });
+        }
         let same = i > 0
             && cell.fg == prev_fg
             && cell.bg == prev_bg
@@ -306,19 +433,10 @@ fn compact_within_into(
             prev_style = style;
             prev_extra = cell.extra;
         }
-        if cell.is_spacer() {
-            continue;
-        }
-        if cell.ch < 0x80 {
-            out.text.push(cell.ch as u8 as char);
-        } else if cell.is_cluster() {
-            out.text
-                .extend(t.clusters.get(cell.ch & !crate::cell::CLUSTER_BIT));
-        } else {
-            out.text.push(char::from_u32(cell.ch).unwrap_or(' '));
-        }
     }
-    if runs.len() == 1 {
+    if !spans.is_empty() {
+        out.runs = Runs::WithLayout { runs, spans };
+    } else if runs.len() == 1 {
         let only = runs.pop().unwrap();
         stash_runs(runs, spare_runs);
         out.runs = Runs::One(only);
@@ -337,91 +455,37 @@ pub fn compact_within(row: &Row, n: usize, t: &Tables) -> SbRow {
 
 /// The cells of a compact row again, as many as it holds (a logical line's piece; the caller pads or splits).
 pub fn expand(sb: &SbRow, widths: Widths, t: &mut Tables, out: &mut Vec<Cell>) {
-    let mut runs = sb.runs.iter();
-    let mut run = runs.next();
-    let mut left = run.map_or(0, |r| r.cells);
-    let mut extra = 0u16;
-    let mut have_extra = false;
-    let mut chars = sb.text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let Some(r) = run else { break };
-        if !have_extra {
-            let link = r.link.clone().and_then(|l| t.links.intern(l)).unwrap_or(0);
-            extra = t.extras.intern(Extra { ul: r.ul, link }).unwrap_or(0);
-            have_extra = true;
-        }
-        let mut ch = c as u32;
-        if widths.joins_zero_width() {
-            let mut marks: Vec<char> = Vec::new();
-            while let Some(&m) = chars.peek() {
-                if widths.width(m) != 0 {
-                    break;
-                }
-                chars.next();
-                if marks.len() + 1 < CLUSTER_MAX {
-                    marks.push(m);
-                }
+    let mut reader = sb.reader(widths);
+    for r in sb.runs.iter() {
+        let link = r.link.clone().and_then(|l| t.links.intern(l)).unwrap_or(0);
+        let extra = t.extras.intern(Extra { ul: r.ul, link }).unwrap_or(0);
+        let style = r.flags;
+        for (s, w) in reader.run(r) {
+            let first = s.chars().next().unwrap_or(' ');
+            let mut ch = first as u32;
+            if s.len() > first.len_utf8()
+                && let Some(i) = t
+                    .clusters
+                    .add(s.chars().take(crate::tables::CLUSTER_MAX).collect())
+            {
+                ch = crate::cell::CLUSTER_BIT | i;
             }
-            if !marks.is_empty() {
-                let mut all = Vec::with_capacity(marks.len() + 1);
-                all.push(c);
-                all.extend(marks);
-                if let Some(i) = t.clusters.add(all.into_boxed_slice()) {
-                    ch = crate::cell::CLUSTER_BIT | i;
-                }
-            }
-        }
-        let w = if r.flags & flags::LEADING != 0 {
-            1
-        } else {
-            widths.width(c).max(1)
-        };
-        let wide = if w == 2 { flags::WIDE } else { 0 };
-        out.push(Cell {
-            ch,
-            fg: r.fg,
-            bg: r.bg,
-            flags: r.flags | wide,
-            extra,
-        });
-        let mut used = 1;
-        if w == 2 {
-            out.push(Cell {
-                ch: ' ' as u32,
+            let cell = Cell {
+                ch,
                 fg: r.fg,
                 bg: r.bg,
-                flags: r.flags | flags::SPACER,
+                flags: style | if w == 2 { flags::WIDE } else { 0 },
                 extra,
-            });
-            used = 2;
-        }
-        for _ in 0..used {
-            left = left.saturating_sub(1);
-            if left == 0 {
-                run = runs.next();
-                left = run.map_or(0, |r| r.cells);
-                have_extra = false;
+            };
+            out.push(cell);
+            if w == 2 {
+                out.push(Cell {
+                    ch: ' ' as u32,
+                    flags: style | flags::SPACER,
+                    ..cell
+                });
             }
         }
-    }
-    // a run of blanks with a colour holds no text past the last character: its cells are blanks
-    while let Some(r) = run {
-        if !have_extra {
-            let link = r.link.clone().and_then(|l| t.links.intern(l)).unwrap_or(0);
-            extra = t.extras.intern(Extra { ul: r.ul, link }).unwrap_or(0);
-        }
-        for _ in 0..left {
-            out.push(Cell {
-                ch: ' ' as u32,
-                fg: r.fg,
-                bg: r.bg,
-                flags: r.flags,
-                extra,
-            });
-        }
-        run = runs.next();
-        left = run.map_or(0, |r| r.cells);
-        have_extra = false;
     }
 }
 
@@ -501,6 +565,15 @@ impl Budget {
     }
 }
 
+/// Local cap evictions caused by a wide prefix wrapping at the bottom margin. A later
+/// presentation selector can narrow it back onto the original row. Only displaced rows
+/// are held, and dropping this record commits the scroll.
+#[derive(Debug)]
+pub(crate) struct ScrollUndo {
+    displaced: Vec<(SbRow, Option<crate::tables::RowExtra>)>,
+    first_remaining: u64,
+}
+
 /// A tab's scrollback.
 #[derive(Debug)]
 pub struct Scrollback {
@@ -577,10 +650,11 @@ impl Scrollback {
     }
 
     fn save_spare(&mut self, mut r: SbRow) {
+        r.runs.discard_layout();
         // Release any Link Arcs before parking the row shell in `spare`.
         match &mut r.runs {
             Runs::One(run) => run.link = None,
-            Runs::Many(v) => {
+            Runs::Many(v) | Runs::WithLayout { runs: v, .. } => {
                 if v.capacity() > RECYCLE_RUNS_CAP_MAX {
                     *v = Vec::new();
                 } else {
@@ -645,6 +719,56 @@ impl Scrollback {
             gone += 1;
         }
         gone + self.report(extras)
+    }
+
+    pub(crate) fn push_reversible(
+        &mut self,
+        row: SbRow,
+        extras: &mut RowExtras,
+    ) -> (usize, ScrollUndo) {
+        let mut displaced = Vec::new();
+        let incoming = row.bytes();
+        while !self.rows.is_empty()
+            && (self.len() >= self.max_rows || self.bytes.saturating_add(incoming) > self.max_bytes)
+        {
+            let old = self.rows.pop_front().unwrap();
+            self.bytes -= old.bytes();
+            self.evicted += 1;
+            let extra = extras.take(old.extras);
+            displaced.push((old, extra));
+        }
+        let first_remaining = self.evicted;
+        let gone = displaced.len() + self.push(row, extras);
+        (
+            gone,
+            ScrollUndo {
+                displaced,
+                first_remaining,
+            },
+        )
+    }
+
+    /// Take the provisional row back. Its extras, if it survived, move back to the screen.
+    /// Shared-budget evictions may have taken additional history between input chunks.
+    pub(crate) fn rollback(&mut self, undo: ScrollUndo, extras: &mut RowExtras) -> i64 {
+        let before = self.evicted;
+        if self.pop_back().is_none() {
+            // The cap also removed the provisional row. It now belongs to the screen again.
+            self.evicted -= 1;
+        }
+        if self.evicted == undo.first_remaining {
+            for (mut row, extra) in undo.displaced.into_iter().rev() {
+                row.extras = extra.map_or(0, |value| {
+                    extras.released -= 1;
+                    extras.add(value)
+                });
+                self.bytes += row.bytes();
+                self.rows.push_front(row);
+                self.evicted -= 1;
+            }
+        }
+        self.report(extras);
+        self.evicted as i64 - before as i64
     }
 
     /// Compacts a screen row directly into the scrollback, reusing an evicted row's storage when
@@ -819,6 +943,31 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_a_wrap_restores_history_extras_and_budget() {
+        use crate::tables::RowExtra;
+
+        for max_bytes in [row("a").bytes(), usize::MAX] {
+            let budget = Budget::new(1 << 20);
+            let mut sb = Scrollback::new(1, max_bytes, Some(budget.clone()));
+            let mut extras = RowExtras::default();
+            let mut old = row("a");
+            old.extras = extras.add(RowExtra { data: vec![17] });
+            let initial_bytes = old.bytes();
+            sb.push(old, &mut extras);
+
+            let (gone, undo) = sb.push_reversible(row("longer"), &mut extras);
+            assert_eq!(sb.rollback(undo, &mut extras), -(gone as i64));
+            let restored = sb.get(0).unwrap();
+            assert_eq!(restored.text, "a");
+            assert_eq!(extras.get(restored.extras).unwrap().data, [17]);
+            assert_eq!(extras.released, 0);
+            assert_eq!(sb.first_abs(), 0);
+            assert_eq!(sb.bytes(), initial_bytes);
+            assert_eq!(budget.total(), initial_bytes);
+        }
+    }
+
+    #[test]
     fn bytes_cap_lets_the_oldest_go() {
         let mut ex = RowExtras::default();
         let one = row("x").bytes();
@@ -866,6 +1015,7 @@ mod tests {
         let mut links = Links::default();
         let mut row_extras = RowExtras::default();
         let t = Tables {
+            widths: Widths::default(),
             clusters: &mut clusters,
             extras: &mut extras,
             links: &mut links,

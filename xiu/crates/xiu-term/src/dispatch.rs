@@ -69,6 +69,7 @@ impl Perform for Core {
 
     #[inline]
     fn execute(&mut self, byte: u8) {
+        self.end_grapheme();
         match byte {
             0x07 => self.event(Event::Bell),
             0x08 => {
@@ -96,6 +97,7 @@ impl Perform for Core {
     }
 
     fn hook(&mut self, params: &Params, inter: &[u8], ignore: bool, action: char) {
+        self.end_grapheme();
         self.dcs = Some(match (inter, action, ignore) {
             ([b'$'], 'q', false) => Dcs::Rqss(Vec::new()),
             ([b'+'], 'q', false) => Dcs::Getcap(Vec::new()),
@@ -137,6 +139,7 @@ impl Perform for Core {
     }
 
     fn csi_dispatch(&mut self, params: &Params, inter: &[u8], ignore: bool, action: char) {
+        self.end_grapheme();
         if ignore {
             self.unsupported(shape(b'[', inter, action, params.len()));
             return;
@@ -278,6 +281,7 @@ impl Perform for Core {
     }
 
     fn esc_dispatch(&mut self, inter: &[u8], ignore: bool, byte: u8) {
+        self.end_grapheme();
         if ignore {
             self.unsupported(shape(0x1B, inter, byte as char, 0));
             return;
@@ -424,6 +428,12 @@ impl Core {
             }
             2004 => md.bracketed_paste = on,
             2026 => md.sync = on,
+            2027 => {
+                if !self.cfg.grapheme_always_on && md.grapheme != on {
+                    md.grapheme = on;
+                    self.last_cluster = None;
+                }
+            }
             // the Alt key: never the eighth bit, always ESC first; win32-input-mode (0.23.7), DECLRMM and the other
             // mouse encodings not offered: recognised, nothing to do
             1034 | 1036 | 1039 | 9001 | 69 | 1005 | 1015 => {}
@@ -472,6 +482,8 @@ impl Core {
             1007 => md.alt_scroll,
             2004 => md.bracketed_paste,
             2026 => md.sync,
+            2027 if self.cfg.grapheme_always_on => return 3,
+            2027 => md.grapheme,
             3 | 4 | 69 | 1005 | 1015 | 1034 | 9001 => return 4,
             8 | 1036 | 1039 => return 3,
             _ => return 0,
@@ -722,6 +734,10 @@ fn unhex(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl OscSink for Core {
+    fn escape(&mut self) {
+        self.end_grapheme();
+    }
+
     #[inline]
     fn print_ascii(&mut self, bytes: &[u8]) -> bool {
         self.print_ascii_span(bytes);

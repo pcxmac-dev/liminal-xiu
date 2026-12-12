@@ -40,6 +40,7 @@ impl Core {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        self.end_grapheme();
         self.selection = None;
         // the primary screen's cursor: while the alternate screen is shown, the one it had when the screens switched
         // (47 and 1047 save nothing, so not DECSC's; review m3)
@@ -137,6 +138,7 @@ impl Core {
             for r in all.drain(..up) {
                 let sb = {
                     let t = Tables {
+                        widths: self.widths,
                         clusters: &mut self.clusters,
                         extras: &mut self.extras,
                         links: &mut self.links,
@@ -160,6 +162,7 @@ impl Core {
                     let mut cells = Vec::with_capacity(cols);
                     {
                         let mut t = Tables {
+                            widths: self.widths,
                             clusters: &mut self.clusters,
                             extras: &mut self.extras,
                             links: &mut self.links,
@@ -225,6 +228,7 @@ impl Core {
             .max(crow);
         {
             let mut t = Tables {
+                widths: self.widths,
                 clusters: &mut self.clusters,
                 extras: &mut self.extras,
                 links: &mut self.links,
@@ -438,6 +442,7 @@ impl Core {
         for r in out {
             let sb = {
                 let t = Tables {
+                    widths: self.widths,
                     clusters: &mut self.clusters,
                     extras: &mut self.extras,
                     links: &mut self.links,

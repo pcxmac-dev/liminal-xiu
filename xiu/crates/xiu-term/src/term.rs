@@ -115,6 +115,9 @@ pub struct Config {
     pub kind: TabKind,
     /// The profile's CJK setting (D8): ambiguous characters, and plane 16, two columns. Not on inbox ConPTY tabs.
     pub ambiguous_wide: bool,
+    /// Keep DEC mode 2027 permanently set for a producer that lays out grapheme clusters (Xiu's line shell).
+    /// A pty starts with the mode reset and can change it with DECSET/DECRST.
+    pub grapheme_always_on: bool,
     pub scrollback_rows: usize,
     pub scrollback_bytes: usize,
     /// The total over all tabs (question 5), shared.
@@ -136,6 +139,7 @@ impl Default for Config {
             rows: 24,
             kind: TabKind::Program,
             ambiguous_wide: false,
+            grapheme_always_on: false,
             scrollback_rows: ROWS_MAX,
             scrollback_bytes: BYTES_MAX,
             budget: None,
@@ -211,6 +215,8 @@ pub struct Modes {
     pub alt_scroll: bool,
     pub bracketed_paste: bool,
     pub sync: bool,
+    /// DEC mode 2027: print extended grapheme clusters as single cells.
+    pub grapheme: bool,
     pub insert: bool,
     pub newline: bool,
 }
@@ -233,6 +239,7 @@ impl Default for Modes {
             alt_scroll: true,
             bracketed_paste: false,
             sync: false,
+            grapheme: false,
             insert: false,
             newline: false,
         }
@@ -416,6 +423,13 @@ pub struct Core {
     pub(crate) screen_damage: u32,
     pub(crate) now: u64,
     pub(crate) last_char: Option<char>,
+    /// Start column of the grapheme that the next scalar may extend on the cursor's row.
+    pub(crate) grapheme_col: Option<usize>,
+    pub(crate) grapheme_backup: Option<Box<crate::screen::GraphemeBackup>>,
+    /// Segmentation context after the cell reached its storage cap. Empty in ordinary printing.
+    pub(crate) grapheme_tail: String,
+    /// REP's last grapheme (scalar or cluster-table key, and its width), independent of cursor movement.
+    pub(crate) last_cluster: Option<(u32, usize)>,
     pub(crate) dcs: Option<Dcs>,
     pub(crate) selection: Option<Selection>,
     pub(crate) folder: Option<String>,
@@ -468,7 +482,10 @@ impl Core {
             saved: [Saved::default(); 2],
             top: 0,
             bottom: rows - 1,
-            modes: Modes::default(),
+            modes: Modes {
+                grapheme: cfg.grapheme_always_on,
+                ..Modes::default()
+            },
             tabs: default_tabs(cols),
             title: String::new(),
             title_stack: Vec::new(),
@@ -497,6 +514,10 @@ impl Core {
             screen_damage: 1,
             now: 0,
             last_char: None,
+            grapheme_col: None,
+            grapheme_backup: None,
+            grapheme_tail: String::new(),
+            last_cluster: None,
             dcs: None,
             selection: None,
             folder: None,
@@ -771,6 +792,7 @@ impl Term {
 
     /// Sets a row's extras (objects' design §15, 1.3), letting the old ones go; answers the index.
     pub fn set_row_extra(&mut self, row: usize, e: crate::tables::RowExtra) -> u32 {
+        self.core.end_grapheme();
         let idx = self.core.row_extras.add(e);
         let c = &mut self.core;
         let old = std::mem::replace(&mut c.grid_mut().row_mut(row).extras, idx);
@@ -788,6 +810,7 @@ impl Term {
 
     /// Marks a screen row "never rewrap" (objects' design §15, 1.4).
     pub fn set_never_rewrap(&mut self, row: usize, on: bool) {
+        self.core.end_grapheme();
         let g = self.core.damage;
         let r = self.core.grid_mut().row_mut(row);
         r.set_flag(crate::grid::NEVER_REWRAP, on);
