@@ -886,10 +886,8 @@ mod tests {
             assert_eq!(sb.push_compact(&r, text.len(), &t, &mut row_extras), 0);
         }
         assert_eq!(sb.len(), cap);
-        let ptrs: std::collections::HashSet<usize> = sb
-            .iter()
-            .map(|r| r.text.as_ptr() as usize)
-            .collect();
+        let ptrs: std::collections::HashSet<usize> =
+            sb.iter().map(|r| r.text.as_ptr() as usize).collect();
         let allocs_before = sb.push_allocs;
         // Push N more lines of <= 60 bytes: every slot reuses its evicted buffer (zero allocations).
         let n = 200;
@@ -900,7 +898,8 @@ mod tests {
             assert_eq!(sb.push_compact(&r, text.len(), &t, &mut row_extras), 1);
         }
         assert_eq!(
-            sb.push_allocs, allocs_before,
+            sb.push_allocs,
+            allocs_before,
             "scrollback at capacity allocated {} times across {n} pushes",
             sb.push_allocs - allocs_before
         );

@@ -106,13 +106,12 @@ impl Core {
 
     #[inline(never)]
     fn print_char_slow(&mut self, c: char) {
-        let c = if self.cur.g[self.cur.gl & 1] == Charset::Graphics
-            && ('\x5f'..='\x7e').contains(&c)
-        {
-            GRAPHICS[c as usize - 0x5f]
-        } else {
-            c
-        };
+        let c =
+            if self.cur.g[self.cur.gl & 1] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
+                GRAPHICS[c as usize - 0x5f]
+            } else {
+                c
+            };
         let w = self.widths.width(c);
         if w == 0 {
             self.print_zero_width(c);

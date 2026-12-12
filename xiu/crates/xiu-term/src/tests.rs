@@ -1539,7 +1539,11 @@ fn assert_terms_equal_cell_by_cell(a: &Term, b: &Term, check_time: bool, ctx: &s
     }
     let (sba, sbb) = (a.scrollback(), b.scrollback());
     assert_eq!(sba.len(), sbb.len(), "{ctx}: scrollback len");
-    assert_eq!(sba.first_abs(), sbb.first_abs(), "{ctx}: scrollback first_abs");
+    assert_eq!(
+        sba.first_abs(),
+        sbb.first_abs(),
+        "{ctx}: scrollback first_abs"
+    );
     assert_eq!(sba.bytes(), sbb.bytes(), "{ctx}: scrollback bytes");
     for i in 0..sba.len() {
         let (ra, rb) = (sba.get(i).unwrap(), sbb.get(i).unwrap());
