@@ -113,6 +113,65 @@ fn the_grid_clamps_cells_and_passes_the_text_areas_pixels() {
 }
 
 #[test]
+fn scene_line_height_reflows_before_the_pty_resize_and_pose_never_resizes_it() {
+    use xiu_core::scene::{Camera, Chord, Input, Scene};
+
+    // Match the scene-line-height readback. The text area stays 160 × 84 px.
+    let surface = (172, 125);
+    let layout = |height| {
+        grid_size(
+            surface,
+            CellSize { width: 10, height },
+            xiu_core::grid::margins(1.),
+        )
+    };
+    let mut h = Harness::new(Kind::Linux);
+    h.tab.resize(0, layout(14));
+    h.tab.poll_io(50, false);
+    assert_eq!(
+        recv(&h.sizes),
+        Size {
+            cols: 16,
+            rows: 6,
+            px_width: 160,
+            px_height: 84
+        }
+    );
+    feed(&mut h, b"a\r\nb\r\nc\r\nd\r\ne\r\nf");
+    h.tab.resize(60, layout(21));
+    let generation = h.tab.state.with(|s| {
+        assert_eq!((s.term.cols(), s.term.rows()), (16, 4));
+        assert_eq!(s.term.scrollback().len(), 2);
+        assert_eq!(s.term.row_cells(0)[0].char(), Some('c'));
+        assert_eq!(s.term.row_cells(3)[0].char(), Some('f'));
+        s.term.generation()
+    });
+    h.tab.poll_io(109, false);
+    assert!(h.sizes.try_recv().is_err());
+    h.tab.poll_io(110, false);
+    assert_eq!(
+        recv(&h.sizes),
+        Size {
+            cols: 16,
+            rows: 4,
+            px_width: 160,
+            px_height: 84
+        }
+    );
+
+    let mut scene = Scene::default();
+    assert!(scene.input(Input::Wheel(2.), Chord::Ctrl, false));
+    let camera = Camera::new(surface, scene.pose()).unwrap();
+    assert_ne!(xiu_render::scene::raster_size(&camera, 2048), Some(surface));
+    // Even a layout check after a larger raster still uses the original surface.
+    h.tab.resize(120, layout(21));
+    assert_eq!(h.tab.io_deadline(), None);
+    h.tab.poll_io(170, false);
+    assert!(h.sizes.try_recv().is_err());
+    assert_eq!(h.tab.state.with(|s| s.term.generation()), generation);
+}
+
+#[test]
 fn resize_reflows_now_and_only_the_latest_size_reaches_the_writer_after_50_ms() {
     let mut h = Harness::new(Kind::Linux);
     for (now, cols) in [(0, 30), (20, 42), (40, 61)] {

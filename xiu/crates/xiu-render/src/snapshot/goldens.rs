@@ -1,6 +1,8 @@
 //! Each picture goes through the production terminal, console and panel pipeline.
 mod compare;
+mod layout;
 mod questions;
+mod scene;
 mod viewport;
 use super::console_fixture::{TestConsole, term};
 use compare::golden;
@@ -69,9 +71,7 @@ fn builtin_term(cols: usize, rows: usize) -> Term {
     grid
 }
 
-#[test]
-fn console_grid() {
-    let Some(gpu) = headless_device() else { return };
+fn known_grid() -> Term {
     let mut grid = term(16, 4);
     let (mut backgrounds, mut foregrounds) = (String::new(), String::new());
     for colour in 0..16 {
@@ -95,6 +95,13 @@ fn console_grid() {
     }
     advance_at(&mut grid, 3, &format!("{decorations}\x1b[0;9m \x1b[0;53m "));
     grid.advance(b"\x1b[3;10H\x1b[2 q");
+    grid
+}
+
+#[test]
+fn console_grid() {
+    let Some(gpu) = headless_device() else { return };
+    let grid = known_grid();
     let scene = draw(&gpu, &grid, 1.);
     for (is_console, name) in [(true, "console-grid-texture"), (false, "console-grid")] {
         let pic = Picture {
