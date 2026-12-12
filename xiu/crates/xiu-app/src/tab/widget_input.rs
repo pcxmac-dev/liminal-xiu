@@ -85,7 +85,7 @@ impl Surfaces {
                 exclusive: false,
                 ..ctx
             },
-            None,
+            || false,
         );
         let trust = owner == Owner::Tab
             && self

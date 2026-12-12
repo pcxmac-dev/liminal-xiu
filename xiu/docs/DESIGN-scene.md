@@ -6,7 +6,7 @@ One window owns a transient `xiu_core::scene::Scene`. A new window always starts
 
 Ctrl+left-drag turns the panel about its centre. Four physical pixels turn it one degree, with yaw and pitch each limited to 70° in either direction. Each negative line of Ctrl+wheel pushes it back by one eighth of a focal length. Positive lines bring it forward. Fractional lines work. Ctrl+Shift+0 and `xiu scene reset` both discard the pose and any drag. The registry passes only `reset` to `scene::command`. An error leaves the scene alone.
 
-Chrome keeps its own hit targets. A program with mouse reporting keeps Ctrl+drag and Ctrl+wheel. Pass ownership to `Scene::input` on every pointer event. Cancel a drag on lost Ctrl, focus, capture or a change of owner. A consumed event can leave the pose unchanged at a limit.
+Chrome keeps its own hit targets. A program with mouse reporting keeps Ctrl+drag and Ctrl+wheel. Shift reserves local [selection](DESIGN-tab.md#pointing-and-copy). Resolve ownership before starting a turn and cancel it on lost Ctrl, focus, capture or a change of owner. A consumed event can leave the pose unchanged at a limit.
 
 ## Drawing and pointing
 

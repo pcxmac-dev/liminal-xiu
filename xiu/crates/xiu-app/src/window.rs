@@ -54,7 +54,6 @@ use xiu_term::keyboard::Activity;
 
 use crate::input::{
     KeyContext, TabKey, Wheel, direction, ime, is_paste, pointer, route_tab_key, shell_key,
-    show_cursor,
 };
 use crate::keyboard::{Keyboard, Route, Stroke};
 use crate::tab::shutdown::{Budget, Sessions, Shutdown};
@@ -67,8 +66,9 @@ use crate::{account, monitors, notice, os};
 #[path = "tab/widget_input.rs"]
 mod widget_input;
 use widget_input::{Owner, WidgetPointer};
+mod copy;
 mod scene_input;
-use scene_input::SceneMotion;
+use scene_input::{PresentedTab, SceneMotion};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
 pub const EXIT_NO_RENDERER: i32 = 2;
@@ -228,11 +228,12 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     shutdown: Option<Shutdown>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
+    clipboard: copy::Clipboard,
     renderer: Option<Renderer>,
     scene: Scene,
     motion: SceneMotion,
     /// Which tab, if any, owns the renderer's last presented grid.
-    presented_tab: Option<u64>,
+    presented_tab: Option<PresentedTab>,
     /// The place to keep, followed as the window moves, resizes, maximises and minimises.
     tracker: Rc<Cell<PlaceTracker>>,
     /// How the window comes on the screen.
@@ -295,6 +296,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             shutdown: None,
             order,
             window: None,
+            clipboard: copy::Clipboard::default(),
             renderer: None,
             scene: Scene::default(),
             motion: SceneMotion::default(),
@@ -560,11 +562,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         else {
             return;
         };
-        let cell = renderer.cell();
-        let (x, y) = cell_origin(cursor.row, cursor.col, cell, renderer.margins());
+        let Some((camera, grid)) = renderer.last_presented() else {
+            return;
+        };
+        let cell = grid.cell;
+        let origin = cell_origin(cursor.row, cursor.col, cell, grid.margins);
+        let size = (cell.width * cursor.width as u32, cell.height);
+        let Some(((x, y), (right, bottom))) = camera.project_area(origin, size) else {
+            return;
+        };
         window.set_ime_cursor_area(
-            PhysicalPosition::new(x, y),
-            PhysicalSize::new(cell.width * cursor.width as u32, cell.height),
+            PhysicalPosition::new(x.floor(), y.floor()),
+            PhysicalSize::new(right.ceil() - x.floor(), bottom.ceil() - y.floor()),
         );
     }
 
@@ -753,7 +762,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let Some(window) = self.window.clone() else {
             return;
         };
-        show_cursor(&window, outcome);
+        self.update_pointer_icon();
         if outcome.redraw {
             self.misses.rearm();
             window.request_redraw();
@@ -910,15 +919,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             now,
             renderer,
             |renderer, term, look, extras| {
-                let cursor = term.cursor();
-                let area = xiu_core::shell::Cursor {
-                    row: cursor.row,
-                    col: cursor.col,
-                    width: 1,
-                };
-                (renderer.prepare_term(term, look, extras), area)
+                let view = PresentedTab::new(look.identity, term, extras);
+                (
+                    renderer.prepare_term(term, look, extras),
+                    view.cursor(term),
+                    view,
+                )
             },
-            |renderer, (prepared, cursor), surfaces| {
+            |renderer, (prepared, cursor, view), surfaces| {
                 let outcome = surfaces.draw_chrome(
                     renderer,
                     &mut self.widget_pointer,
@@ -927,10 +935,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         renderer.present_prepared(prepared, animation, chrome, widgets)
                     },
                 );
-                (cursor, outcome)
+                (cursor, outcome, view)
             },
         );
-        let outcome = match frame {
+        let (outcome, cursor, tab_view) = match frame {
             FrameInput::Root => {
                 let Some(shell) = &self.shell else { return };
                 let view = self.keyboard.view(shell, now);
@@ -942,19 +950,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         renderer.render_with_widgets(&view, animation, chrome, widgets)
                     },
                 );
-                self.place_ime(view.cursor);
-                outcome
+                (outcome, view.cursor, None)
             }
-            FrameInput::Tab((cursor, outcome)) => {
-                self.place_ime(Some(cursor));
-                outcome
-            }
+            FrameInput::Tab((cursor, outcome, view)) => (outcome, cursor, Some(view)),
             FrameInput::Hold => return,
         };
+        if outcome == FrameOutcome::Presented {
+            self.place_ime(cursor);
+        }
         if self.refresh.after_frame() {
             self.ask_refresh();
         }
-        self.scene_frame_done(outcome);
+        self.scene_frame_done(outcome, tab_view);
         let Some(window) = &self.window else { return };
         match self.misses.after(outcome) {
             Next::Nothing => {
@@ -1182,13 +1189,18 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             alternate,
             platform: crate::input::Platform::native(),
         };
-        let route = self
-            .surfaces
-            .widget_route(stroke, ctx)
-            .unwrap_or_else(|| route_tab_key(stroke, ctx, None));
+        let route = self.surfaces.widget_route(stroke, ctx).unwrap_or_else(|| {
+            route_tab_key(stroke, ctx, || {
+                self.surfaces
+                    .tab
+                    .as_ref()
+                    .is_some_and(|tab| tab.state.with(|s| s.term.selection().is_some()))
+            })
+        });
         if stroke.pressed
             && !stroke.repeat
-            && (widget.is_some() || matches!(route, TabKey::Paste | TabKey::ResetScene))
+            && (widget.is_some()
+                || matches!(route, TabKey::Copy | TabKey::Paste | TabKey::ResetScene))
         {
             let repeat_in = if route == TabKey::Widget {
                 widget
@@ -1304,7 +1316,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.ask_close(event_loop, target);
             }
             TabKey::Paste => {
-                if let Some(text) = clipboard_text() {
+                if let Some(text) = self.clipboard.text() {
                     self.paste_in_tab(now, &text);
                     self.after(event_loop, Effect::Redraw);
                 }
@@ -1320,7 +1332,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 }
                 self.after(event_loop, Effect::Redraw);
             }
-            TabKey::Copy | TabKey::Consumed => {}
+            TabKey::Copy => self.copy_selection(),
+            TabKey::Consumed => {}
             TabKey::Scroll(motion) => {
                 if let Some(tab) = &mut self.surfaces.tab {
                     tab.scroll(motion);
@@ -1349,7 +1362,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                         if matches!(route, Route::Paste)
                             || is_paste(&event.logical_key, event.physical_key, self.modifiers) =>
                     {
-                        clipboard_text()
+                        self.clipboard
+                            .text()
                             .map_or(Effect::None, |text| self.keyboard.paste(shell, &text, now))
                     }
                     _ => shell_key(&event.logical_key, event.text.as_deref(), self.modifiers)
@@ -1492,10 +1506,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 // the border follows the edges; maximised, there is none
                 if let Some(window) = self.window.clone() {
                     let now = window.inner_size();
-                    let mut outcome = self.pointer.set_size((now.width, now.height));
-                    let restore = self.pointer.set_restore(os::is_maximised(&window));
-                    outcome.cursor = restore.cursor.or(outcome.cursor);
-                    show_cursor(&window, outcome);
+                    self.pointer.set_size((now.width, now.height));
+                    self.pointer.set_restore(os::is_maximised(&window));
+                    self.update_pointer_icon();
                 }
                 self.observe();
                 self.tell_refresh();
@@ -1526,9 +1539,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     renderer.set_scale(scale_factor);
                 }
                 self.resize_tab(self.size());
-                let outcome = self.pointer.set_scale(scale_factor);
+                self.pointer.set_scale(scale_factor);
+                self.update_pointer_icon();
                 if let Some(window) = &self.window {
-                    show_cursor(window, outcome);
                     window.request_redraw();
                 }
             }
@@ -1596,15 +1609,15 @@ impl ApplicationHandler<UserEvent> for Xiu {
                         w.request_redraw();
                     }
                 }
+                let outcome = pointer(&mut self.pointer, &event, now);
                 self.scene_pointer(
                     &event,
                     self.renderer.as_ref().and_then(Renderer::last_presented),
                     now as u64,
                 );
-                let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
-                    return;
-                };
-                self.act(event_loop, outcome);
+                if let Some(outcome) = outcome {
+                    self.act(event_loop, outcome);
+                }
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {
@@ -1629,7 +1642,15 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
-                let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
+                let Some((camera, grid)) =
+                    self.renderer.as_ref().and_then(Renderer::last_presented)
+                else {
+                    return;
+                };
+                if self.hit(Some((camera, grid))).is_none() {
+                    return;
+                }
+                let row = grid.cell.height;
                 if self.scene_wheel(delta, row, false, self.started.elapsed().as_millis() as u64) {
                     return;
                 }
@@ -1640,18 +1661,6 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-/// The clipboard's text, for a paste; none when it holds no text or cannot be read (said in the
-/// log).
-fn clipboard_text() -> Option<String> {
-    match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-        Ok(text) => Some(text),
-        Err(_) => {
-            log::info!("term.cap: nothing pasted");
-            None
         }
     }
 }

@@ -18,7 +18,17 @@ Shift+PageUp and Shift+PageDown move by a page with one row of overlap. Ctrl+Shi
 
 The renderer expands up to 32 history rows at a time with private cluster, decoration and link tables. A grid reflow or restart changes the history generation even if the dimensions return to the same values before a frame. The renderer clears its tables when it rebuilds the cache. Live rows follow the history rows. A small mark at the bottom signals output that arrived while scrolled back. A thin scrollbar at the right shows the view’s position and its size relative to the retained history.
 
-Mouse-reporting programs own Ctrl+drag and Ctrl+wheel. The terminal encoder uses the pointer cell on the last presented panel and drops misses. Otherwise the [scene](DESIGN-scene.md) owns these Ctrl gestures. Without reporting, an alternate screen with alternate-scroll enabled receives vertical arrow keys, and a primary screen scrolls vertically by three rows per notch. A composition is underlined from the cursor and clipped at the right edge. Commit, disable, blur, a surface switch or session end clears it. An unfocused cursor has a hollow outline.
+A composition is underlined from the cursor and clipped at the right edge. Commit, disable, blur, a surface switch or session end clears it. An unfocused cursor has a hollow outline. The IME candidate area bounds the four projected corners of the visible cursor, including both columns of a wide cell.
+
+## Pointing and copy
+
+Chrome and keyboard settings take their input first. The [scene](DESIGN-scene.md) ray uses the camera and grid of the last successful presentation. A miss never snaps to the closest cell. The tab freezes its absolute first line, history generation and active screen with the prepared frame. Reflow and screen switches invalidate old selection hits. A pointer over text is an I-beam. An OSC 8 link has a hand, including over its wide-cell continuation in history. Hover performs no external action.
+
+Drag with the left button to select characters. A double click selects a word and a triple click selects the logical line across wraps. Alt selects a rectangle, Shift+click extends a selection and a plain click clears it. The row's own cluster boundaries apply to both copy and highlighting. A rectangle includes an intersected wide cell in full on each row. Only rows with changed selection spans need extra paint. Their translucent accent goes over the ink and under the cursor and preedit.
+
+Ctrl+Shift+C and Ctrl+Insert copy plain text. On Windows Ctrl+C copies with a selection and interrupts the program otherwise. The window takes a text snapshot under the tab lock, releases the lock and writes through its retained clipboard. An empty or invalidated selection leaves the clipboard alone.
+
+X10 reports button presses. Mode 1000 adds release and wheel reports, 1002 adds held-button motion and 1003 includes motion without a button. The encoder adds the protocol offset once. SGR 1006 uses cells. The 1016 encoding path uses original text-area pixels before any raster zoom. Programs with mouse reporting own Ctrl+drag and Ctrl+wheel. Otherwise the scene owns these Ctrl gestures. Shift lets the user select and scroll history while a program has the mouse. With reporting off, an alternate screen with alternate-scroll enabled receives vertical arrow keys, and a primary screen scrolls vertically by three rows per notch.
 
 ## Input and notices
 

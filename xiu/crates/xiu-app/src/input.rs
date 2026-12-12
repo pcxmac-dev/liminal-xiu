@@ -4,7 +4,7 @@
 
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{CursorIcon, ResizeDirection, Window};
+use winit::window::{CursorIcon, ResizeDirection};
 use xiu_core::controls::{Cursor, Edge, Outcome, Pointer};
 #[cfg(any(test, target_arch = "wasm32"))]
 use xiu_core::overlay;
@@ -145,6 +145,19 @@ pub fn pointer(p: &mut Pointer, event: &WindowEvent, now: f64) -> Option<Outcome
     Some(outcome)
 }
 
+/// Map only buttons the terminal protocol can distinguish. Releases are
+/// matched to a reported press by the window, after chrome has routed them.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn terminal_button(button: MouseButton) -> Option<xiu_term::input::MouseButton> {
+    use xiu_term::input::MouseButton as Button;
+    Some(match button {
+        MouseButton::Left => Button::Left,
+        MouseButton::Middle => Button::Middle,
+        MouseButton::Right => Button::Right,
+        _ => return None,
+    })
+}
+
 /// winit's cursor for the pointer's look: the hand over a symbol that acts, the OS's sizing arrows
 /// on the border, the arrow elsewhere (a symbol that cannot act too).
 pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
@@ -158,9 +171,9 @@ pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
     }
 }
 
-/// The pointer's look, set when it changed (natively winit's cursor; in a browser winit sets the
-/// canvas's CSS cursor).
-pub fn show_cursor(window: &Window, outcome: Outcome) {
+/// In a browser winit sets the canvas's CSS cursor.
+#[cfg(target_arch = "wasm32")]
+pub fn show_cursor(window: &winit::window::Window, outcome: Outcome) {
     if let Some(cursor) = outcome.cursor {
         window.set_cursor(cursor_icon(cursor));
     }

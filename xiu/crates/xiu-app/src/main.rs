@@ -286,11 +286,11 @@ let b = \"//\"; "
             "Action::Drag => { if let Err(e) = window.drag_window() {",
             "Action::Resize(edge) => { if let Err(e) = window.drag_resize_window(direction(edge)) {",
             "let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));",
-            "let restore = self.pointer.set_restore(os::is_maximised(&window));",
+            "self.pointer.set_restore(os::is_maximised(&window)); self.update_pointer_icon();",
             // 0.23.3 (pick 3; the review's m2): the frames drawn with the pointer's chrome, which
             // carries the hover, and a pointer outcome that changes it draws a frame
             "let chrome = self .pointer .chrome(self.shell.as_ref().is_none_or(Shell::overlay));",
-            "show_cursor(&window, outcome); if outcome.redraw { self.misses.rearm(); window.request_redraw(); }",
+            "self.update_pointer_icon(); if outcome.redraw { self.misses.rearm(); window.request_redraw(); }",
             "pointer: Pointer::new(Layout::new(Host::Native), os::double_click()),",
             "if !decorated { return Frame::default(); }",
             // two presses on the strip are compared on the screen: the window's place at open and
@@ -329,8 +329,8 @@ let b = \"//\"; "
             "self.revealed = true; event_loop.set_control_flow(ControlFlow::Wait); if animation.is_some() { window.request_redraw(); } self.tell_refresh(); }",
             "renderer.present_prepared(prepared, animation, chrome, widgets)",
             "renderer.render_with_widgets(&view, animation, chrome, widgets)",
-            "self.place_ime(view.cursor); outcome",
-            "FrameInput::Tab((cursor, outcome)) => { self.place_ime(Some(cursor)); outcome } FrameInput::Hold => return, }; if self.refresh.after_frame() { self.ask_refresh(); }",
+            "(outcome, view.cursor, None)",
+            "FrameInput::Tab((cursor, outcome, view)) => (outcome, cursor, Some(view)), FrameInput::Hold => return, }; if outcome == FrameOutcome::Presented { self.place_ime(cursor); } if self.refresh.after_frame() { self.ask_refresh(); }",
             "self.observe(); self.tell_refresh(); self.misses.rearm(); if self.revealed {",
             "self.observe(); self.tell_refresh(); let _ = pointer(&mut self.pointer, &event, 0.0);",
             "log::debug!(\"scale factor now {scale_factor}\"); self.tell_refresh();",
@@ -363,7 +363,9 @@ let b = \"//\"; "
             .split_once("renderer.prepare_term(term, look, extras)")
             .unwrap()
             .1;
-        assert!(after_prepare.contains("|renderer, (prepared, cursor), surfaces|"));
+        assert!(draw.contains("let view = PresentedTab::new(look.identity, term, extras);"));
+        assert!(after_prepare.contains("|renderer, (prepared, cursor, view), surfaces|"));
+        assert!(after_prepare.contains("self.scene_frame_done(outcome, tab_view);"));
         assert!(
             after_prepare
                 .contains("renderer.present_prepared(prepared, animation, chrome, widgets)")

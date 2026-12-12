@@ -159,7 +159,9 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope, &str)] = &[
     (CTRL, Logical("0"), Consumed, Always, "R13"),
 ];
 
-pub fn route_tab_key(key: &Stroke, ctx: KeyContext, selection: Option<&str>) -> TabKey {
+/// Only Windows Ctrl+C needs to query the live selection. Other shortcuts
+/// need neither a terminal lock nor the contents of the selection.
+pub fn route_tab_key(key: &Stroke, ctx: KeyContext, has_selection: impl Fn() -> bool) -> TabKey {
     if ctx.shown && ctx.page {
         return TabKey::Page;
     }
@@ -175,7 +177,7 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, selection: Option<&str>) -> 
             let matches = match scope {
                 Always => true,
                 OnWindows => ctx.platform == Platform::Windows,
-                SelectionOnWindows => ctx.platform == Platform::Windows && selection.is_some(),
+                SelectionOnWindows => ctx.platform == Platform::Windows && has_selection(),
                 PrimaryScreen => !ctx.alternate,
             };
             matches.then_some(*action)
@@ -251,7 +253,7 @@ mod tests {
                 ..tab
             },
         ] {
-            let route = |k: &Stroke, context| route_tab_key(k, context, None);
+            let route = |k: &Stroke, context| route_tab_key(k, context, || false);
             let mut reset = key("Digit0", ")", BOTH);
             let fallback = if ctx.tab_front {
                 TabKey::Program
@@ -287,7 +289,8 @@ mod tests {
     fn paste_copy_and_reserved_keys_follow_the_layout_and_platform() {
         for platform in [Platform::Unix, Platform::Windows] {
             let ctx = tab(platform);
-            let route = |code, logical, mods| route_tab_key(&key(code, logical, mods), ctx, None);
+            let route =
+                |code, logical, mods| route_tab_key(&key(code, logical, mods), ctx, || false);
             for (code, logical, mods, action) in [
                 ("KeyV", "V", BOTH, Paste),
                 ("KeyV", "м", BOTH, Paste),
@@ -313,10 +316,7 @@ mod tests {
                 (TabKey::Program, TabKey::Program)
             };
             assert_eq!(route("KeyV", "v", CTRL), paste);
-            assert_eq!(
-                route_tab_key(&key("KeyC", "с", CTRL), ctx, Some("selected")),
-                copy
-            );
+            assert_eq!(route_tab_key(&key("KeyC", "с", CTRL), ctx, || true), copy);
             for (name, mods, motion) in [
                 ("PageUp", SHIFT, Motion::PageUp),
                 ("PageDown", SHIFT, Motion::PageDown),
@@ -326,7 +326,7 @@ mod tests {
                 ("End", BOTH, Motion::Bottom),
             ] {
                 let k = key(name, name, mods);
-                assert_eq!(route_tab_key(&k, ctx, None), TabKey::Scroll(motion));
+                assert_eq!(route_tab_key(&k, ctx, || false), TabKey::Scroll(motion));
                 assert_eq!(
                     route_tab_key(
                         &k,
@@ -334,7 +334,7 @@ mod tests {
                             alternate: true,
                             ..ctx
                         },
-                        None
+                        || false
                     ),
                     TabKey::Program
                 );
@@ -353,7 +353,7 @@ mod tests {
             shown: false,
             ..tab
         };
-        let route = |ctx, key: &Stroke| route_tab_key(key, ctx, None);
+        let route = |ctx, key: &Stroke| route_tab_key(key, ctx, || false);
         let mut toggle = key("Backquote", "dead ^", BOTH);
         let plain = key("KeyQ", "q", ModifiersState::empty());
         for ctx in [tab, root, hidden] {
@@ -424,7 +424,7 @@ mod tests {
         term.keyboard_owner(true);
         term.advance(b"\x1b=");
         let mut program = |key: Stroke| {
-            assert_eq!(route_tab_key(&key, ctx, None), TabKey::Program);
+            assert_eq!(route_tab_key(&key, ctx, || false), TabKey::Program);
             term.pty_key(1, &key.raw())
         };
         assert_eq!(program(key("KeyV", "v", CTRL)), [0x16]);
