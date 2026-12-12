@@ -45,8 +45,80 @@ jobs:
           key: xiu-${{ matrix.os }}-${{ hashFiles('xiu/Cargo.lock') }}
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p xiu-draw --no-default-features --all-targets --locked -- -D warnings
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
+          LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
+
+  xiu-gpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        backend: [vulkan, gl]
+    runs-on: ${{ matrix.os }}
+    env:
+      XIU_GPU_REQUIRED: "1"
+      LIMINAL_XIU_BACKEND: ${{ matrix.backend }}
+      GALLIUM_DRIVER: llvmpipe
+    defaults:
+      run:
+        working-directory: xiu
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Mesa and select lavapipe
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1-mesa-dri
+          dpkg-query -W mesa-vulkan-drivers libegl-mesa0 libgl1-mesa-dri
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test -f "${icds[0]}"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+      - name: Build Windows test executables
+        if: runner.os == 'Windows'
+        run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked --no-run
+      - name: Install Mesa beside the Windows tests
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MESA_VERSION: 25.2.8
+          MESA_SHA256: e47cfe0be35f0c40c3d488c0e965d10656154ed55cfdfe4f4d79d4395672dc02
+          VULKAN_RT_VERSION: 1.4.335.0
+          VULKAN_RT_SHA256: 4f856da356ffb1c16fbfc792cae70f6e6873680e6b62bc132b9d7131cbc97fe2
+        run: |
+          $mesa = "$env:RUNNER_TEMP/mesa"
+          $archive = "$env:RUNNER_TEMP/mesa.7z"
+          $version = $env:MESA_VERSION
+          Invoke-WebRequest "https://github.com/pal1000/mesa-dist-win/releases/download/$version/mesa3d-$version-release-msvc.7z" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw "Mesa checksum mismatch" }
+          7z x $archive "-o$mesa" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Mesa extraction failed" }
+          $icd = (Get-Item "$mesa/x64/lvp_icd.x86_64.json").FullName
+          "VK_DRIVER_FILES=$icd" >> $env:GITHUB_ENV
+          Copy-Item "$mesa/x64/opengl32.dll","$mesa/x64/libgallium_wgl.dll" -Destination target/debug/deps
+          Write-Host "Mesa $version, ICD $icd"
+
+          $systemLoader = Join-Path ([Environment]::SystemDirectory) "vulkan-1.dll"
+          if ($env:LIMINAL_XIU_BACKEND -eq 'vulkan' -and !(Test-Path $systemLoader)) {
+            $version = $env:VULKAN_RT_VERSION
+            $zip = "$env:RUNNER_TEMP/vulkan-runtime.zip"
+            Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanRT-X64-$version-Components.zip" -OutFile $zip
+            if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:VULKAN_RT_SHA256) { throw "Vulkan Runtime checksum mismatch" }
+            $runtime = "$env:RUNNER_TEMP/vulkan-runtime"
+            Expand-Archive $zip -DestinationPath $runtime
+            $loader = @(Get-ChildItem $runtime -Recurse -File -Filter "vulkan-1.dll" | Where-Object { $_.Directory.Name -eq "x64" })
+            if ($loader.Count -ne 1) { throw "Expected one x64 Vulkan loader" }
+            Copy-Item -LiteralPath $loader[0].FullName -Destination target/debug/deps
+            Write-Host "Installed app-local Vulkan loader $version"
+          }
+      - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked -- --nocapture
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
+          LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
 
   # Liminal Xiu for a browser (0.22.0): the same app for wasm32-unknown-unknown (wgpu's WebGPU and WebGL), bound by the
   # wasm-bindgen CLI of the version xiu/Cargo.lock holds, written by xiu/build_web.py where the login serves it (/xiu/)
@@ -75,13 +147,17 @@ jobs:
             cargo install wasm-bindgen-cli --version "$v" --locked --force
           fi
           wasm-bindgen --version
-      - run: cargo clippy -p xiu-core -p xiu-scheme -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo clippy -p xiu-core -p xiu-scheme -p xiu-glyphs -p xiu-draw -p xiu-render -p xiu-app --target wasm32-unknown-unknown --locked -- -D warnings
+        working-directory: xiu
+      - run: cargo clippy -p xiu-draw --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       # the emulator (0.23.1) and the stream (0.23.2) build for wasm32 too (design §3.1 and §16.1), though the page does
       # not use them yet
       - run: cargo clippy -p xiu-term -p xiu-stream --target wasm32-unknown-unknown --locked -- -D warnings
         working-directory: xiu
       - run: cargo build -p xiu-term -p xiu-stream --target wasm32-unknown-unknown --locked
+        working-directory: xiu
+      - run: cargo build -p xiu-draw --target wasm32-unknown-unknown --locked
         working-directory: xiu
       - run: python xiu/build_web.py
       # each check its own command under set -e (a `test` inside an && list that is not the last command fails nothing)
@@ -109,5 +185,6 @@ jobs:
           set -euo pipefail
           v=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$v"
-          rustup toolchain install "$v" --profile minimal
+          rustup toolchain install "$v" --profile minimal --target wasm32-unknown-unknown
           cargo +"$v" check --workspace --all-targets --locked
+          cargo +"$v" check -p xiu-glyphs -p xiu-draw --target wasm32-unknown-unknown --locked
