@@ -32,7 +32,7 @@ pub struct StyleRun {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Runs {
     One(StyleRun),
-    Many(Box<[StyleRun]>),
+    Many(Vec<StyleRun>),
 }
 
 impl std::ops::Deref for Runs {
@@ -51,7 +51,7 @@ impl From<Vec<StyleRun>> for Runs {
         if v.len() == 1 {
             Runs::One(v.pop().unwrap())
         } else {
-            Runs::Many(v.into_boxed_slice())
+            Runs::Many(v)
         }
     }
 }
@@ -60,7 +60,7 @@ impl From<Vec<StyleRun>> for Runs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbRow {
     /// One character per cell (a cluster's in full), none for a wide character's spacer.
-    pub text: Box<str>,
+    pub text: String,
     pub runs: Runs,
     pub flags: u8,
     pub time: u64,
@@ -68,6 +68,16 @@ pub struct SbRow {
 }
 
 impl SbRow {
+    fn empty() -> SbRow {
+        SbRow {
+            text: String::new(),
+            runs: Runs::Many(Vec::new()),
+            flags: 0,
+            time: 0,
+            extras: 0,
+        }
+    }
+
     pub fn wrapped(&self) -> bool {
         self.flags & WRAPPED != 0
     }
@@ -129,87 +139,200 @@ pub fn compact(row: &Row, t: &Tables) -> SbRow {
     compact_within(row, row.cells.len(), t)
 }
 
-/// [`compact`] when the cells from `n` on are exactly [`Cell::BLANK`] (the scroll's own scan found `n`).
-pub fn compact_within(row: &Row, n: usize, t: &Tables) -> SbRow {
+/// Maximum recycled `SbRow::text` capacity kept across evictions: covers any normal line
+/// (`MAX_COLS = 1000`) while releasing rare multi-byte cluster outliers.
+const RECYCLE_TEXT_CAP_MAX: usize = 2048;
+/// Maximum recycled `Runs::Many` `Vec<StyleRun>` capacity kept across evictions.
+const RECYCLE_RUNS_CAP_MAX: usize = 64;
+
+#[inline]
+fn stash_runs(mut v: Vec<StyleRun>, spare_runs: &mut Vec<StyleRun>) {
+    v.clear();
+    if v.capacity() <= RECYCLE_RUNS_CAP_MAX && v.capacity() > spare_runs.capacity() {
+        *spare_runs = v;
+    }
+}
+
+/// Compacts `row` (whose cells from `n` on are [`Cell::BLANK`]) into `out`, reusing `out.text`
+/// and any `Vec<StyleRun>` buffer from `out.runs` or `spare_runs`.
+fn compact_within_into(
+    row: &Row,
+    n: usize,
+    t: &Tables,
+    out: &mut SbRow,
+    spare_runs: &mut Vec<StyleRun>,
+) {
     let len = kept_len_within(row, n);
     let cells = &row.cells[..len];
-    // a run's key: the extras' index stands for (underline colour, link), interned
-    let key = |c: &Cell| {
-        (
-            c.fg,
-            c.bg,
-            c.flags & (flags::STYLE | flags::LEADING),
-            c.extra,
-        )
-    };
     let row_flags = row.flags & (WRAPPED | NEVER_REWRAP | crate::grid::XIU_WROTE);
-    // the common row: ASCII in one style, its text the cells' bytes
-    if let Some(first) = cells.first()
-        && cells.iter().all(|c| c.ch < 0x80 && key(c) == key(first))
-    {
-        let bytes: Vec<u8> = cells.iter().map(|c| c.ch as u8).collect();
-        let extra = t.extras.get(first.extra);
-        return SbRow {
-            text: String::from_utf8(bytes)
-                .unwrap_or_default()
-                .into_boxed_str(),
-            runs: Runs::One(StyleRun {
-                cells: cells.len().min(u16::MAX as usize) as u16,
-                fg: first.fg,
-                bg: first.bg,
-                flags: first.flags & (flags::STYLE | flags::LEADING),
-                ul: extra.ul,
-                link: t.links.get(extra.link).cloned(),
-            }),
-            flags: row_flags,
-            time: row.time,
-            extras: row.extras,
-        };
+    out.flags = row_flags;
+    out.time = row.time;
+    out.extras = row.extras;
+
+    if out.text.capacity() > RECYCLE_TEXT_CAP_MAX {
+        out.text = String::new();
     }
-    let mut count = 0;
-    let mut text_len = 0;
-    for (i, c) in cells.iter().enumerate() {
-        if i == 0 || key(c) != key(&cells[i - 1]) {
-            count += 1;
+
+    let Some(&first) = cells.first() else {
+        out.text.clear();
+        match &mut out.runs {
+            Runs::Many(v) => {
+                v.clear();
+                if v.capacity() > RECYCLE_RUNS_CAP_MAX {
+                    *v = Vec::new();
+                }
+            }
+            Runs::One(_) => {
+                out.runs = Runs::Many(Vec::new());
+            }
         }
-        text_len += if c.ch < 0x80 { 1 } else { 4 };
+        return;
+    };
+
+    let first_fg = first.fg;
+    let first_bg = first.bg;
+    let first_style = first.flags & (flags::STYLE | flags::LEADING);
+    let first_extra = first.extra;
+
+    // The common row: ASCII bytes in one style (and no wide spacer), checked 8 cells at a time.
+    let mut plain_ascii = true;
+    let (chunks, rem) = cells.as_chunks::<8>();
+    for chunk in chunks {
+        let mut d = 0u32;
+        for c in chunk {
+            d |= (c.ch & !0x7F)
+                | (c.fg.0 ^ first_fg.0)
+                | (c.bg.0 ^ first_bg.0)
+                | (((c.flags ^ first_style) & (flags::STYLE | flags::LEADING | flags::SPACER))
+                    as u32)
+                | ((c.extra ^ first_extra) as u32);
+        }
+        if d != 0 {
+            plain_ascii = false;
+            break;
+        }
     }
-    let mut text = String::with_capacity(text_len);
-    let mut runs: Vec<StyleRun> = Vec::with_capacity(count);
+    if plain_ascii {
+        let mut d = 0u32;
+        for c in rem {
+            d |= (c.ch & !0x7F)
+                | (c.fg.0 ^ first_fg.0)
+                | (c.bg.0 ^ first_bg.0)
+                | (((c.flags ^ first_style) & (flags::STYLE | flags::LEADING | flags::SPACER))
+                    as u32)
+                | ((c.extra ^ first_extra) as u32);
+        }
+        if d != 0 {
+            plain_ascii = false;
+        }
+    }
+
+    if plain_ascii {
+        let mut bytes = std::mem::take(&mut out.text).into_bytes();
+        bytes.clear();
+        bytes.extend(cells.iter().map(|c| c.ch as u8));
+        out.text = String::from_utf8(bytes).unwrap_or_default();
+        let (ul, link) = if first_extra == 0 {
+            (Color::DEFAULT, None)
+        } else {
+            let extra = t.extras.get(first_extra);
+            (extra.ul, t.links.get(extra.link).cloned())
+        };
+        let run = StyleRun {
+            cells: cells.len().min(u16::MAX as usize) as u16,
+            fg: first_fg,
+            bg: first_bg,
+            flags: first_style,
+            ul,
+            link,
+        };
+        match &mut out.runs {
+            Runs::One(existing) => *existing = run,
+            Runs::Many(v) => {
+                let old = std::mem::take(v);
+                stash_runs(old, spare_runs);
+                out.runs = Runs::One(run);
+            }
+        }
+        return;
+    }
+
+    // General row: multiple style runs, non-ASCII, wide characters, or combining clusters.
+    out.text.clear();
+    out.text.reserve(cells.len());
+    let mut runs = match std::mem::replace(&mut out.runs, Runs::Many(Vec::new())) {
+        Runs::Many(mut v) if v.capacity() > 0 && v.capacity() <= RECYCLE_RUNS_CAP_MAX => {
+            v.clear();
+            v
+        }
+        _ => {
+            let mut v = std::mem::take(spare_runs);
+            v.clear();
+            v
+        }
+    };
+
+    let mut prev_fg = Color::DEFAULT;
+    let mut prev_bg = Color::DEFAULT;
+    let mut prev_style = 0u16;
+    let mut prev_extra = 0u16;
     for (i, cell) in cells.iter().enumerate() {
         let style = cell.flags & (flags::STYLE | flags::LEADING);
         let same = i > 0
-            && key(cell) == key(&cells[i - 1])
+            && cell.fg == prev_fg
+            && cell.bg == prev_bg
+            && style == prev_style
+            && cell.extra == prev_extra
             && runs.last().is_some_and(|r| r.cells < u16::MAX);
         if same {
             runs.last_mut().unwrap().cells += 1;
         } else {
-            let extra = t.extras.get(cell.extra);
+            let (ul, link) = if cell.extra == 0 {
+                (Color::DEFAULT, None)
+            } else {
+                let extra = t.extras.get(cell.extra);
+                (extra.ul, t.links.get(extra.link).cloned())
+            };
             runs.push(StyleRun {
                 cells: 1,
                 fg: cell.fg,
                 bg: cell.bg,
                 flags: style,
-                ul: extra.ul,
-                link: t.links.get(extra.link).cloned(),
+                ul,
+                link,
             });
+            prev_fg = cell.fg;
+            prev_bg = cell.bg;
+            prev_style = style;
+            prev_extra = cell.extra;
         }
         if cell.is_spacer() {
             continue;
         }
-        if cell.is_cluster() {
-            text.extend(t.clusters.get(cell.ch & !crate::cell::CLUSTER_BIT));
+        if cell.ch < 0x80 {
+            out.text.push(cell.ch as u8 as char);
+        } else if cell.is_cluster() {
+            out.text
+                .extend(t.clusters.get(cell.ch & !crate::cell::CLUSTER_BIT));
         } else {
-            text.push(char::from_u32(cell.ch).unwrap_or(' '));
+            out.text.push(char::from_u32(cell.ch).unwrap_or(' '));
         }
     }
-    SbRow {
-        text: text.into_boxed_str(),
-        runs: runs.into(),
-        flags: row_flags,
-        time: row.time,
-        extras: row.extras,
+    if runs.len() == 1 {
+        let only = runs.pop().unwrap();
+        stash_runs(runs, spare_runs);
+        out.runs = Runs::One(only);
+    } else {
+        out.runs = Runs::Many(runs);
     }
+}
+
+/// [`compact`] when the cells from `n` on are exactly [`Cell::BLANK`] (the scroll's own scan found `n`).
+pub fn compact_within(row: &Row, n: usize, t: &Tables) -> SbRow {
+    let mut out = SbRow::empty();
+    let mut spare = Vec::new();
+    compact_within_into(row, n, t, &mut out, &mut spare);
+    out
 }
 
 /// The cells of a compact row again, as many as it holds (a logical line's piece; the caller pads or splits).
@@ -390,6 +513,14 @@ pub struct Scrollback {
     budget: Option<(Arc<Budget>, u64)>,
     /// Rows let go for the total's sake (counted for `term.cap`).
     pub budget_evicted: u64,
+    /// One evicted row kept for buffer reuse (e.g. under `max_bytes` or `Budget` eviction), links cleared.
+    spare: Option<SbRow>,
+    /// A recycled `StyleRun` buffer saved when a multi-run row is overwritten by a single-run row.
+    spare_runs: Vec<StyleRun>,
+    /// Allocations on [`Scrollback::push_compact`] (new row shells, text/runs growth, ring growth),
+    /// for tests that pin zero-allocation ring reuse at capacity.
+    #[cfg(test)]
+    pub(crate) push_allocs: u64,
 }
 
 impl Drop for Scrollback {
@@ -414,6 +545,10 @@ impl Scrollback {
             evicted: 0,
             budget,
             budget_evicted: 0,
+            spare: None,
+            spare_runs: Vec::new(),
+            #[cfg(test)]
+            push_allocs: 0,
         }
     }
 
@@ -441,12 +576,50 @@ impl Scrollback {
         self.rows.iter()
     }
 
+    fn save_spare(&mut self, mut r: SbRow) {
+        // Release any Link Arcs before parking the row shell in `spare`.
+        match &mut r.runs {
+            Runs::One(run) => run.link = None,
+            Runs::Many(v) => {
+                if v.capacity() > RECYCLE_RUNS_CAP_MAX {
+                    *v = Vec::new();
+                } else {
+                    v.clear();
+                }
+            }
+        }
+        r.text.clear();
+        if r.text.capacity() > RECYCLE_TEXT_CAP_MAX {
+            r.text = String::new();
+        }
+        r.extras = 0;
+        let replace = self
+            .spare
+            .as_ref()
+            .is_none_or(|s| r.text.capacity() > s.text.capacity());
+        if replace {
+            if let Some(old) = self.spare.replace(r)
+                && let Runs::Many(v) = old.runs
+            {
+                stash_runs(v, &mut self.spare_runs);
+            }
+        } else if let Runs::Many(v) = r.runs {
+            stash_runs(v, &mut self.spare_runs);
+        }
+    }
+
+    fn pop_front_row(&mut self, extras: &mut RowExtras) -> Option<SbRow> {
+        let r = self.rows.pop_front()?;
+        self.bytes -= r.bytes();
+        extras.release(r.extras);
+        self.evicted += 1;
+        Some(r)
+    }
+
     fn pop_front(&mut self, extras: &mut RowExtras) -> bool {
-        match self.rows.pop_front() {
+        match self.pop_front_row(extras) {
             Some(r) => {
-                self.bytes -= r.bytes();
-                extras.release(r.extras);
-                self.evicted += 1;
+                self.save_spare(r);
                 true
             }
             None => false,
@@ -455,9 +628,93 @@ impl Scrollback {
 
     /// Adds a row at the bottom; the oldest go past the caps. Answers how many rows went.
     pub fn push(&mut self, row: SbRow, extras: &mut RowExtras) -> usize {
+        if self.max_rows == 0 {
+            extras.release(row.extras);
+            self.evicted += 1;
+            return 1 + self.report(extras);
+        }
+        let mut gone = 0;
+        while self.rows.len() >= self.max_rows && self.pop_front(extras) {
+            gone += 1;
+        }
         self.bytes += row.bytes();
         self.rows.push_back(row);
+        while (self.rows.len() > self.max_rows || self.bytes > self.max_bytes)
+            && self.pop_front(extras)
+        {
+            gone += 1;
+        }
+        gone + self.report(extras)
+    }
+
+    /// Compacts a screen row directly into the scrollback, reusing an evicted row's storage when
+    /// at capacity so steady-state scrolling allocates nothing per line. Answers how many rows went.
+    pub fn push_compact(
+        &mut self,
+        row: &Row,
+        n: usize,
+        t: &Tables,
+        extras: &mut RowExtras,
+    ) -> usize {
+        if self.max_rows == 0 {
+            extras.release(row.extras);
+            self.evicted += 1;
+            return 1 + self.report(extras);
+        }
         let mut gone = 0;
+        let mut recycled: Option<SbRow> = None;
+        while self.rows.len() >= self.max_rows {
+            let Some(r) = self.pop_front_row(extras) else {
+                break;
+            };
+            gone += 1;
+            if let Some(prev) = recycled.replace(r) {
+                self.save_spare(prev);
+            }
+        }
+        let recycled = recycled.or_else(|| self.spare.take());
+        let mut slot = match recycled {
+            Some(s) => s,
+            None => {
+                #[cfg(test)]
+                {
+                    self.push_allocs += 1;
+                }
+                SbRow::empty()
+            }
+        };
+        #[cfg(test)]
+        let text_before = (slot.text.as_ptr(), slot.text.capacity());
+        #[cfg(test)]
+        let runs_before = match &slot.runs {
+            Runs::Many(v) if v.capacity() > 0 && v.capacity() <= RECYCLE_RUNS_CAP_MAX => {
+                (v.as_ptr(), v.capacity())
+            }
+            _ => (self.spare_runs.as_ptr(), self.spare_runs.capacity()),
+        };
+        compact_within_into(row, n, t, &mut slot, &mut self.spare_runs);
+        #[cfg(test)]
+        {
+            if slot.text.capacity() != text_before.1
+                || (text_before.1 > 0 && slot.text.as_ptr() != text_before.0)
+            {
+                self.push_allocs += 1;
+            }
+            if let Runs::Many(v) = &slot.runs
+                && v.capacity() > 0
+                && (v.capacity() != runs_before.1 || v.as_ptr() != runs_before.0)
+            {
+                self.push_allocs += 1;
+            }
+        }
+        self.bytes += slot.bytes();
+        #[cfg(test)]
+        let deque_cap_before = self.rows.capacity();
+        self.rows.push_back(slot);
+        #[cfg(test)]
+        if self.rows.capacity() != deque_cap_before {
+            self.push_allocs += 1;
+        }
         while (self.rows.len() > self.max_rows || self.bytes > self.max_bytes)
             && self.pop_front(extras)
         {
@@ -600,5 +857,64 @@ mod tests {
         assert_eq!(big.len(), 7);
         drop(big);
         assert_eq!(b.total(), one * 3);
+    }
+
+    #[test]
+    fn push_compact_at_capacity_reuses_storage_without_allocations() {
+        let mut clusters = Clusters::default();
+        let mut extras = Extras::default();
+        let mut links = Links::default();
+        let mut row_extras = RowExtras::default();
+        let t = Tables {
+            clusters: &mut clusters,
+            extras: &mut extras,
+            links: &mut links,
+        };
+        let cap = 16;
+        let mut sb = Scrollback::new(cap, usize::MAX, None);
+        let make_row = |s: &str| {
+            let mut r = Row::new(80);
+            for (i, b) in s.bytes().enumerate() {
+                r.cells[i].ch = b as u32;
+            }
+            r
+        };
+        // Fill the ring to capacity with 60-byte ASCII rows.
+        for i in 0..cap {
+            let text = format!("init-{i:04}-{}", "a".repeat(50));
+            let r = make_row(&text);
+            assert_eq!(sb.push_compact(&r, text.len(), &t, &mut row_extras), 0);
+        }
+        assert_eq!(sb.len(), cap);
+        let ptrs: std::collections::HashSet<usize> = sb
+            .iter()
+            .map(|r| r.text.as_ptr() as usize)
+            .collect();
+        let allocs_before = sb.push_allocs;
+        // Push N more lines of <= 60 bytes: every slot reuses its evicted buffer (zero allocations).
+        let n = 200;
+        for i in 0..n {
+            let pad = 20 + (i % 30);
+            let text = format!("line-{i:04}-{}", "b".repeat(pad));
+            let r = make_row(&text);
+            assert_eq!(sb.push_compact(&r, text.len(), &t, &mut row_extras), 1);
+        }
+        assert_eq!(
+            sb.push_allocs, allocs_before,
+            "scrollback at capacity allocated {} times across {n} pushes",
+            sb.push_allocs - allocs_before
+        );
+        assert_eq!(sb.len(), cap);
+        assert_eq!(sb.first_abs(), n as u64);
+        for (idx, row) in sb.iter().enumerate() {
+            assert!(
+                ptrs.contains(&(row.text.as_ptr() as usize)),
+                "row {idx} did not reuse one of the ring's existing text buffers"
+            );
+            let line_no = n - cap + idx;
+            let pad = 20 + (line_no % 30);
+            let expected = format!("line-{line_no:04}-{}", "b".repeat(pad));
+            assert_eq!(row.text, expected);
+        }
     }
 }

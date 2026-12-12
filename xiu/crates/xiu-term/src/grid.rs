@@ -10,6 +10,11 @@ pub const NEVER_REWRAP: u8 = 1 << 1;
 /// Xiu wrote this row, not a program (the gutter's mark, design §9).
 pub const XIU_WROTE: u8 = 1 << 2;
 
+/// High bit of [`Row::occ`]: set when the row may hold a wide character or its spacer.
+const OCC_HAS_WIDE: u32 = 1 << 31;
+/// Lower 31 bits of [`Row::occ`]: the written-cells mark (`<= MAX_COLS`).
+const OCC_MASK: u32 = !OCC_HAS_WIDE;
+
 /// One row of a screen.
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -250,7 +255,7 @@ impl Grid {
         }
         let blank = self.want[p];
         if blank == self.fill[p] {
-            let n = (r.occ as usize).min(r.cells.len());
+            let n = ((r.occ & OCC_MASK) as usize).min(r.cells.len());
             r.cells[..n].fill(blank);
             #[cfg(test)]
             self.work.set(self.work.get() + n as u64);
@@ -304,7 +309,7 @@ impl Grid {
         let p = self.phys(i);
         self.settle_phys(p);
         let r = &mut self.rows[p];
-        r.occ = r.cells.len() as u32;
+        r.occ = (r.cells.len() as u32) | OCC_HAS_WIDE;
         r
     }
 
@@ -315,7 +320,7 @@ impl Grid {
         let p = self.phys(i);
         let r = &mut self.rows[p];
         r.stale = false;
-        r.occ = r.cells.len() as u32;
+        r.occ = (r.cells.len() as u32) | OCC_HAS_WIDE;
         r
     }
 
@@ -327,14 +332,28 @@ impl Grid {
         self.settle_phys(p);
         let r = &mut self.rows[p];
         let end = end.min(r.cells.len()) as u32;
-        if r.occ < end {
-            r.occ = end;
-        }
+        let occ = (r.occ & OCC_MASK).max(end);
+        r.occ = occ | OCC_HAS_WIDE;
+        r
+    }
+
+    /// Like [`Grid::row_mut_upto`], for callers that only write narrow (non-wide, non-spacer) cells:
+    /// preserves whether the row may already hold wide characters instead of setting the wide bit.
+    #[inline]
+    pub(crate) fn row_mut_upto_narrow(&mut self, i: usize, end: usize) -> &mut Row {
+        self.pristine = false;
+        let p = self.phys(i);
+        self.settle_phys(p);
+        let r = &mut self.rows[p];
+        let end = end.min(r.cells.len()) as u32;
+        let wide = r.occ & OCC_HAS_WIDE;
+        let occ = (r.occ & OCC_MASK).max(end);
+        r.occ = wide | occ;
         r
     }
 
     /// Printing's row: the caller writes cell `col` alone, so its mark rises to `col + 1` at most (`col` is inside
-    /// the row: the caller indexes it). Only while the grid has no stale row ([`Grid::is_settled`]): printing's own
+    /// the row: the caller indexes it). Only while the grid has no stale row ([`Grid::is_ready`]): printing's own
     /// path tests that with its other conditions, and takes the general one otherwise.
     #[inline]
     pub fn row_mut_at(&mut self, i: usize, col: usize) -> &mut Row {
@@ -344,8 +363,37 @@ impl Grid {
             "printing's path over a grid with stale rows, or pristine"
         );
         let r = &mut self.rows[p];
-        r.occ = r.occ.max(col as u32 + 1);
+        let wide = r.occ & OCC_HAS_WIDE;
+        let occ = (r.occ & OCC_MASK).max(col as u32 + 1);
+        r.occ = wide | occ;
         r
+    }
+
+    /// Printing's fast ASCII row lookup: raises the row's mark to at least `col + 1` and reports whether
+    /// cell `col` may belong to a wide-character pair, so plain ASCII rows skip reading `cell.flags`.
+    #[inline]
+    pub(crate) fn row_mut_ascii(&mut self, i: usize, col: usize) -> Option<(&mut Row, bool)> {
+        debug_assert!(
+            self.is_ready(),
+            "printing's path over a grid with stale rows, or pristine"
+        );
+        let n = self.rows.len();
+        let p = self.start + i;
+        let p = if p >= n { p - n } else { p };
+        let r = self.rows.get_mut(p)?;
+        let bits = r.occ;
+        let wide = bits & OCC_HAS_WIDE;
+        let occ = bits & OCC_MASK;
+        let need_wide_check = wide != 0 && (col as u32) < occ;
+        r.occ = wide | occ.max(col as u32 + 1);
+        Some((r, need_wide_check))
+    }
+
+    /// Whether row `i` may hold a wide character or its spacer (a stale row holds only blanks).
+    #[inline]
+    pub(crate) fn row_has_wide(&self, i: usize) -> bool {
+        let r = &self.rows[self.phys(i)];
+        !r.stale && (r.occ & OCC_HAS_WIDE != 0)
     }
 
     /// Printing's own path may write here ([`Grid::row_mut_at`]): no row is stale (every row's cells are as they are
@@ -370,7 +418,9 @@ impl Grid {
             self.settle_phys(p);
             self.rows[p].cells.truncate(cols);
             let r = &mut self.rows[p];
-            r.occ = r.occ.min(cols as u32);
+            let wide = r.occ & OCC_HAS_WIDE;
+            let occ = (r.occ & OCC_MASK).min(cols as u32);
+            r.occ = if occ == 0 { 0 } else { wide | occ };
         }
     }
 
@@ -393,7 +443,11 @@ impl Grid {
     #[inline]
     pub fn occ(&self, i: usize) -> usize {
         let r = &self.rows[self.phys(i)];
-        if r.stale { 0 } else { r.occ as usize }
+        if r.stale {
+            0
+        } else {
+            (r.occ & OCC_MASK) as usize
+        }
     }
 
     /// The erased cell row `i` was last erased with whole: its cells from its mark on are this (a stale row: the
@@ -418,8 +472,29 @@ impl Grid {
         } else if r.stale {
             0
         } else {
-            r.occ as usize
+            (r.occ & OCC_MASK) as usize
         }
+    }
+
+    /// Upper bound on non-blank cells of row `i` for pushing into the scrollback: avoids scanning the
+    /// cells twice while accounting for the same test work as [`Grid::exact_len`].
+    #[inline]
+    pub(crate) fn push_bound(&self, i: usize) -> usize {
+        let p = self.phys(i);
+        let r = &self.rows[p];
+        if r.stale {
+            return if self.want[p] == Cell::BLANK {
+                0
+            } else {
+                r.cells.len()
+            };
+        }
+        let n = ((r.occ & OCC_MASK) as usize).min(r.cells.len());
+        if self.fill[p] != Cell::BLANK && n < r.cells.len() {
+            return r.cells.len();
+        }
+        self.spend(n);
+        n
     }
 
     /// Cells `from..to` of row `i` are now `blank`: the caller wrote `wrote` of them through [`Grid::row_mut_keep`]
@@ -436,14 +511,16 @@ impl Grid {
         }
         let r = &mut self.rows[p];
         let len = r.cells.len();
-        let mut occ = r.occ as usize;
+        let wide = r.occ & OCC_HAS_WIDE;
+        let mut occ = (r.occ & OCC_MASK) as usize;
         if blank != self.fill[p] {
             // a guard: every caller has raised the mark over the cells it wrote already (review m19)
             occ = occ.max(to.min(len));
         } else if to >= len {
             occ = occ.min(from);
         }
-        r.occ = occ.min(len) as u32;
+        let occ = occ.min(len) as u32;
+        r.occ = if occ == 0 { 0 } else { wide | occ };
     }
 
     /// A row for an erase whose cells the caller reports through [`Grid::erased`]: its mark is left as it is (a
@@ -470,7 +547,7 @@ impl Grid {
         let r = &mut self.rows[p];
         if blank == self.fill[p] {
             // back to its fill: only the cells it may have written (a stale row's are the same ones)
-            let n = (r.occ as usize).min(r.cells.len());
+            let n = ((r.occ & OCC_MASK) as usize).min(r.cells.len());
             r.cells[..n].fill(blank);
             r.occ = 0;
             r.stale = false;
@@ -494,7 +571,7 @@ impl Grid {
                 r.cells.len()
             };
         }
-        let n = (r.occ as usize).min(r.cells.len());
+        let n = ((r.occ & OCC_MASK) as usize).min(r.cells.len());
         if self.fill[p] != Cell::BLANK && n < r.cells.len() {
             return r.cells.len(); // its last cell is its fill, which is not exactly blank
         }
@@ -511,7 +588,7 @@ impl Grid {
         if r.stale {
             return r.extras != 0; // its cells are all an erased blank
         }
-        let n = (r.occ as usize).min(r.cells.len());
+        let n = ((r.occ & OCC_MASK) as usize).min(r.cells.len());
         self.spend(n);
         r.extras != 0 || r.cells[..n].iter().any(|c| !c.holds_no_output())
     }
@@ -552,7 +629,7 @@ impl Grid {
         }
         for p in 0..self.rows.len() {
             let r = &self.rows[p];
-            let new = r.occ == 0
+            let new = (r.occ & OCC_MASK) == 0
                 && !r.stale
                 && r.flags == 0
                 && r.time == 0
@@ -578,9 +655,11 @@ impl Grid {
     }
 
     /// The whole screen scrolls up one row: the top row becomes the bottom one, erased to `blank`.
+    #[inline]
     pub fn rotate_up_reset(&mut self, cols: usize, blank: Cell, damage: u32) {
         let p = self.start;
-        self.start = self.phys(1);
+        let next = p + 1;
+        self.start = if next >= self.rows.len() { 0 } else { next };
         self.reset_phys(p, cols, blank, damage);
     }
 
@@ -639,7 +718,7 @@ impl Grid {
     /// Puts rows back, in order, at `cols` columns. They are marked written to their ends: they come from outside.
     pub fn set_rows(&mut self, mut rows: Vec<Row>, cols: usize) {
         for r in &mut rows {
-            r.occ = r.cells.len() as u32;
+            r.occ = (r.cells.len() as u32) | OCC_HAS_WIDE;
             r.stale = false;
         }
         self.fill = vec![Cell::BLANK; rows.len()];
@@ -656,7 +735,11 @@ impl Grid {
     #[cfg(test)]
     pub(crate) fn check_marks(&self) -> Result<(), String> {
         for (p, r) in self.rows.iter().enumerate() {
-            let (o, fill) = (r.occ as usize, self.fill[p]);
+            let (o, has_wide, fill) = (
+                (r.occ & OCC_MASK) as usize,
+                r.occ & OCC_HAS_WIDE != 0,
+                self.fill[p],
+            );
             if !fill.is_erased_blank() {
                 return Err(format!("physical row {p}: its fill is not an erased blank"));
             }
@@ -674,6 +757,16 @@ impl Grid {
             if self.pristine && !new {
                 return Err(format!(
                     "physical row {p}: the grid is pristine, the row is not new"
+                ));
+            }
+            if !r.stale
+                && !has_wide
+                && r.cells[..o.min(r.cells.len())]
+                    .iter()
+                    .any(|c| c.is_wide() || c.is_spacer())
+            {
+                return Err(format!(
+                    "physical row {p}: wide or spacer cell without OCC_HAS_WIDE"
                 ));
             }
             if let Some(at) = r.cells.iter().skip(o).position(|c| *c != fill) {

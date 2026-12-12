@@ -1384,3 +1384,405 @@ fn unsupported_sequences_are_kept_by_shape_only() {
     assert_eq!(t.unsupported().count(), crate::term::SHAPES_MAX);
     assert!(t.counts().shapes_overflow > 0);
 }
+
+// ---- XIUPERF-5: scrollback ring reuse and plain-ASCII span equivalence ----
+
+/// At capacity, pushing N lines into the scrollback through `Term` reuses evicted storage with zero
+/// new line allocations (plain ASCII, multi-run SGR, and bytes-capped scrollbacks).
+#[test]
+fn scrollback_at_capacity_pushes_zero_allocs_through_term() {
+    // 1. Plain ASCII at `max_rows` capacity: every evicted text buffer is reused around the ring.
+    let cap = 16;
+    let mut t = Term::new(Config {
+        cols: 80,
+        rows: 4,
+        scrollback_rows: cap,
+        ..Default::default()
+    });
+    for i in 0..(cap + 4) {
+        feed(&mut t, &format!("init-{i:04}-{}\r\n", "x".repeat(50)));
+    }
+    assert_eq!(t.scrollback().len(), cap);
+    let ptrs: std::collections::HashSet<usize> = t
+        .scrollback()
+        .iter()
+        .map(|r| r.text.as_ptr() as usize)
+        .collect();
+    let allocs_before = t.core.sb.push_allocs;
+    let n = 200;
+    for i in 0..n {
+        let pad = 20 + (i % 30);
+        feed(&mut t, &format!("line-{i:04}-{}\r\n", "y".repeat(pad)));
+    }
+    assert_eq!(
+        t.core.sb.push_allocs,
+        allocs_before,
+        "plain ASCII scrollback allocated {} times across {n} pushes at capacity",
+        t.core.sb.push_allocs - allocs_before
+    );
+    assert_eq!(t.scrollback().len(), cap);
+    for (idx, row) in t.scrollback().iter().enumerate() {
+        assert!(
+            ptrs.contains(&(row.text.as_ptr() as usize)),
+            "row {idx} did not reuse a pre-existing scrollback buffer"
+        );
+    }
+    invariants(&t);
+
+    // 2. Multi-run SGR lines at `max_rows` capacity: both `text` and `Runs::Many` reuse storage.
+    let mut t = Term::new(Config {
+        cols: 80,
+        rows: 4,
+        scrollback_rows: cap,
+        ..Default::default()
+    });
+    for i in 0..(cap + 4) {
+        feed(
+            &mut t,
+            &format!("\x1b[31mred{i:04}\x1b[32mgrn\x1b[34mblu\x1b[0mend\r\n"),
+        );
+    }
+    assert_eq!(t.scrollback().len(), cap);
+    let allocs_before = t.core.sb.push_allocs;
+    for i in 0..n {
+        feed(
+            &mut t,
+            &format!("\x1b[31mrun{i:04}\x1b[32mgrn\x1b[34mblu\x1b[0mend\r\n"),
+        );
+    }
+    assert_eq!(
+        t.core.sb.push_allocs,
+        allocs_before,
+        "SGR scrollback allocated {} times across {n} pushes at capacity",
+        t.core.sb.push_allocs - allocs_before
+    );
+    assert_eq!(t.scrollback().get(cap - 1).unwrap().runs.len(), 4);
+    invariants(&t);
+
+    // 3. Bytes-capped scrollback (`max_bytes` hit before `max_rows`): reuses evicted rows via `spare`.
+    let mut t = Term::new(Config {
+        cols: 80,
+        rows: 4,
+        scrollback_rows: 1000,
+        scrollback_bytes: 2048,
+        ..Default::default()
+    });
+    // Warm up until the bytes cap has evicted rows and the ring + spare are populated.
+    for i in 0..40 {
+        feed(&mut t, &format!("byte-{i:04}-{}\r\n", "z".repeat(40)));
+    }
+    assert!(t.counts().scrollback_evicted > 0);
+    assert!(t.scrollback().len() < 1000);
+    let allocs_before = t.core.sb.push_allocs;
+    for i in 0..100 {
+        feed(&mut t, &format!("keep-{i:04}-{}\r\n", "z".repeat(40)));
+    }
+    assert_eq!(
+        t.core.sb.push_allocs,
+        allocs_before,
+        "bytes-capped scrollback allocated {} times across 100 pushes",
+        t.core.sb.push_allocs - allocs_before
+    );
+    invariants(&t);
+}
+
+/// An oversized multi-byte cluster line does not stay pinned in a recycled scrollback slot once
+/// evicted by ordinary ASCII lines.
+#[test]
+fn scrollback_oversized_line_buffer_is_not_pinned() {
+    let mut t = Term::new(Config {
+        cols: 200,
+        rows: 3,
+        scrollback_rows: 4,
+        ..Default::default()
+    });
+    // 200 cells * (1 + 12 combining marks * 2 bytes) > 4000 bytes UTF-8 in one row.
+    let cluster = format!("e{}", "\u{0301}".repeat(12));
+    feed(&mut t, &format!("{}\r\n", cluster.repeat(200)));
+    for i in 0..12 {
+        feed(&mut t, &format!("short-{i}\r\n"));
+    }
+    for row in t.scrollback().iter() {
+        assert!(
+            row.text.capacity() <= 2048,
+            "oversized buffer stayed pinned: cap {}",
+            row.text.capacity()
+        );
+    }
+    invariants(&t);
+}
+
+fn assert_terms_equal_cell_by_cell(a: &Term, b: &Term, check_time: bool, ctx: &str) {
+    invariants(a);
+    invariants(b);
+    assert_eq!(a.cursor(), b.cursor(), "{ctx}: cursor");
+    assert_eq!(a.core.last_char, b.core.last_char, "{ctx}: last_char");
+    assert_eq!(a.alt_screen(), b.alt_screen(), "{ctx}: alt_screen");
+    assert_eq!(a.selection(), b.selection(), "{ctx}: selection");
+    for (name, ga, gb) in [
+        ("primary", &a.core.primary, &b.core.primary),
+        ("alt", &a.core.alt, &b.core.alt),
+    ] {
+        assert_eq!(ga.len(), gb.len(), "{ctx}: {name} rows");
+        for r in 0..ga.len() {
+            let (ra, rb) = (ga.row(r), gb.row(r));
+            assert_eq!(ra.cells.len(), rb.cells.len(), "{ctx}: {name} row {r} len");
+            for (c, (ca, cb)) in ra.cells.iter().zip(&rb.cells).enumerate() {
+                assert_eq!(ca, cb, "{ctx}: {name} row {r} col {c}");
+            }
+            assert_eq!(ra.flags, rb.flags, "{ctx}: {name} row {r} flags");
+            assert_eq!(ra.extras, rb.extras, "{ctx}: {name} row {r} extras");
+            if check_time {
+                assert_eq!(ra.time, rb.time, "{ctx}: {name} row {r} time");
+            }
+        }
+    }
+    let (sba, sbb) = (a.scrollback(), b.scrollback());
+    assert_eq!(sba.len(), sbb.len(), "{ctx}: scrollback len");
+    assert_eq!(sba.first_abs(), sbb.first_abs(), "{ctx}: scrollback first_abs");
+    assert_eq!(sba.bytes(), sbb.bytes(), "{ctx}: scrollback bytes");
+    for i in 0..sba.len() {
+        let (ra, rb) = (sba.get(i).unwrap(), sbb.get(i).unwrap());
+        if check_time {
+            assert_eq!(ra, rb, "{ctx}: scrollback row {i}");
+        } else {
+            assert_eq!(
+                (&ra.text, &ra.runs, ra.flags, ra.extras),
+                (&rb.text, &rb.runs, rb.flags, rb.extras),
+                "{ctx}: scrollback row {i}"
+            );
+        }
+    }
+}
+
+enum CorpusToken<'a> {
+    Ascii(&'a str),
+    Raw(&'a [u8]),
+}
+
+/// The ASCII span print path produces the exact same cells, wrap state, cursor, and scrollback as
+/// the per-char print path over a mixed corpus (ASCII, tabs, CR/LF, margin wraps, mid-run SGR,
+/// hyperlinks, wide chars, combining marks, nowrap, insert mode, graphics charset, scroll regions,
+/// alt screen, selection, stale erases, and scrollback eviction).
+#[test]
+fn ascii_span_matches_per_char_over_mixed_corpus() {
+    use CorpusToken::{Ascii, Raw};
+
+    let corpus: &[CorpusToken<'_>] = &[
+        // Fresh (pristine) screen -> ASCII span right across margin + pending wrap.
+        Ascii("0123456789"),
+        Ascii("abcdef"),
+        Raw(b"\t"),
+        Ascii("aftertab"),
+        Raw(b"\r\n"),
+        // Mid-run SGR and OSC 8 hyperlinks.
+        Ascii("plain"),
+        Raw(b"\x1b[1;31m"),
+        Ascii("boldred-wraps-across-margin!"),
+        Raw(b"\x1b[48;2;10;20;30;4:3;58;5;200m"),
+        Ascii("styled"),
+        Raw(b"\x1b]8;;https://example.com/a\x07"),
+        Ascii("linked"),
+        Raw(b"\x1b]8;;\x07\x1b[0m\r\n"),
+        // Wide characters overwritten on left half, right half (spacer), and straddled by ASCII spans.
+        Raw("a修b日本語c😀d".as_bytes()),
+        Raw(b"\x1b[G"),
+        Ascii("X"),
+        Raw(b"\x1b[2G"),
+        Ascii("Y"),
+        Raw(b"\x1b[5G"),
+        Ascii("ZZZ"),
+        Raw(b"\r\n"),
+        // Combining marks right after an ASCII span, including at the right margin (pending wrap).
+        Ascii("012345678e"),
+        Raw("\u{0301}".as_bytes()),
+        Ascii("nextline"),
+        Raw(b"\r\n"),
+        // Autowrap off: ASCII span longer than the row overwrites the last column only.
+        Raw(b"\x1b[?7l"),
+        Ascii("abcdefghijklmno"),
+        Raw(b"\x1b[?7h\r\n"),
+        // Insert mode on/off with ASCII span.
+        Ascii("hello"),
+        Raw(b"\x1b[3G\x1b[4h"),
+        Ascii("XX"),
+        Raw(b"\x1b[4l\r\n"),
+        // DEC Special Graphics charset with ASCII span.
+        Raw(b"\x1b(0"),
+        Ascii("lqk"),
+        Raw(b"\x1b(B"),
+        Ascii("normal"),
+        Raw(b"\r\n"),
+        // Scroll region with wrapping ASCII spans.
+        Raw(b"\x1b[2;4r\x1b[4;1H"),
+        Ascii("in-region-wrapping-past-margin"),
+        Raw(b"\x1b[r\r\n"),
+        // Alternate screen with ASCII spans.
+        Raw(b"\x1b[?1049h\x1b[H"),
+        Ascii("alt-screen-span-wrapping"),
+        Raw(b"\x1b[?1049l"),
+        // Scrollback eviction past `scrollback_rows = 8` with multiple lines and styles.
+        Ascii("scroll-01-wrap-beyond-ten-cols"),
+        Raw(b"\r\n"),
+        Ascii("scroll-02"),
+        Raw(b"\r\n"),
+        Raw(b"\x1b[32m"),
+        Ascii("scroll-03-green-long-line"),
+        Raw(b"\x1b[0m\r\n"),
+        Ascii("scroll-04"),
+        Raw(b"\r\n"),
+        Ascii("scroll-05"),
+        Raw(b"\r\n"),
+        Ascii("scroll-06"),
+        Raw(b"\r\n"),
+        Ascii("scroll-07"),
+        Raw(b"\r\n"),
+        Ascii("scroll-08"),
+        Raw(b"\r\n"),
+        Ascii("scroll-09"),
+        Raw(b"\r\n"),
+        Ascii("scroll-10"),
+        // RIS (grid pristine again) followed immediately by an ASCII span.
+        Raw(b"\x1bc"),
+        Ascii("after-ris-span"),
+    ];
+
+    let mk = || {
+        Term::new(Config {
+            cols: 10,
+            rows: 5,
+            scrollback_rows: 8,
+            ..Default::default()
+        })
+    };
+    let mut span_t = mk();
+    let mut char_t = mk();
+    let mut vte_t = mk();
+    let mut whole = Vec::new();
+
+    for (idx, tok) in corpus.iter().enumerate() {
+        let ts = (idx as u64 + 1) * 10;
+        span_t.core.now = ts;
+        char_t.core.now = ts;
+        match tok {
+            Ascii(s) => {
+                span_t.core.print_ascii_span(s.as_bytes());
+                for &b in s.as_bytes() {
+                    char_t.core.print_char(b as char);
+                }
+                whole.extend_from_slice(s.as_bytes());
+            }
+            Raw(b) => {
+                span_t.advance(b);
+                char_t.advance(b);
+                whole.extend_from_slice(b);
+            }
+        }
+    }
+    span_t.core.settle();
+    char_t.core.settle();
+    vte_t.advance(&whole);
+
+    assert_terms_equal_cell_by_cell(&span_t, &char_t, true, "span vs per-char");
+    assert_terms_equal_cell_by_cell(&span_t, &vte_t, false, "span vs full advance");
+
+    // Also test stale (deferred background erase) + active selection directly before a span.
+    let mut span_s = mk();
+    let mut char_s = mk();
+    for t in [&mut span_s, &mut char_s] {
+        feed(t, "row0\r\nrow1\r\nrow2");
+        feed(t, "\x1b[44m");
+        // Leave rows stale without calling `settle()`, then select row 1 (Chars does not read row cells).
+        t.core.erase_display(2);
+        t.core.goto(0, 0);
+        let l1 = t.line_of(1, 0);
+        t.select_start(Point { line: l1, col: 0 }, SelKind::Chars);
+    }
+    // Span on row 0 only keeps the selection on row 1.
+    span_s.core.print_ascii_span(b"01234");
+    for &b in b"01234" {
+        char_s.core.print_char(b as char);
+    }
+    assert!(span_s.selection().is_some());
+    assert_eq!(span_s.selection(), char_s.selection());
+    // Wrapping into row 1 clears the selection.
+    span_s.core.print_ascii_span(b"56789abc");
+    for &b in b"56789abc" {
+        char_s.core.print_char(b as char);
+    }
+    span_s.core.settle();
+    char_s.core.settle();
+    assert!(span_s.selection().is_none());
+    assert_terms_equal_cell_by_cell(&span_s, &char_s, true, "stale+selection");
+}
+
+/// Randomized cell-by-cell equivalence between `print_ascii_span` and `print_char` across varied
+/// terminal dimensions, wrapping, wide chars, combining marks, SGR, tabs, CR/LF, and modes.
+#[test]
+fn ascii_span_matches_per_char_randomized() {
+    let mut rng = Rng(0x51A4_0005);
+    let raw_ops: &[&[u8]] = &[
+        b"\r\n",
+        b"\n",
+        b"\r",
+        b"\t",
+        b"\x08",
+        b"\x1b[31m",
+        b"\x1b[44m",
+        b"\x1b[1;4m",
+        b"\x1b[0m",
+        b"\x1b[?7l",
+        b"\x1b[?7h",
+        b"\x1b[4h",
+        b"\x1b[4l",
+        b"\x1b(0",
+        b"\x1b(B",
+        b"\x1b[H",
+        b"\x1b[2;3H",
+        b"\x1b[K",
+        b"\x1b[2J",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        "修".as_bytes(),
+        "日本語".as_bytes(),
+        "e\u{0301}".as_bytes(),
+        "\u{0301}".as_bytes(),
+        "😀".as_bytes(),
+    ];
+    for round in 0..40 {
+        let cols = 2 + rng.below(35) as usize;
+        let rows = 1 + rng.below(10) as usize;
+        let mk = || {
+            Term::new(Config {
+                cols,
+                rows,
+                scrollback_rows: 8,
+                ..Default::default()
+            })
+        };
+        let mut span_t = mk();
+        let mut char_t = mk();
+        for _ in 0..120 {
+            if rng.below(2) == 0 {
+                let len = 1 + rng.below(60) as usize;
+                let buf: Vec<u8> = (0..len).map(|_| b' ' + (rng.below(95) as u8)).collect();
+                span_t.core.print_ascii_span(&buf);
+                for &b in &buf {
+                    char_t.core.print_char(b as char);
+                }
+            } else {
+                let op = *rng.pick(raw_ops);
+                span_t.advance(op);
+                char_t.advance(op);
+            }
+        }
+        span_t.core.settle();
+        char_t.core.settle();
+        assert_terms_equal_cell_by_cell(
+            &span_t,
+            &char_t,
+            true,
+            &format!("round {round} ({cols}x{rows})"),
+        );
+    }
+}
