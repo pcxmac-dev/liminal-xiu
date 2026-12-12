@@ -61,6 +61,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       XIU_GPU_REQUIRED: "1"
+      XIU_DRAW_GOLDENS_REQUIRED: "1"
       LIMINAL_XIU_BACKEND: ${{ matrix.backend }}
       GALLIUM_DRIVER: llvmpipe
     defaults:
@@ -136,6 +137,12 @@ jobs:
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
           LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: xiu-draw-failures-${{ matrix.os }}-${{ matrix.backend }}
+          path: xiu/target/xiu-draw-failures/
+          if-no-files-found: ignore
 
   # Liminal Xiu for a browser (0.22.0): the same app for wasm32-unknown-unknown (wgpu's WebGPU and WebGL), bound by the
   # wasm-bindgen CLI of the version xiu/Cargo.lock holds, written by xiu/build_web.py where the login serves it (/xiu/)
@@ -175,6 +182,8 @@ jobs:
       - run: cargo build -p xiu-term -p xiu-stream --target wasm32-unknown-unknown --locked
         working-directory: xiu
       - run: cargo build -p xiu-draw --target wasm32-unknown-unknown --locked
+        working-directory: xiu
+      - run: cargo build -p xiu-draw --no-default-features --target wasm32-unknown-unknown --locked
         working-directory: xiu
       - run: python xiu/build_web.py
       # each check its own command under set -e (a `test` inside an && list that is not the last command fails nothing)
