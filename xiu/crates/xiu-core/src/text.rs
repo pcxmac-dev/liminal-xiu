@@ -7,7 +7,7 @@
 //! grapheme Unicode gives no width (a lone combining mark, a zero-width space) still takes one
 //! column, so that the cursor can stand on it and nothing is drawn on top of its neighbour.
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 /// The columns one grapheme takes: 2 when it is wide, else 1.
@@ -20,16 +20,76 @@ pub fn str_width(text: &str) -> usize {
     text.graphemes(true).map(grapheme_width).sum()
 }
 
+enum Cells<'a> {
+    Ascii {
+        text: &'a str,
+        pos: usize,
+    },
+    Unicode {
+        graphemes: Graphemes<'a>,
+        col: usize,
+    },
+}
+
+impl<'a> Iterator for Cells<'a> {
+    type Item = (usize, &'a str, usize);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Ascii { text, pos } => {
+                let i = *pos;
+                if i >= text.len() {
+                    return None;
+                }
+                *pos = i + 1;
+                Some((i, &text[i..i + 1], 1))
+            }
+            Self::Unicode { graphemes, col } => {
+                let g = graphemes.next()?;
+                let width = grapheme_width(g);
+                let at = *col;
+                *col += width;
+                Some((at, g, width))
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Ascii { text, pos } => {
+                let rem = text.len() - *pos;
+                (rem, Some(rem))
+            }
+            Self::Unicode { graphemes, .. } => graphemes.size_hint(),
+        }
+    }
+}
+
+fn is_printable_ascii(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+}
+
+fn cells_unicode(text: &str) -> Cells<'_> {
+    Cells::Unicode {
+        graphemes: text.graphemes(true),
+        col: 0,
+    }
+}
+
+fn cells_iter(text: &str) -> Cells<'_> {
+    if is_printable_ascii(text) {
+        Cells::Ascii { text, pos: 0 }
+    } else {
+        cells_unicode(text)
+    }
+}
+
 /// Each grapheme of a row's text with the column it starts at and its width, for drawing the
 /// row cell by cell.
 pub fn cells(text: &str) -> impl Iterator<Item = (usize, &str, usize)> {
-    let mut col = 0;
-    text.graphemes(true).map(move |g| {
-        let width = grapheme_width(g);
-        let at = col;
-        col += width;
-        (at, g, width)
-    })
+    cells_iter(text)
 }
 
 /// Where one grapheme of a wrapped string lands: its byte range in the string, and its row and
@@ -159,6 +219,54 @@ mod tests {
     fn cells_place_each_grapheme_by_its_width() {
         let placed: Vec<(usize, &str, usize)> = cells("a修b").collect();
         assert_eq!(placed, [(0, "a", 1), (1, "修", 2), (3, "b", 1)]);
+    }
+
+    #[test]
+    fn ascii_cells_match_unicode_path_over_printable_tabs_and_controls() {
+        let all_printable: String = (0x20u8..=0x7Eu8).map(char::from).collect();
+        let wide_row = "abcXYZ012!@# ".repeat(16);
+        for sample in [
+            "",
+            " ",
+            "hello world",
+            all_printable.as_str(),
+            wide_row.as_str(),
+        ] {
+            assert!(
+                matches!(cells_iter(sample), Cells::Ascii { .. }),
+                "expected ASCII fast path for {sample:?}"
+            );
+            let fast: Vec<_> = cells(sample).collect();
+            let slow: Vec<_> = cells_unicode(sample).collect();
+            assert_eq!(fast, slow, "mismatch for {sample:?}");
+        }
+
+        // Tabs and control characters (including CRLF and DEL) keep the Unicode path's handling.
+        let all_controls: String = (0x00u8..=0x1Fu8)
+            .chain(std::iter::once(0x7Fu8))
+            .map(char::from)
+            .collect();
+        for sample in [
+            "\t",
+            "a\tb\tc",
+            "\r\n",
+            "line1\r\nline2",
+            "a\nb\rc",
+            "\x00a\x07b\x08c\x1b[31mred\x1b[0m\x7f",
+            all_controls.as_str(),
+        ] {
+            assert!(
+                matches!(cells_iter(sample), Cells::Unicode { .. }),
+                "control characters must keep the Unicode path for {sample:?}"
+            );
+            let got: Vec<_> = cells(sample).collect();
+            let expected: Vec<_> = cells_unicode(sample).collect();
+            assert_eq!(got, expected, "mismatch for {sample:?}");
+        }
+        assert_eq!(
+            cells("a\r\nb").collect::<Vec<_>>(),
+            [(0, "a", 1), (1, "\r\n", 1), (2, "b", 1)]
+        );
     }
 
     #[test]

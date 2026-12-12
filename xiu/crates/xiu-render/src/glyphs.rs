@@ -125,11 +125,21 @@ impl SourceMemo {
         }
         let previous = self.previous.remove_entry(key);
         if self.recent.len() >= self.cells {
-            self.previous = std::mem::take(&mut self.recent);
+            self.previous.clear();
+            std::mem::swap(&mut self.recent, &mut self.previous);
         }
         let (label, source) = previous.unwrap_or_else(|| (key.into(), shape()));
         self.recent.insert(label, source);
         source
+    }
+
+    fn prepare_cells(&mut self, cells: usize) {
+        // Keep the preceding prepare (including warm validation) available as
+        // the new grid is walked. Decisions unused for two prepares fall out.
+        // Clear and swap instead of taking so both maps keep their backing allocations.
+        self.previous.clear();
+        std::mem::swap(&mut self.recent, &mut self.previous);
+        self.cells = cells.max(1);
     }
 }
 
@@ -175,10 +185,7 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
     }
 
     fn prepare_cells(&mut self, cells: usize) {
-        // Keep the preceding prepare (including warm validation) available as
-        // the new grid is walked. Decisions unused for two prepares fall out.
-        self.resolved.previous = std::mem::take(&mut self.resolved.recent);
-        self.resolved.cells = cells.max(1);
+        self.resolved.prepare_cells(cells);
     }
     fn cell(&self) -> CellSize {
         match &self.font {
@@ -561,6 +568,30 @@ mod tests {
             }
         }
         assert_eq!(glyphs.font().unwrap().shapes, grid.len());
+    }
+
+    #[test]
+    fn prepare_cells_reuses_memo_backing_allocation() {
+        let mut glyphs = Layered::new(Some(StubFont::default()), MissingBoxes::new(1.0));
+        let chars: Vec<String> = (b'!'..=b'~')
+            .map(|b| char::from(b).to_string())
+            .collect();
+        for _ in 0..2 {
+            glyphs.prepare_cells(chars.len());
+            for g in &chars {
+                glyphs.source(g);
+            }
+        }
+        let cap_before = glyphs.resolved.previous.capacity();
+        assert!(cap_before >= chars.len());
+        glyphs.prepare_cells(chars.len());
+        assert_eq!(glyphs.resolved.recent.capacity(), cap_before);
+        assert!(glyphs.resolved.recent.is_empty());
+        assert_eq!(glyphs.resolved.previous.len(), chars.len());
+        for g in &chars {
+            glyphs.source(g);
+        }
+        assert_eq!(glyphs.font().unwrap().shapes, chars.len());
     }
 
     /// The browser's canvas as the selection sees it: 7 everywhere, and the baseline it was given.

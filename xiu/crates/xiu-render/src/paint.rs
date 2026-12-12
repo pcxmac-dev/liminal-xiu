@@ -6,6 +6,7 @@
 //! in the text's pass the cursor and the underlines as solid boxes and every grapheme in its cells,
 //! through Xiu's shared glyph cache.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use xiu_core::controls::Chrome;
 use xiu_core::grid::{CellSize, Margins, cell_origin, grid_size, margins};
@@ -100,7 +101,10 @@ pub struct CellQuad {
 /// underlines first (solid boxes), then each character in its cells, the one under the cursor
 /// in the background's colour. A space draws nothing.
 pub fn lay_out(view: &View, cell: CellSize, margins: Margins, scale: f64) -> Vec<CellQuad> {
-    let mut drawn = Vec::new();
+    let estimated: usize = usize::from(view.cursor.is_some())
+        + view.underlines.len()
+        + view.rows.iter().map(|r| r.text.len()).sum::<usize>();
+    let mut drawn = Vec::with_capacity(estimated);
     let boxed = |row: usize, col: usize, cols: usize, top: u32, height: u32, rgb: Rgb| {
         let (x, y) = cell_origin(row, col, cell, margins);
         CellQuad {
@@ -160,6 +164,7 @@ pub fn lay_out(view: &View, cell: CellSize, margins: Margins, scale: f64) -> Vec
 #[derive(Debug, Default)]
 pub struct PrepareCache {
     last: Option<(View, (u32, u32), f64)>,
+    valid: bool,
 }
 
 impl PrepareCache {
@@ -169,18 +174,25 @@ impl PrepareCache {
             return false;
         }
         self.last = Some((view.clone(), size, scale));
+        self.valid = true;
         true
     }
 
     fn matches(&self, view: &View, size: (u32, u32), scale: f64) -> bool {
-        self.last
-            .as_ref()
-            .is_some_and(|(v, s, k)| v == view && *s == size && *k == scale)
+        self.valid
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(v, s, k)| v == view && *s == size && *k == scale)
     }
 
     /// Invalidates prepared geometry.
     pub fn forget(&mut self) {
-        self.last = None;
+        self.valid = false;
+    }
+
+    fn view(&self) -> Option<&View> {
+        self.last.as_ref().map(|(v, _, _)| v)
     }
 
     /// A frame's text: `prepare` runs only when the text must be prepared, and when it fails the
@@ -204,14 +216,85 @@ impl PrepareCache {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolved {
+    Placed(Placement),
+    Full,
+    Skipped,
+}
+
+/// Per-frame resolution for one non-ASCII or non-printable grapheme, keyed by cell width
+/// (`xiu_core::text::cells` yields 1 or 2).
+#[derive(Clone, Copy, Default)]
+struct FrameEntry {
+    narrow: Option<Resolved>,
+    wide: Option<Resolved>,
+}
+
+impl FrameEntry {
+    fn get(self, width: usize) -> Option<Resolved> {
+        match width {
+            1 => self.narrow,
+            2 => self.wide,
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, width: usize, resolved: Resolved) {
+        match width {
+            1 => self.narrow = Some(resolved),
+            2 => self.wide = Some(resolved),
+            _ => {}
+        }
+    }
+}
+
+/// Resolves each distinct `(grapheme, width)` at most once per frame: printable ASCII
+/// `0x20..=0x7E` of width 1 hits a 128-entry direct table, and everything else uses the
+/// reusable `non_ascii` map.
+fn resolve_frame_glyph(
+    ascii: &mut [Option<Resolved>; 128],
+    non_ascii: &mut HashMap<Box<str>, FrameEntry>,
+    grapheme: &str,
+    width: usize,
+    resolve: impl FnOnce() -> Resolved,
+) -> Resolved {
+    if let (&[b @ 0x20..=0x7E], 1) = (grapheme.as_bytes(), width) {
+        let idx = usize::from(b);
+        if let Some(resolved) = ascii[idx] {
+            return resolved;
+        }
+        let resolved = resolve();
+        ascii[idx] = Some(resolved);
+        return resolved;
+    }
+    if width == 1 || width == 2 {
+        if let Some(resolved) = non_ascii.get(grapheme).and_then(|e| e.get(width)) {
+            return resolved;
+        }
+        let resolved = resolve();
+        if let Some(entry) = non_ascii.get_mut(grapheme) {
+            entry.set(width, resolved);
+        } else {
+            let mut entry = FrameEntry::default();
+            entry.set(width, resolved);
+            non_ascii.insert(grapheme.into(), entry);
+        }
+        return resolved;
+    }
+    resolve()
+}
+
 /// Terminal geometry and the placements it last referenced.
 pub struct Painter {
     glyphs: Box<dyn GlyphSource>,
     placements: HashMap<GlyphKey, Placement>,
+    frame_glyphs: HashMap<Box<str>, FrameEntry>,
     text: Text,
     format: wgpu::TextureFormat,
     scale: f64,
-    drawn: Vec<CellQuad>,
+    drawn: OnceCell<Vec<CellQuad>>,
+    drawn_metrics: Option<(CellSize, Margins, f64)>,
     /// The scheme drawn behind the text, run by its host: none until the app gives the painter its
     /// schemes ([`Painter::set_schemes`]).
     host: Host,
@@ -222,6 +305,8 @@ pub struct Painter {
     text_listeners: Vec<TextShown>,
     prepared: PrepareCache,
     warned_full: bool,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    cache_lookups: usize,
 }
 
 impl Painter {
@@ -238,10 +323,12 @@ impl Painter {
         Painter {
             glyphs,
             placements: HashMap::new(),
+            frame_glyphs: HashMap::new(),
             text,
             format,
             scale,
-            drawn: Vec::new(),
+            drawn: OnceCell::new(),
+            drawn_metrics: None,
             host: Host::new(
                 &Gpu {
                     device,
@@ -256,6 +343,8 @@ impl Painter {
             text_listeners: Vec::new(),
             prepared: PrepareCache::default(),
             warned_full: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            cache_lookups: 0,
         }
     }
 
@@ -317,48 +406,151 @@ impl Painter {
         size: (u32, u32),
         view: &View,
     ) -> Result<(), String> {
-        self.drawn = lay_out(view, self.cell(), self.margins(), self.scale);
+        let cell = self.cell();
+        let margins = self.margins();
+        let scale = self.scale;
+        let srgb = self.format.is_srgb();
+        self.drawn.take();
+        self.drawn_metrics = Some((cell, margins, scale));
         self.placements.clear();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            self.cache_lookups = 0;
+        }
         let (cols, rows) = self.grid(size);
         self.glyphs.prepare_cells(cols.saturating_mul(rows));
-        let strike = strike(self.glyphs.as_ref(), self.scale);
-        let mut quads = Vec::with_capacity(self.drawn.len());
-        let mut full = 0;
-        let mut skipped = 0;
-        for q in &self.drawn {
-            if q.left >= size.0 as f32 || q.top >= size.1 as f32 {
+        let strike = strike(self.glyphs.as_ref(), scale);
+
+        let visible_bytes: usize = view
+            .rows
+            .iter()
+            .take(rows.saturating_add(1))
+            .map(|row| row.text.len())
+            .sum();
+        let mut quads = Vec::with_capacity(
+            usize::from(view.cursor.is_some()) + view.underlines.len() + visible_bytes,
+        );
+        let tint_of = |(r, g, b): Rgb| {
+            let [r, g, b] = Theme::colour([r, g, b], srgb);
+            [r, g, b, 1.0]
+        };
+
+        if let Some(c) = view.cursor {
+            let (x, y) = cell_origin(c.row, c.col, cell, margins);
+            let (left, top) = (x as f32, y as f32);
+            if left < size.0 as f32 && top < size.1 as f32 {
+                quads.push(Quad {
+                    rect: [
+                        left,
+                        top,
+                        (c.width as u32 * cell.width) as f32,
+                        cell.height as f32,
+                    ],
+                    tint: tint_of(CURSOR),
+                    placement: None,
+                });
+            }
+        }
+
+        // an underline one pixel thick at scale 1, two at scale 2
+        let thickness = scale.max(1.0).round() as u32;
+        let underline_top = cell.height.saturating_sub(thickness);
+        for u in &view.underlines {
+            let (x, y) = cell_origin(u.row, u.col, cell, margins);
+            let (left, top) = (x as f32, (y + underline_top) as f32);
+            if left >= size.0 as f32 || top >= size.1 as f32 {
                 continue;
             }
-            let mut placement = None;
-            if let Some(g) = q.grapheme.as_deref() {
-                let source = self.glyphs.source(g);
-                let mut key = terminal_key(strike, g, [q.width as u16, q.height as u16], source);
-                key.kind = self.glyphs.kind(g);
-                match cache.get(device, &key, &mut |k: &GlyphKey| {
-                    bitmap(self.glyphs.as_mut(), g, k)
-                }) {
-                    Ok(p) => {
-                        placement = Some(p);
-                        self.placements.insert(key, p);
-                    }
-                    Err(CacheError::Full) => {
+            let kind = view.rows.get(u.row).map_or(LineKind::Input, |r| r.kind);
+            quads.push(Quad {
+                rect: [
+                    left,
+                    top,
+                    (u.width as u32 * cell.width) as f32,
+                    thickness as f32,
+                ],
+                tint: tint_of(line_colour(kind)),
+                placement: None,
+            });
+        }
+
+        let cursor_fg = tint_of(BACKGROUND);
+        let mut ascii: [Option<Resolved>; 128] = [None; 128];
+        self.frame_glyphs.clear();
+        let frame_glyphs = &mut self.frame_glyphs;
+        let glyphs = self.glyphs.as_mut();
+        let placements = &mut self.placements;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let cache_lookups = &mut self.cache_lookups;
+        let mut full = 0;
+        let mut skipped = 0;
+
+        for (r, row) in view.rows.iter().enumerate() {
+            let row_y = margins.top + r as u32 * cell.height;
+            let top = row_y as f32;
+            if top >= size.1 as f32 {
+                continue;
+            }
+            let row_tint = tint_of(line_colour(row.kind));
+            let cursor_col = view.cursor.and_then(|c| (c.row == r).then_some(c.col));
+            for (col, grapheme, width) in cells(&row.text) {
+                match grapheme.as_bytes() {
+                    [b' '] => continue,
+                    [b] if b.is_ascii_graphic() => {}
+                    _ if grapheme.trim().is_empty() => continue,
+                    _ => {}
+                }
+                let left = (margins.left + col as u32 * cell.width) as f32;
+                if left >= size.0 as f32 {
+                    continue;
+                }
+                let quad_w = (width as u32 * cell.width) as f32;
+                let quad_h = cell.height as f32;
+                let cell_px = [quad_w as u16, quad_h as u16];
+                let resolved =
+                    resolve_frame_glyph(&mut ascii, frame_glyphs, grapheme, width, || {
+                        let source = glyphs.source(grapheme);
+                        let mut key = terminal_key(strike, grapheme, cell_px, source);
+                        key.kind = glyphs.kind(grapheme);
+                        #[cfg(all(test, not(target_arch = "wasm32")))]
+                        {
+                            *cache_lookups += 1;
+                        }
+                        match cache.get(device, &key, &mut |k: &GlyphKey| {
+                            bitmap(glyphs, grapheme, k)
+                        }) {
+                            Ok(p) => {
+                                placements.insert(key, p);
+                                Resolved::Placed(p)
+                            }
+                            Err(CacheError::Full) => Resolved::Full,
+                            Err(_) => Resolved::Skipped,
+                        }
+                    });
+                let placement = match resolved {
+                    Resolved::Placed(p) => Some(p),
+                    Resolved::Full => {
                         full += 1;
                         continue;
                     }
-                    Err(_) => {
+                    Resolved::Skipped => {
                         skipped += 1;
                         continue;
                     }
-                }
+                };
+                let tint = if cursor_col == Some(col) {
+                    cursor_fg
+                } else {
+                    row_tint
+                };
+                quads.push(Quad {
+                    rect: [left, top, quad_w, quad_h],
+                    tint,
+                    placement,
+                });
             }
-            let (r, g, b) = q.color;
-            let [r, g, b] = Theme::colour([r, g, b], self.format.is_srgb());
-            quads.push(Quad {
-                rect: [q.left, q.top, q.width, q.height],
-                tint: [r, g, b, 1.0],
-                placement,
-            });
         }
+
         self.text.upload_terminal(device, queue, cache, size, quads);
         if full > 0 && !self.warned_full {
             log::warn!("terminal atlas capacity exceeded, skipped {full} cells");
@@ -475,7 +667,16 @@ impl Painter {
 
     /// The boxes the last view was laid out as (for tests and logs).
     pub fn laid_out(&self) -> &[CellQuad] {
-        &self.drawn
+        self.drawn
+            .get_or_init(|| {
+                let (Some(view), Some((cell, margins, scale))) =
+                    (self.prepared.view(), self.drawn_metrics)
+                else {
+                    return Vec::new();
+                };
+                lay_out(view, cell, margins, scale)
+            })
+            .as_slice()
     }
 }
 
@@ -703,5 +904,256 @@ mod tests {
                 assert_ne!(line_colour(*a), line_colour(*b), "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn resolve_frame_glyph_deduplicates_ascii_and_reuses_non_ascii_map() {
+        let fake_placement = |id: u32| Placement {
+            kind: xiu_glyphs::Kind::Mask,
+            page: 0,
+            origin: [id, 0],
+            size: [10, 20],
+            left: 0,
+            top: 0,
+        };
+        let mut ascii: [Option<Resolved>; 128] = [None; 128];
+        let mut non_ascii: HashMap<Box<str>, FrameEntry> = HashMap::new();
+        let mut resolves = 0u32;
+        let alphabet: Vec<String> = (0x21u8..=0x60u8)
+            .map(|b| char::from(b).to_string())
+            .collect();
+        assert_eq!(alphabet.len(), 64);
+
+        for i in 0..(200 * 60) {
+            let g = &alphabet[i % 64];
+            let res = resolve_frame_glyph(&mut ascii, &mut non_ascii, g, 1, || {
+                resolves += 1;
+                Resolved::Placed(fake_placement(u32::from(g.as_bytes()[0])))
+            });
+            assert_eq!(
+                res,
+                Resolved::Placed(fake_placement(u32::from(g.as_bytes()[0])))
+            );
+        }
+        assert!(resolves <= 64);
+        assert_eq!(resolves, 64);
+        assert!(non_ascii.is_empty());
+
+        // Non-ASCII and control glyphs share the reusable map keyed by (grapheme, width).
+        let mut non_ascii_resolves = 0u32;
+        for _ in 0..50 {
+            let r1 = resolve_frame_glyph(&mut ascii, &mut non_ascii, "修", 2, || {
+                non_ascii_resolves += 1;
+                Resolved::Placed(fake_placement(1000))
+            });
+            let r2 = resolve_frame_glyph(&mut ascii, &mut non_ascii, "λ", 1, || {
+                non_ascii_resolves += 1;
+                Resolved::Placed(fake_placement(1001))
+            });
+            let r3 = resolve_frame_glyph(&mut ascii, &mut non_ascii, "\x07", 1, || {
+                non_ascii_resolves += 1;
+                Resolved::Placed(fake_placement(1002))
+            });
+            assert_eq!(r1, Resolved::Placed(fake_placement(1000)));
+            assert_eq!(r2, Resolved::Placed(fake_placement(1001)));
+            assert_eq!(r3, Resolved::Placed(fake_placement(1002)));
+        }
+        assert_eq!(non_ascii_resolves, 3);
+        let cap = non_ascii.capacity();
+        assert!(cap >= 3);
+        non_ascii.clear();
+        assert_eq!(non_ascii.capacity(), cap);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn prepare_resolves_each_distinct_glyph_once_on_a_200x60_ascii_view() {
+        use crate::glyphs::MissingBoxes;
+        use std::{cell::Cell, rc::Rc};
+        use xiu_core::controls::Host as ChromeHost;
+
+        struct CountingSource {
+            inner: MissingBoxes,
+            source_calls: Rc<Cell<usize>>,
+            rasterize_calls: Rc<Cell<usize>>,
+        }
+
+        impl GlyphSource for CountingSource {
+            fn cell(&self) -> CellSize {
+                self.inner.cell()
+            }
+            fn set_scale(&mut self, scale: f64) {
+                self.inner.set_scale(scale);
+            }
+            fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+                self.rasterize_calls.set(self.rasterize_calls.get() + 1);
+                self.inner.rasterize(grapheme, width, height)
+            }
+            fn source(&mut self, grapheme: &str) -> [u8; 32] {
+                self.source_calls.set(self.source_calls.get() + 1);
+                self.inner.source(grapheme)
+            }
+            fn describe(&self) -> String {
+                "counting test source".into()
+            }
+        }
+
+        let Some(xiu_draw::HeadlessDevice { device, queue, .. }) = xiu_draw::headless_device()
+        else {
+            return;
+        };
+        let source_calls = Rc::new(Cell::new(0));
+        let rasterize_calls = Rc::new(Cell::new(0));
+        let source = Box::new(CountingSource {
+            inner: MissingBoxes::new(1.0),
+            source_calls: source_calls.clone(),
+            rasterize_calls: rasterize_calls.clone(),
+        });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut cache = GlyphCache::for_renderer(&device, &queue);
+        let mut painter = Painter::new(&device, &queue, &cache, format, source, 1.0);
+
+        let cell = painter.cell();
+        let margins = painter.margins();
+        let size = (
+            margins.left + 200 * cell.width + margins.right,
+            margins.top + 60 * cell.height + margins.bottom,
+        );
+        assert_eq!(painter.grid(size), (200, 60));
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("xiu prepare dedup test target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let alphabet: Vec<u8> = (0x21u8..=0x60u8).collect();
+        assert_eq!(alphabet.len(), 64);
+        let mut rows = Vec::with_capacity(60);
+        for r in 0..60 {
+            let mut text = String::with_capacity(200);
+            for c in 0..200 {
+                text.push(char::from(alphabet[(r * 200 + c) % 64]));
+            }
+            rows.push(ViewRow {
+                text,
+                kind: LineKind::Output,
+            });
+        }
+        let view = View {
+            rows,
+            cursor: None,
+            underlines: Vec::new(),
+        };
+        let chrome = Chrome::at_start(true, ChromeHost::Native);
+
+        // Cold 200x60 frame: 12,000 visible cells over 64 distinct printable ASCII characters.
+        cache.begin_frame();
+        assert!(painter.paint(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            &view,
+            None,
+            chrome,
+        ));
+        assert!(
+            source_calls.get() <= 64,
+            "expected <= 64 source() calls, got {}",
+            source_calls.get()
+        );
+        assert_eq!(source_calls.get(), 64);
+        assert!(
+            painter.cache_lookups <= 64,
+            "expected <= 64 cache lookups, got {}",
+            painter.cache_lookups
+        );
+        assert_eq!(painter.cache_lookups, 64);
+        assert_eq!(rasterize_calls.get(), 64);
+        assert_eq!(painter.placements.len(), 64);
+        assert!(
+            painter.drawn.get().is_none(),
+            "hot prepare path must not eagerly build CellQuad / Box<str> entries"
+        );
+
+        // Warm changed frame (1 character edited within the same 64-char alphabet):
+        // still <= 64 source() calls and <= 64 cache lookups, with 0 rasterizations.
+        let mut edited = view.clone();
+        edited.rows[0].text.replace_range(..1, "\"");
+        source_calls.set(0);
+        rasterize_calls.set(0);
+        cache.begin_frame();
+        assert!(painter.paint(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            &edited,
+            None,
+            chrome,
+        ));
+        assert!(source_calls.get() <= 64);
+        assert_eq!(source_calls.get(), 64);
+        assert!(painter.cache_lookups <= 64);
+        assert_eq!(painter.cache_lookups, 64);
+        assert_eq!(rasterize_calls.get(), 0);
+        assert!(painter.drawn.get().is_none());
+
+        // `laid_out()` lazily matches `lay_out()` exactly.
+        let expected = lay_out(&edited, cell, margins, painter.scale());
+        let actual = painter.laid_out();
+        assert_eq!(actual.len(), 12_000);
+        let project = |q: &CellQuad| {
+            (
+                q.grapheme.as_deref(),
+                q.left,
+                q.top,
+                q.width,
+                q.height,
+                q.color,
+            )
+        };
+        assert!(
+            actual.len() == expected.len()
+                && actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| project(a) == project(b))
+        );
+
+        // Non-ASCII repeated graphemes also resolve once per distinct (grapheme, width).
+        let unicode_view = View {
+            rows: vec![row(&"修λ".repeat(20), LineKind::Input); 10],
+            cursor: None,
+            underlines: Vec::new(),
+        };
+        source_calls.set(0);
+        cache.begin_frame();
+        assert!(painter.paint(
+            &device,
+            &queue,
+            &mut cache,
+            &target_view,
+            size,
+            &unicode_view,
+            None,
+            chrome,
+        ));
+        assert_eq!(source_calls.get(), 2);
+        assert_eq!(painter.cache_lookups, 2);
+        assert!(painter.frame_glyphs.capacity() >= 2);
     }
 }
