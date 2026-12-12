@@ -3,7 +3,7 @@
 
 use crate::cell::{CLUSTER_BIT, Cell, flags};
 use crate::grid::WRAPPED;
-use crate::scrollback::{Tables, compact_within};
+use crate::scrollback::Tables;
 use crate::tables::{CLUSTER_MAX, Extra, Link};
 use crate::term::{Charset, Core, Cursor, Modes, Saved, reset_tabs};
 
@@ -63,26 +63,24 @@ impl Core {
         // the common case first: printable ASCII in ASCII, no pending wrap, no insert mode, no selection, a screen
         // with no row erased to another blank and not yet written and not new from RIS (review M3), over a cell that
         // is not half of a wide character
-        if (' '..='~').contains(&c)
-            && self.cur.g[self.cur.gl] == Charset::Ascii
-            && !self.cur.pending
-            && !self.modes.insert
-            && self.selection.is_none()
-            && if self.alt_on {
-                self.alt.is_ready()
-            } else {
-                self.primary.is_ready()
-            }
+        let g = if self.alt_on {
+            &mut self.alt
+        } else {
+            &mut self.primary
+        };
+        if ((c as u32).wrapping_sub(0x20) < 95)
+            & (self.cur.g[self.cur.gl & 1] == Charset::Ascii)
+            & !self.cur.pending
+            & !self.modes.insert
+            & self.selection.is_none()
+            & g.is_ready()
         {
             let (col, cols, pen) = (self.cur.col, self.cols, self.cur.pen);
             let (damage, now, row) = (self.damage, self.now, self.cur.row);
-            let r = if self.alt_on {
-                self.alt.row_mut_at(row, col)
-            } else {
-                self.primary.row_mut_at(row, col)
-            };
-            let cell = &mut r.cells[col];
-            if cell.flags & (flags::WIDE | flags::SPACER) == 0 {
+            if let Some((r, need_wide_check)) = g.row_mut_ascii(row, col)
+                && let Some(cell) = r.cells.get_mut(col)
+                && (!need_wide_check || cell.flags & (flags::WIDE | flags::SPACER) == 0)
+            {
                 *cell = Cell {
                     ch: c as u32,
                     fg: pen.fg,
@@ -91,7 +89,7 @@ impl Core {
                     extra: pen.extra,
                 };
                 r.damage = damage;
-                if r.time == 0 {
+                if now != 0 && r.time == 0 {
                     r.time = now;
                 }
                 self.last_char = Some(c);
@@ -103,7 +101,14 @@ impl Core {
                 return;
             }
         }
-        let c = if self.cur.g[self.cur.gl] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
+        self.print_char_slow(c);
+    }
+
+    #[inline(never)]
+    fn print_char_slow(&mut self, c: char) {
+        let c = if self.cur.g[self.cur.gl & 1] == Charset::Graphics
+            && ('\x5f'..='\x7e').contains(&c)
+        {
             GRAPHICS[c as usize - 0x5f]
         } else {
             c
@@ -113,6 +118,114 @@ impl Core {
             self.print_zero_width(c);
         } else {
             self.print_cell(c, w);
+        }
+    }
+
+    /// Writes a run of printable ASCII bytes (`0x20..=0x7E`) with the current pen as one span per row
+    /// (width 1 known, no per-char width lookup or grapheme work). Ready for Ground-state ASCII run
+    /// dispatch from `osc.rs`/`term.rs` once `term.rs` is free to edit, and pinned cell-by-cell against
+    /// [`Core::print_char`] in tests.
+    #[allow(dead_code)]
+    pub(crate) fn print_ascii_span(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        debug_assert!(bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)));
+        if self.cur.g[self.cur.gl & 1] != Charset::Ascii || self.modes.insert {
+            for &b in bytes {
+                self.print_char(b as char);
+            }
+            return;
+        }
+        let pen = self.cur.pen;
+        let template = Cell {
+            ch: 0,
+            fg: pen.fg,
+            bg: pen.bg,
+            flags: pen.flags,
+            extra: pen.extra,
+        };
+        let (cols, damage, now) = (self.cols, self.damage, self.now);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if self.cur.pending {
+                if self.modes.autowrap {
+                    self.wrap_line();
+                } else {
+                    self.cur.pending = false;
+                }
+            }
+            let (row, col) = (self.cur.row, self.cur.col);
+            let avail = cols - col;
+            if !self.modes.autowrap && rest.len() > avail {
+                // Without autowrap, characters past the last column repeatedly overwrite `cols - 1`.
+                if self.grid().row_has_wide(row) {
+                    let occ = self.grid().occ(row);
+                    if col < occ {
+                        self.clear_pair_at(row, col);
+                    }
+                    if cols - 1 < occ {
+                        self.clear_pair_at(row, cols - 1);
+                    }
+                }
+                let r = self.grid_mut().row_mut_upto_narrow(row, cols);
+                let prefix = avail - 1;
+                for (cell, &b) in r.cells[col..col + prefix].iter_mut().zip(&rest[..prefix]) {
+                    *cell = Cell {
+                        ch: b as u32,
+                        ..template
+                    };
+                }
+                let last = rest[rest.len() - 1];
+                r.cells[cols - 1] = Cell {
+                    ch: last as u32,
+                    ..template
+                };
+                r.damage = damage;
+                if now != 0 && r.time == 0 {
+                    r.time = now;
+                }
+                if self.selection.is_some() {
+                    self.selection_touched(row);
+                }
+                self.last_char = Some(last as char);
+                self.cur.col = cols - 1;
+                self.cur.pending = false;
+                break;
+            }
+            let k = rest.len().min(avail);
+            if self.grid().row_has_wide(row) {
+                let occ = self.grid().occ(row);
+                if col < occ {
+                    self.clear_pair_at(row, col);
+                }
+                let last_col = col + k - 1;
+                if last_col != col && last_col < occ {
+                    self.clear_pair_at(row, last_col);
+                }
+            }
+            let r = self.grid_mut().row_mut_upto_narrow(row, col + k);
+            for (cell, &b) in r.cells[col..col + k].iter_mut().zip(&rest[..k]) {
+                *cell = Cell {
+                    ch: b as u32,
+                    ..template
+                };
+            }
+            r.damage = damage;
+            if now != 0 && r.time == 0 {
+                r.time = now;
+            }
+            if self.selection.is_some() {
+                self.selection_touched(row);
+            }
+            self.last_char = Some(rest[k - 1] as char);
+            if col + k >= cols {
+                self.cur.col = cols - 1;
+                self.cur.pending = self.modes.autowrap;
+            } else {
+                self.cur.col = col + k;
+            }
+            rest = &rest[k..];
         }
     }
 
@@ -136,21 +249,32 @@ impl Core {
                 flags: flags::LEADING,
                 ..self.blank()
             };
-            self.clear_pair_at(row, cols - 1);
-            self.grid_mut().row_mut_upto(row, cols).cells[cols - 1] = lead;
+            if self.grid().row_has_wide(row) && cols - 1 < self.grid().occ(row) {
+                self.clear_pair_at(row, cols - 1);
+            }
+            self.grid_mut().row_mut_upto_narrow(row, cols).cells[cols - 1] = lead;
             self.wrap_line();
         }
         if self.modes.insert {
             self.insert_blanks(self.cur.row, self.cur.col, w);
         }
         let (row, col) = (self.cur.row, self.cur.col);
-        self.clear_pair_at(row, col);
-        if w == 2 {
-            self.clear_pair_at(row, col + 1);
+        if self.grid().row_has_wide(row) {
+            let occ = self.grid().occ(row);
+            if col < occ {
+                self.clear_pair_at(row, col);
+            }
+            if w == 2 && col + 1 < occ {
+                self.clear_pair_at(row, col + 1);
+            }
         }
         let pen = self.cur.pen;
         let (damage, now) = (self.damage, self.now);
-        let r = self.grid_mut().row_mut_upto(row, col + w);
+        let r = if w == 2 {
+            self.grid_mut().row_mut_upto(row, col + 2)
+        } else {
+            self.grid_mut().row_mut_upto_narrow(row, col + 1)
+        };
         r.cells[col] = Cell {
             ch: c as u32,
             fg: pen.fg,
@@ -168,7 +292,7 @@ impl Core {
             };
         }
         r.damage = damage;
-        if r.time == 0 {
+        if now != 0 && r.time == 0 {
             r.time = now;
         }
         if self.selection.is_some() {
@@ -196,7 +320,7 @@ impl Core {
             return;
         }
         let blank = self.blank();
-        let r = self.grid_mut().row_mut_upto(row, col + 2);
+        let r = self.grid_mut().row_mut_upto_narrow(row, col + 2);
         if cell.is_spacer() && col > 0 {
             r.cells[col - 1] = blank;
             r.cells[col] = blank;
@@ -213,15 +337,19 @@ impl Core {
         if !self.cur.pending {
             if col == 0 {
                 let pen = self.cur.pen;
-                let ch = match self.clusters.add(vec![' ', c].into_boxed_slice()) {
-                    Some(i) => CLUSTER_BIT | i,
-                    None => self.full_clusters(vec![' ', c]),
+                let chars = vec![' ', c];
+                let ch = if !self.clusters.is_full(2) {
+                    CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
+                } else {
+                    self.full_clusters(chars)
                 };
                 if ch == 0 {
                     return;
                 }
-                self.clear_pair_at(row, 0);
-                let r = self.grid_mut().row_mut_upto(row, 1);
+                if self.grid().row_has_wide(row) {
+                    self.clear_pair_at(row, 0);
+                }
+                let r = self.grid_mut().row_mut_upto_narrow(row, 1);
                 r.cells[0] = Cell {
                     ch,
                     fg: pen.fg,
@@ -238,24 +366,32 @@ impl Core {
             col -= 1;
         }
         let cell = self.grid().cell(row, col);
-        let mut chars: Vec<char> = if cell.is_cluster() {
-            self.clusters.get(cell.ch & !CLUSTER_BIT).to_vec()
+        let ch = if cell.is_cluster() {
+            let existing = self.clusters.get(cell.ch & !CLUSTER_BIT);
+            if existing.len() >= CLUSTER_MAX {
+                self.counts.marks_dropped += 1;
+                return;
+            }
+            let mut chars = Vec::with_capacity(existing.len() + 1);
+            chars.extend_from_slice(existing);
+            chars.push(c);
+            if !self.clusters.is_full(chars.len()) {
+                CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
+            } else {
+                self.full_clusters(chars)
+            }
         } else {
-            vec![char::from_u32(cell.ch).unwrap_or(' ')]
-        };
-        if chars.len() >= CLUSTER_MAX {
-            self.counts.marks_dropped += 1;
-            return;
-        }
-        chars.push(c);
-        let ch = match self.clusters.add(chars.clone().into_boxed_slice()) {
-            Some(i) => CLUSTER_BIT | i,
-            None => self.full_clusters(chars),
+            let chars = vec![char::from_u32(cell.ch).unwrap_or(' '), c];
+            if !self.clusters.is_full(2) {
+                CLUSTER_BIT | self.clusters.add(chars.into_boxed_slice()).unwrap()
+            } else {
+                self.full_clusters(chars)
+            }
         };
         if ch == 0 {
             return;
         }
-        self.grid_mut().row_mut_upto(row, col + 1).cells[col].ch = ch;
+        self.grid_mut().row_mut_upto_narrow(row, col + 1).cells[col].ch = ch;
         self.touch(row);
     }
 
@@ -334,12 +470,14 @@ impl Core {
             }
             let (row, col, cols) = (self.cur.row, self.cur.col, self.cols);
             let k = left.min(cols - col);
-            self.clear_pair_at(row, col);
-            self.clear_pair_at(row, col + k - 1);
+            if self.grid().row_has_wide(row) {
+                self.clear_pair_at(row, col);
+                self.clear_pair_at(row, col + k - 1);
+            }
             let now = self.now;
-            let r = self.grid_mut().row_mut_upto(row, col + k);
+            let r = self.grid_mut().row_mut_upto_narrow(row, col + k);
             r.cells[col..col + k].fill(cell);
-            if r.time == 0 {
+            if now != 0 && r.time == 0 {
                 r.time = now;
             }
             self.touch(row);
@@ -367,12 +505,31 @@ impl Core {
     }
 
     /// IND and LF: down a row, scrolling the region at its bottom.
+    #[inline]
     pub(crate) fn linefeed(&mut self) {
         self.cur.pending = false;
         if self.cur.row == self.bottom {
-            self.scroll_up(1);
+            if !self.alt_on && self.top == 0 && self.bottom == self.rows - 1 {
+                self.scroll_up_one_primary();
+            } else {
+                self.scroll_up(1);
+            }
         } else if self.cur.row + 1 < self.rows {
             self.cur.row += 1;
+        }
+    }
+
+    /// Fast path for a single-row primary whole-screen scroll (LF at the bottom row): pushes the top
+    /// row into the scrollback ring in place and rotates the grid without reallocating any row.
+    #[inline]
+    fn scroll_up_one_primary(&mut self) {
+        let (cols, damage) = (self.cols, self.damage);
+        let blank = self.blank();
+        self.push_to_scrollback(0);
+        self.primary.rotate_up_reset(cols, blank, damage);
+        self.screen_damage = damage;
+        if self.selection.is_some() {
+            self.selection_touched(self.rows - 1);
         }
     }
 
@@ -388,21 +545,18 @@ impl Core {
 
     /// The top row of the primary screen into the scrollback.
     pub(crate) fn push_to_scrollback(&mut self, row: usize) -> usize {
-        let n = self.primary.exact_len(row);
+        let n = self.primary.push_bound(row);
         // a stale row is written only when its cells are kept (a background); a blank one keeps none of them
         if self.primary.is_stale(row) && (n > 0 || self.primary.row_flags(row) & WRAPPED != 0) {
             self.primary.settle_row(row);
         }
         let r = self.primary.row_held(row);
-        let sb_row = {
-            let t = Tables {
-                clusters: &mut self.clusters,
-                extras: &mut self.extras,
-                links: &mut self.links,
-            };
-            compact_within(r, n, &t)
+        let t = Tables {
+            clusters: &mut self.clusters,
+            extras: &mut self.extras,
+            links: &mut self.links,
         };
-        let gone = self.sb.push(sb_row, &mut self.row_extras);
+        let gone = self.sb.push_compact(r, n, &t, &mut self.row_extras);
         self.counts.scrollback_evicted += gone as u64;
         n
     }
