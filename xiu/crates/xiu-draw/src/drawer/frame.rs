@@ -4,7 +4,7 @@ use crate::{
     page_text::{self, GlyphStats, PinnedRun},
     text::PageQuad,
 };
-use lhtml_display_list::DisplayItem;
+use lhtml_display_list::{DisplayItem, FontDescriptor, TextRun};
 use std::collections::VecDeque;
 
 pub(super) fn pin(
@@ -16,6 +16,21 @@ pub(super) fn pin(
     scale: f32,
 ) -> Result<VecDeque<PinnedRun>, DrawError> {
     let mut runs = VecDeque::new();
+    visit_runs(list, root, |face, run, transform| {
+        runs.push_back(page_text::pin_run(
+            cache, device, rasterizer, face, run, transform, scale,
+        )?);
+        Ok(())
+    })?;
+    Ok(runs)
+}
+
+// Keep the preload and pinning transforms identical, including nested scales.
+fn visit_runs(
+    list: &DisplayList,
+    root: Affine,
+    mut visit: impl FnMut(&FontDescriptor, &TextRun, [f32; 6]) -> Result<(), DrawError>,
+) -> Result<(), DrawError> {
     let mut transforms = vec![root];
     let mut glyphs = 0usize;
     for item in &list.items {
@@ -33,20 +48,47 @@ pub(super) fn pin(
                 if Text::page_bytes(glyphs) > INSTANCE_BYTES {
                     return Err(DrawError::Budget("glyph instances"));
                 }
-                runs.push_back(page_text::pin_run(
-                    cache,
-                    device,
-                    rasterizer,
+                visit(
                     &list.fonts[run.font.0 as usize],
                     run,
                     transforms.last().unwrap().0,
-                    scale,
-                )?);
+                )?;
             }
             _ => {}
         }
     }
-    Ok(runs)
+    Ok(())
+}
+
+/// Exact startup strikes of available faces, capped at the size of the upload
+/// set. The disk cache also matches each strike's file digest and face index.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn page_strikes(
+    list: &DisplayList,
+    scale: f32,
+    rasterizer: &mut dyn PageRasterizer,
+) -> Result<Vec<xiu_glyphs::Strike>, DrawError> {
+    list.validate().map_err(DrawError::InvalidList)?;
+    if !scale.is_finite() || scale <= 0. {
+        return Err(DrawError::InvalidScale);
+    }
+    let root = Affine::root(scale, [0.; 2], [0; 2]);
+    let mut strikes = Vec::new();
+    visit_runs(list, root, |face, run, transform| {
+        if strikes.len() < xiu_glyphs::disk::PRELOAD_GLYPHS && !run.glyphs.is_empty() {
+            let strike = page_text::page_strike(face, run, transform, scale);
+            let size = f32::from_bits(strike.pixel_size_bits);
+            if size.is_finite()
+                && size > 0.
+                && !strikes.contains(&strike)
+                && page_text::resolve_face(rasterizer, face).1.is_some()
+            {
+                strikes.push(strike);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(strikes)
 }
 
 /// A tight integer scissor plus a persistent chain of analytic clips in device space.

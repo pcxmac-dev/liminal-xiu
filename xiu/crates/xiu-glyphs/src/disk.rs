@@ -230,29 +230,16 @@ impl DiskStore {
 
     /// CPU-only stage. May run on a worker while the adapter is requested.
     pub fn load(&self, strikes: &[Strike]) -> io::Result<WarmSet> {
+        Ok(self.read_pack()?.select(strikes))
+    }
+
+    /// Read and verify the bounded pack while the device and viewport are still
+    /// unknown. Release the file lock before consulting any font sources.
+    pub fn read_pack(&self) -> io::Result<WarmPack> {
         let start = Instant::now();
         let _lock = self.lock()?;
-        let mut records = self.records()?;
-        records.retain(|r| strikes.contains(&r.record.key.strike));
-        records.sort_by_key(|r| (r.strike_idle, r.idle, Reverse(r.count)));
-        let mixed = records.iter().any(|r| consumer(&r.record.key) == 1)
-            && records.iter().any(|r| consumer(&r.record.key) == 0);
-        let shares = if mixed { 2 } else { 1 };
-        let mut bytes = [0; 2];
-        let mut glyphs = [0; 2];
-        records.retain(|r| {
-            let i = consumer(&r.record.key);
-            if glyphs[i] >= PRELOAD_GLYPHS / shares
-                || r.record.bitmap.pixels.len() > PRELOAD_BYTES / shares - bytes[i]
-            {
-                return false;
-            }
-            glyphs[i] += 1;
-            bytes[i] += r.record.bitmap.pixels.len();
-            true
-        });
-        Ok(WarmSet {
-            records,
+        Ok(WarmPack {
+            records: self.records()?,
             read_time: start.elapsed(),
         })
     }
@@ -371,6 +358,42 @@ impl DiskStore {
             }
         }
         result
+    }
+}
+
+/// Verified records awaiting the first frame's exact device-dependent strikes.
+pub struct WarmPack {
+    records: Vec<SavedGlyph>,
+    read_time: Duration,
+}
+
+impl WarmPack {
+    /// Filter before dividing the upload budget between terminal and page.
+    pub fn select(self, strikes: &[Strike]) -> WarmSet {
+        let start = Instant::now();
+        let mut records = self.records;
+        records.retain(|r| strikes.contains(&r.record.key.strike));
+        records.sort_by_key(|r| (r.strike_idle, r.idle, Reverse(r.count)));
+        let mixed = records.iter().any(|r| consumer(&r.record.key) == 1)
+            && records.iter().any(|r| consumer(&r.record.key) == 0);
+        let shares = if mixed { 2 } else { 1 };
+        let mut bytes = [0; 2];
+        let mut glyphs = [0; 2];
+        records.retain(|r| {
+            let i = consumer(&r.record.key);
+            if glyphs[i] >= PRELOAD_GLYPHS / shares
+                || r.record.bitmap.pixels.len() > PRELOAD_BYTES / shares - bytes[i]
+            {
+                return false;
+            }
+            glyphs[i] += 1;
+            bytes[i] += r.record.bitmap.pixels.len();
+            true
+        });
+        WarmSet {
+            records,
+            read_time: self.read_time + start.elapsed(),
+        }
     }
 }
 

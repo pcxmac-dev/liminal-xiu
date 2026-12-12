@@ -81,23 +81,34 @@ impl Page {
         }
     }
 
-    /// Called after Painter::paint submitted the terminal. The frame's pins remain live
-    /// through this submit. The caller can still present if layout or drawing failed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draw(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn preload_strikes(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        cache: &mut GlyphCache,
-        view: &wgpu::TextureView,
+        size: (u32, u32),
+        scale: f64,
         format: wgpu::TextureFormat,
+    ) -> Vec<glyphs::Strike> {
+        let top = xiu_core::grid::margins(scale).top;
+        if self
+            .layout_viewport(size, top, scale as f32, format)
+            .is_none()
+        {
+            return Vec::new();
+        }
+        let (list, rasterizer, _) = self.source.parts();
+        // A failed preload is only a cold start. draw reports invalid lists.
+        xiu_draw::page_strikes(list, scale as f32, rasterizer).unwrap_or_default()
+    }
+
+    fn layout_viewport(
+        &mut self,
         size: (u32, u32),
         top: u32,
         scale: f32,
-        overlay: bool,
-    ) -> Option<DrawReport> {
+        format: wgpu::TextureFormat,
+    ) -> Option<[u32; 4]> {
         let (width, height) = (size.0, size.1.saturating_sub(top));
-        if overlay || width == 0 || height == 0 {
+        if width == 0 || height == 0 {
             return None;
         }
         if !matches!(
@@ -134,6 +145,28 @@ impl Page {
             }
             self.source.set_scroll(self.origin);
         }
+        Some([0, top, width, height])
+    }
+
+    /// Called after Painter::paint submitted the terminal. The frame's pins remain live
+    /// through this submit. The caller can still present if layout or drawing failed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cache: &mut GlyphCache,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        top: u32,
+        scale: f32,
+        overlay: bool,
+    ) -> Option<DrawReport> {
+        if overlay {
+            return None;
+        }
+        let rect = self.layout_viewport(size, top, scale, format)?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Xiu page"),
         });
@@ -149,7 +182,7 @@ impl Page {
                 view,
                 format,
                 size: [size.0, size.1],
-                rect: Some([0, top, width, height]),
+                rect: Some(rect),
                 origin: self.origin,
                 underlay: Some(Color::rgba(255, 255, 255, 255)),
             },

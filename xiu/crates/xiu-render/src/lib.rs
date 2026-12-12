@@ -331,12 +331,23 @@ impl Renderer {
         let device = xiu_glyphs::SharedDevice::new(device);
         #[allow(unused_mut)]
         let mut glyph_cache = GlyphCache::for_renderer(&device, &queue);
+        #[cfg(feature = "page")]
+        #[allow(unused_mut)]
+        let mut page =
+            page::take_at_start().map(|source| page::Page::new(source, 0., &device, &queue));
+        #[cfg(all(feature = "page", not(target_arch = "wasm32")))]
+        let preload = preload.with_page(
+            page.as_mut(),
+            (config.width, config.height),
+            scale,
+            config.format,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
         let painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
         Renderer {
             #[cfg(feature = "page")]
-            page: page::take_at_start().map(|source| page::Page::new(source, 0., &device, &queue)),
+            page,
             glyph_cache,
             surface,
             device,

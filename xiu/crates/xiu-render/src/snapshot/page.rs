@@ -239,3 +239,106 @@ fn viewport_changes_relayout_and_clamp_the_css_origin() {
     );
     assert_eq!(calls.scrolls, [[0., 160.], [0., 60.], [0., 60.]]);
 }
+
+#[test]
+fn second_launch_preloads_transformed_page_strikes_alongside_the_terminal() {
+    use crate::persistence::Preload;
+    use lhtml_display_list::DisplayItem;
+
+    let Some(gpu) = headless_device() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let base = std::env::temp_dir().join(format!(
+        "xiu-page-preload-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let texture = snapshot_texture(device, FORMAT, SIZE.0, SIZE.1);
+    let target = texture.create_view(&Default::default());
+    let scale = 1.25;
+    let top = xiu_core::grid::margins(scale).top;
+    let launch = |warm: bool| {
+        let mut source = Hello::load();
+        source.list.items.insert(
+            0,
+            DisplayItem::PushTransform {
+                matrix: [0.75, 0., 0., 0.75, 0., 0.],
+            },
+        );
+        source.list.items.push(DisplayItem::PopTransform);
+        let calls = source.calls.clone();
+        let mut page = Page::new(Box::new(source), 0., device, queue);
+        let mut cache = GlyphCache::for_renderer(device, queue);
+        let mut face = MissingBoxes::new(scale);
+        let terminal = strike(&face, scale);
+        let cell = face.cell();
+        let key = terminal_key(
+            terminal,
+            "x",
+            [cell.width as u16, cell.height as u16],
+            face.source("x"),
+        );
+        Preload::snapshot(terminal, Some(base.clone()))
+            .unwrap()
+            .with_page(Some(&mut page), SIZE, scale, FORMAT)
+            .finish(device, &mut cache, &mut face);
+        cache.begin_frame();
+        assert_eq!(cache.lookup(device, &key).unwrap().is_some(), warm);
+        cache
+            .get(device, &key, &mut |k: &GlyphKey| bitmap(&mut face, "x", k))
+            .unwrap();
+        let report = page
+            .draw(
+                device,
+                queue,
+                &mut cache,
+                &target,
+                FORMAT,
+                SIZE,
+                top,
+                scale as f32,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.skipped.missing_face, 0);
+        assert_eq!(report.skipped.atlas_full, 0);
+        assert_eq!(calls.lock().unwrap().layouts.len(), 1);
+        cache.finish_persistence().unwrap();
+        let pixels = read_pixels(device, queue, &texture, SIZE.0, SIZE.1, gpu.backend).unwrap();
+        (report.atlas_misses, pixels)
+    };
+    let (cold, before) = launch(false);
+    assert!(cold > 0);
+    let (warm, after) = launch(true);
+    assert_eq!(warm, 0, "preloaded page glyphs missed on the second launch");
+    assert!(before == after, "warm page pixels changed");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn page_preload_requires_the_resolved_face() {
+    use lhtml_display_list::FontSource;
+    let mut list = Hello::load().list;
+    let strikes = xiu_draw::page_strikes(&list, 1., &mut ()).unwrap();
+    assert!(!strikes.is_empty());
+    for face in &mut list.fonts {
+        face.fingerprint.0[0] ^= 1;
+    }
+    assert!(
+        xiu_draw::page_strikes(&list, 1., &mut ())
+            .unwrap()
+            .is_empty()
+    );
+    for face in &mut list.fonts {
+        face.fingerprint.0[0] ^= 1;
+        face.source = FontSource::Local;
+    }
+    // The digest alone is insufficient if the local font cannot be mapped.
+    assert!(
+        xiu_draw::page_strikes(&list, 1., &mut ())
+            .unwrap()
+            .is_empty()
+    );
+}

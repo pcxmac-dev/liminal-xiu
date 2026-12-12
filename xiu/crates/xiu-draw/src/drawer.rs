@@ -12,6 +12,8 @@ use crate::{
 mod encode;
 mod frame;
 #[cfg(not(target_arch = "wasm32"))]
+pub use frame::page_strikes;
+#[cfg(not(target_arch = "wasm32"))]
 mod offscreen;
 
 /// RGBA8 rows from the upper left, tightly packed, straight alpha in sRGB space.

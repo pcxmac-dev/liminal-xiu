@@ -218,7 +218,11 @@ pub fn snapshot(
         info.name
     );
     let mut cache = xiu_glyphs::GlyphCache::for_renderer(&device, &queue);
+    #[cfg(feature = "page")]
+    let mut page = page.map(|(source, y)| crate::page::Page::new(source, y, &device, &queue));
     if let Some(preload) = preload {
+        #[cfg(feature = "page")]
+        let preload = preload.with_page(page.as_mut(), (width, height), scale, FORMAT);
         preload.finish(&device, &mut cache, glyphs.as_mut());
     }
     let mut painter = Painter::new(&device, &queue, &cache, FORMAT, glyphs, scale);
@@ -233,11 +237,7 @@ pub fn snapshot(
     let texture = snapshot_texture(&device, FORMAT, width, height);
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
     #[cfg(feature = "page")]
-    let (mut page, top, page_scale) = (
-        page.map(|(source, y)| crate::page::Page::new(source, y, &device, &queue)),
-        painter.margins().top,
-        painter.scale() as f32,
-    );
+    let (top, page_scale) = (painter.margins().top, painter.scale() as f32);
     #[cfg(feature = "page")]
     let mut draw_page = |cache: &mut xiu_glyphs::GlyphCache| {
         let page = page.as_mut()?;

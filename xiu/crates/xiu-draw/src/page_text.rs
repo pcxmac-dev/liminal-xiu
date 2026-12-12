@@ -32,6 +32,10 @@ pub trait PageRasterizer {
 
 /// Use the built-in fixed face alone.
 impl PageRasterizer for () {
+    fn normalized_variations(&mut self, _: &FontDescriptor) -> Option<Box<[i16]>> {
+        None
+    }
+
     fn rasterize(&mut self, _: &FontDescriptor, _: &GlyphKey) -> PageGlyph {
         PageGlyph::MissingFace
     }
@@ -106,6 +110,23 @@ pub(crate) fn page_strike(
     }
 }
 
+pub(crate) fn resolve_face(
+    rasterizer: &mut dyn PageRasterizer,
+    face: &FontDescriptor,
+) -> (bool, Option<Box<[i16]>>) {
+    // D1h can patch in an appended source variant.
+    #[allow(unreachable_patterns)]
+    match &face.source {
+        FontSource::Builtin(name)
+            if name == "fixed" && face.fingerprint.0 == xiu_glyphs::face_hash(FIXED_FACE_ID) =>
+        {
+            (true, Some(Box::default()))
+        }
+        FontSource::Local | FontSource::Data => (false, rasterizer.normalized_variations(face)),
+        _ => (false, None),
+    }
+}
+
 pub(crate) fn pin_run(
     cache: &mut GlyphCache,
     device: &wgpu::Device,
@@ -115,17 +136,7 @@ pub(crate) fn pin_run(
     transform: [f32; 6],
     scale: f32,
 ) -> Result<PinnedRun, CacheError> {
-    // D1h can patch in an appended source variant.
-    #[allow(unreachable_patterns)]
-    let (fixed, coords) = match &face.source {
-        FontSource::Builtin(name)
-            if name == "fixed" && face.fingerprint.0 == xiu_glyphs::face_hash(FIXED_FACE_ID) =>
-        {
-            (true, Some(Box::default()))
-        }
-        FontSource::Local | FontSource::Data => (false, rasterizer.normalized_variations(face)),
-        _ => (false, None),
-    };
+    let (fixed, coords) = resolve_face(rasterizer, face);
     let [a, b, c, d, e, f] = transform;
     let strike = page_strike(face, run, transform, scale);
     let size = f32::from_bits(strike.pixel_size_bits);
