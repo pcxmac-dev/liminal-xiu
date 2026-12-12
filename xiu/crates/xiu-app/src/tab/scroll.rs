@@ -20,9 +20,20 @@ pub(crate) enum Motion {
 pub(crate) struct Scroll {
     pub(crate) anchor: Option<u64>,
     pub(crate) new_output: bool,
+    /// Each native notch is three scroll rows. Keep partial notches per axis
+    /// when the program asks for discrete mouse-button reports.
+    report_remainder: (isize, isize),
 }
 
 impl Scroll {
+    fn reports(&mut self, (x, y): (isize, isize)) -> (isize, isize) {
+        let per_notch = crate::input::ROWS_PER_NOTCH as isize;
+        let x = self.report_remainder.0.saturating_add(x);
+        let y = self.report_remainder.1.saturating_add(y);
+        self.report_remainder = (x % per_notch, y % per_notch);
+        (x / per_notch, y / per_notch)
+    }
+
     pub(crate) fn clamp(&mut self, term: &Term) {
         if let Some(row) = self.anchor {
             let sb = term.scrollback();
@@ -93,12 +104,21 @@ impl Tab {
         (col, row): (usize, usize),
         mods: Mods,
     ) {
-        if mods.ctrl || delta == (0, 0) || !self.accepts_input() {
+        if mods.ctrl || delta == (0, 0) {
             return;
         }
-        let modes = self.state.with(|s| s.term.input_modes());
-        let (x, y) = delta;
-        if modes.mouse != MouseMode::Off {
+        let accepts = self.accepts_input();
+        let (modes, reports) = self.state.with(|s| {
+            let modes = s.term.input_modes();
+            let reports = if accepts && modes.mouse != MouseMode::Off {
+                Some(s.scroll.reports(delta))
+            } else {
+                s.scroll.report_remainder = (0, 0);
+                None
+            };
+            (modes, reports)
+        });
+        if let Some((x, y)) = reports {
             for (n, positive, negative) in [
                 (y, MouseButton::WheelUp, MouseButton::WheelDown),
                 (x, MouseButton::WheelRight, MouseButton::WheelLeft),
@@ -115,19 +135,25 @@ impl Tab {
                 };
                 if let Some(bytes) = encode_mouse(&event, &modes) {
                     self.flush_resize();
-                    self.write_key(now, &bytes);
+                    // A coalesced gesture is one queue item. Keep even a malformed
+                    // platform delta bounded: one report past the cap is refused.
+                    let count = n
+                        .unsigned_abs()
+                        .min(xiu_term::input::PASTE_MAX / bytes.len() + 1);
+                    self.write_key(now, &bytes.repeat(count));
                 }
             }
-        } else if y != 0 {
-            if modes.alt_screen {
+        } else if delta.1 != 0 {
+            let y = delta.1;
+            if !modes.alt_screen {
+                self.scroll(Motion::Lines(y));
+            } else if accepts {
                 // Bound the encoder's allocation to the existing input item limit.
                 let rows = y.unsigned_abs().min(xiu_term::input::PASTE_MAX / 3);
                 if let Some(bytes) = encode_wheel_as_keys(y > 0, rows, &modes) {
                     self.flush_resize();
                     self.write_key(now, &bytes);
                 }
-            } else {
-                self.scroll(Motion::Lines(y));
             }
         }
     }
@@ -189,6 +215,73 @@ mod tests {
                 .state
                 .with(|s| s.scroll.anchor.is_none() && !s.scroll.new_output)
         );
+    }
+
+    #[test]
+    fn coalesced_and_fractional_mouse_wheels_report_each_whole_notch() {
+        use crate::input::Wheel;
+        use winit::{dpi::PhysicalPosition, event::MouseScrollDelta};
+        let mut h = Harness::new(Kind::Linux);
+        h.fed(b"\x1b[?1000h\x1b[?1006h");
+        let modes = h.tab.state.with(|s| s.term.input_modes());
+        let bytes = |button| {
+            encode_mouse(
+                &MouseInput {
+                    action: MouseAction::Press,
+                    button,
+                    col: 1,
+                    row: 1,
+                    mods: Mods::NONE,
+                },
+                &modes,
+            )
+            .unwrap()
+        };
+        let read = || h.writes.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut horizontal = Wheel::default();
+        let mut vertical = Wheel::default();
+        for (i, delta) in [
+            MouseScrollDelta::LineDelta(-2., 3.),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(9., 14.)),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(9., 14.)),
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(6., 8.)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let movement = (horizontal.columns(delta, 8), vertical.rows(delta, 12));
+            h.tab.wheel(i as u64, movement, (1, 1), Mods::NONE);
+        }
+        h.tab.ime_commit("fence");
+        assert_eq!(read(), bytes(MouseButton::WheelUp).repeat(3));
+        assert_eq!(read(), bytes(MouseButton::WheelLeft).repeat(2));
+        assert_eq!(read(), bytes(MouseButton::WheelUp));
+        assert_eq!(read(), bytes(MouseButton::WheelRight));
+        assert_eq!(read(), b"fence");
+    }
+
+    #[test]
+    fn the_wheel_can_read_an_ended_tabs_history() {
+        let mut h = Harness::new(Kind::Linux);
+        h.fed(&b"line\r\n".repeat(50));
+        h.fed(b"\x1b[?1000h");
+        h.wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.tab.take_wake(0);
+        h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+        h.wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.tab.take_wake(1);
+        h.output.send(Vec::new()).unwrap();
+        h.wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.tab.take_wake(2);
+        assert!(h.tab.ended());
+        h.tab.wheel(3, (0, 3), (0, 0), Mods::NONE);
+        h.tab.state.with(|s| {
+            assert_eq!(
+                s.scroll.anchor,
+                Some(s.term.scrollback().first_abs() + s.term.scrollback().len() as u64 - 3)
+            )
+        });
+        assert!(h.writes.try_recv().is_err());
     }
 
     #[test]

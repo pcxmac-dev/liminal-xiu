@@ -104,6 +104,7 @@ pub(crate) struct Tab {
     pub(crate) widget_generation: u64,
     close: Option<closing::Close>,
     chrome_dirty: bool,
+    close_notice: bool,
     kind: Kind,
     life: Life,
     pub(crate) io: io::TabIo,
@@ -169,6 +170,7 @@ impl Tab {
             widget_generation: 0,
             close: None,
             chrome_dirty: false,
+            close_notice: false,
             kind,
             life,
             io: io::TabIo::new(size),
@@ -312,12 +314,14 @@ impl Tab {
     }
 
     fn show_widget(&mut self, menu: Menu) {
+        self.close_notice = false;
         self.widget_generation = self.widget_generation.wrapping_add(1);
         self.widget = Some(menu);
         self.chrome_dirty = true;
     }
 
     fn clear_widget(&mut self) {
+        self.close_notice = false;
         if self.widget.take().is_some() {
             self.widget_generation = self.widget_generation.wrapping_add(1);
             self.chrome_dirty = true;
@@ -326,6 +330,10 @@ impl Tab {
 
     pub(crate) fn take_chrome_dirty(&mut self) -> bool {
         std::mem::take(&mut self.chrome_dirty)
+    }
+
+    pub(crate) fn take_close_notice(&mut self) -> bool {
+        std::mem::take(&mut self.close_notice)
     }
 
     pub(crate) fn restart<P: Send + Sync + 'static>(
@@ -380,6 +388,7 @@ impl Tab {
         self.session = Arc::new(session);
         self.preedit = None;
         self.widget = None;
+        self.close_notice = false;
         self.close = None;
         self.poll_left_at = None;
         self.chrome_dirty = true;

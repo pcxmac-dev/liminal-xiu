@@ -728,6 +728,39 @@ fn an_unscheduled_close_leaves_a_retryable_notice_in_the_tabs_chrome() {
 }
 
 #[test]
+fn cancelling_the_window_question_preserves_an_already_authorized_tab_close() {
+    for opaque in [true, false] {
+        let (mut h, writes, release) = gated();
+        busy(&h);
+        if opaque {
+            h.tab.profile = "ssh".into();
+        }
+        h.tab.ime_commit("gate");
+        recv(&writes);
+        h.tab.request_close(0, CloseTarget::Tab);
+        h.tab.answer_widget(1, Action::CloseNow);
+        recv(&h.closed);
+        assert_eq!(h.tab.finish_close(5001, false), None);
+        let previous = h.tab.widget.clone();
+        assert_eq!(previous.is_none(), opaque);
+        h.tab.request_close(5002, CloseTarget::Window);
+        assert_eq!(h.tab.close_target(), Some(CloseTarget::Window));
+        assert_eq!(h.tab.status(), Some("closing"));
+        h.tab.answer_widget(5003, Action::Cancel);
+        assert_eq!(h.tab.close_target(), Some(CloseTarget::Tab));
+        assert_eq!(h.tab.status(), Some("closing"));
+        assert_eq!(previous, h.tab.widget);
+        assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);
+        release.send(()).unwrap();
+        while !h.tab.session.is_closed() {
+            recv(&h.wakes);
+            h.tab.take_wake(5004);
+        }
+        assert_eq!(h.tab.finish_close(5005, false), Some(CloseTarget::Tab));
+    }
+}
+
+#[test]
 fn only_a_failed_nonopaque_close_now_answers_end_forcibly() {
     for opaque in [false, true] {
         let (mut h, writes, release) = gated();

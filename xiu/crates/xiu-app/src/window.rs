@@ -626,9 +626,26 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         {
             self.tell_in_root(&[e.notice()]);
         }
+        self.reveal_close_notice();
         self.transfer_owner();
         self.update_title();
         self.follow_overlay();
+    }
+
+    fn reveal_close_notice(&mut self) -> bool {
+        if self
+            .surfaces
+            .tab
+            .as_mut()
+            .is_some_and(Tab::take_close_notice)
+        {
+            self.surfaces.menu = None;
+            self.surfaces.front = Front::Tab;
+            self.widget_pointer = WidgetPointer::default();
+            self.cancel_composition();
+            return true;
+        }
+        false
     }
 
     fn transfer_owner(&mut self) {
@@ -1014,6 +1031,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if self.surfaces.owner().is_some() {
             return Effect::None;
         }
+        let description = match &event {
+            Ime::Enabled => ImeDescription::Enabled,
+            Ime::Preedit(text, cursor) => ImeDescription::preedit(text, *cursor),
+            Ime::Commit(text) => ImeDescription::commit(text),
+            Ime::Disabled => ImeDescription::Disabled,
+        };
+        log::debug!("ime {description}");
         match &event {
             Ime::Preedit(text, _) => {
                 self.composing = !text.is_empty();
@@ -1086,6 +1110,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return Some(target);
         }
         let redraw = tab.take_chrome_dirty() || (visible && (expired || !tab.held(now)));
+        if self.reveal_close_notice() {
+            self.transfer_owner();
+        }
         if !update.notices.is_empty() {
             self.tell_in_root(&update.notices);
         }
@@ -1510,13 +1537,6 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 if !self.shown() || exclusive || layout != xiu_term::layout::Layout::System {
                     return;
                 }
-                let description = match &event {
-                    Ime::Enabled => ImeDescription::Enabled,
-                    Ime::Preedit(text, cursor) => ImeDescription::preedit(text, *cursor),
-                    Ime::Commit(text) => ImeDescription::commit(text),
-                    Ime::Disabled => ImeDescription::Disabled,
-                };
-                log::debug!("ime {description}");
                 let effect = self.ime_event(event);
                 self.after(event_loop, effect);
             }
@@ -1604,10 +1624,7 @@ static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 pub fn run(animation: bool) -> i32 {
     let _ = STARTED.set(Instant::now());
     let location = state_location(|k| std::env::var_os(k));
-    log::info!(
-        "{APP_TITLE} {} starting; window place kept in {location:?}",
-        env!("CARGO_PKG_VERSION")
-    );
+    log::info!("{APP_TITLE} {} starting", env!("CARGO_PKG_VERSION"));
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
     let store = open_store(location);
 
@@ -1643,7 +1660,7 @@ pub fn run(animation: bool) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tab::tests::Harness;
     use std::sync::mpsc::Receiver;
@@ -1693,6 +1710,16 @@ mod tests {
             caps: false,
             numlock: None,
         }
+    }
+
+    /// Exercise the same native composition and logging path as WindowEvent::Ime
+    /// before returning the channel-backed tab to the capture-logger test.
+    pub(crate) fn receive_preedit(tab: Tab, value: &str) -> Tab {
+        let mut x = ui(tab);
+        x.ime_event(Ime::Preedit(value.to_owned(), None));
+        let tab = x.surfaces.tab.take().unwrap();
+        assert_eq!(tab.preedit.as_ref().unwrap().0, value);
+        tab
     }
 
     #[test]
@@ -2003,6 +2030,43 @@ mod tests {
     }
 
     #[test]
+    fn a_close_failure_over_root_reveals_the_tabs_notice_once_even_when_hidden() {
+        for on_worker_wake in [false, true] {
+            let h = Harness::new(Kind::Linux);
+            let mut x = ui(h.tab);
+            x.switch_surface();
+            assert_eq!(x.surfaces.front, Front::Root);
+            x.shell.as_mut().unwrap().set_overlay(false);
+            let tab = x.surfaces.tab.as_mut().unwrap();
+            *h.running.lock().unwrap() = None;
+            tab.request_close(0, CloseTarget::Window);
+            assert_eq!(x.surfaces.owner(), Some(Owner::Window));
+            x.surfaces
+                .tab
+                .as_mut()
+                .unwrap()
+                .show_close_error("The tab could not close.".into());
+            if on_worker_wake {
+                x.tab_wake(1);
+            } else {
+                // Both the X and the widget answer redraw via sync_surfaces.
+                x.sync_surfaces();
+            }
+            assert!(!x.shown());
+            assert_eq!(x.surfaces.front, Front::Tab);
+            assert_eq!(x.surfaces.owner(), Some(Owner::Tab));
+            assert_eq!(
+                x.route_stroke(&stroke("Enter", "Enter"), false, false),
+                TabKey::Widget
+            );
+            x.switch_surface();
+            x.sync_surfaces();
+            assert_eq!(x.surfaces.front, Front::Root);
+            assert!(x.surfaces.owner().is_none());
+        }
+    }
+
+    #[test]
     fn a_hidden_paste_question_takes_enter_and_releases_no_program_keys() {
         let h = Harness::new(Kind::Linux);
         let mut x = ui(h.tab);
@@ -2089,6 +2153,9 @@ mod tests {
         assert!(x.surfaces.menu.is_none());
         assert!(h.writes.try_recv().is_err());
         assert_eq!(h.forced.load(std::sync::atomic::Ordering::SeqCst), 0);
+        x.surfaces.tab = None;
+        x.surfaces.menu = Some(plain());
+        assert_eq!(x.route_stroke(&switch, false, false), TabKey::Widget);
     }
 
     #[test]

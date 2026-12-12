@@ -92,6 +92,7 @@ impl Surfaces {
                 .widget()
                 .is_some_and(|w| w.identity == Identity::Reserved(Reserved::Trust));
         Some(match host {
+            TabKey::Switch if !ctx.tab_exists => TabKey::Widget,
             TabKey::Toggle | TabKey::Switch | TabKey::Close => host,
             TabKey::Paste if trust => TabKey::Paste,
             _ if trust

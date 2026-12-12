@@ -2,7 +2,7 @@
 use super::Tab;
 use super::io::{CloseAction, CloseTarget};
 use std::time::Duration;
-use xiu_core::menu::{Action, Scope};
+use xiu_core::menu::{Action, Menu, Scope};
 use xiu_core::question;
 use xiu_pty::close::{Act, Choice, Closer, Runs};
 use xiu_pty::running::{besides_shell, is_opaque};
@@ -17,6 +17,14 @@ pub(super) struct Close {
     question: &'static str,
     answer: &'static str,
     how: &'static str,
+    suspended_tab: Option<Box<SuspendedTab>>,
+}
+
+/// Only a new window question can cover a tab's previously authorized close.
+/// Cancel must resume its clock and, if already asked, its second question.
+struct SuspendedTab {
+    close: Close,
+    menu: Option<Menu>,
 }
 
 impl Close {
@@ -25,7 +33,7 @@ impl Close {
     }
 
     pub(super) fn in_progress(&self) -> bool {
-        self.in_progress
+        self.in_progress || self.suspended_tab.is_some()
     }
 }
 
@@ -44,18 +52,25 @@ pub(super) enum Hangup {
 }
 
 impl Tab {
+    /// A failed close becomes a tab notice even if the window question was
+    /// answered over root. Request focus once, leaving normal switching intact.
+    pub(crate) fn show_close_error(&mut self, text: String) {
+        self.close = None;
+        self.show_widget(question::notice(text));
+        self.close_notice = true;
+    }
+
     /// Session::close may fail to schedule its closer. Leave the tab in place
     /// and discard the failed request so a subsequent close can retry.
     pub(super) fn hangup_result(&mut self, from: Hangup, result: std::io::Result<()>) {
         match result {
             Err(e) => {
-                self.close = None;
-                self.show_widget(question::notice(match from {
+                self.show_close_error(match from {
                     Hangup::Requested => {
                         "The tab could not begin its close. Close again to retry.".into()
                     }
                     Hangup::AfterExit => format!("The tab could not close ({}).", e.kind()),
-                }));
+                });
             }
             Ok(()) if matches!(from, Hangup::Requested) => {
                 self.life.close_asked();
@@ -92,7 +107,18 @@ impl Tab {
             }
         }
         let runs = self.runs();
+        let suspended_tab = self.close.take().filter(|c| c.in_progress).map(|close| {
+            Box::new(SuspendedTab {
+                close,
+                menu: self.widget.take(),
+            })
+        });
         self.begin_close(now, target, &runs, false);
+        if self.widget.is_some()
+            && let Some(c) = &mut self.close
+        {
+            c.suspended_tab = suspended_tab;
+        }
         CloseAction::Wait
     }
 
@@ -121,6 +147,7 @@ impl Tab {
             question: kind,
             answer: "none",
             how: "graceful",
+            suspended_tab: None,
         });
         self.apply_close(act);
     }
@@ -162,6 +189,9 @@ impl Tab {
             return;
         };
         c.next = now.saturating_add(500);
+        if choice != Choice::Cancel {
+            c.suspended_tab = None;
+        }
         c.answer = match choice {
             Choice::Cancel => "cancel",
             Choice::InterruptAndClose => "interrupt",
@@ -206,11 +236,7 @@ impl Tab {
             Act::EndForcibly => {
                 c.how = "forced-at-your-order";
                 if let Err(e) = self.session.end_forcibly() {
-                    self.close = None;
-                    self.show_widget(question::notice(format!(
-                        "The tab could not close ({}).",
-                        e.kind()
-                    )));
+                    self.show_close_error(format!("The tab could not close ({}).", e.kind()));
                 }
             }
             Act::Cancelled => {
@@ -220,7 +246,13 @@ impl Tab {
                     c.question,
                     c.answer
                 );
-                self.close = None;
+                let resume = c.suspended_tab.take();
+                self.close = resume.map(|previous| {
+                    if let Some(menu) = previous.menu {
+                        self.show_widget(menu);
+                    }
+                    previous.close
+                });
             }
         }
     }
@@ -244,6 +276,10 @@ impl Tab {
                 self.apply_close(act);
             }
             let c = self.close.as_mut()?;
+            if ended && !c.closer.done() {
+                // Interrupted may have just become HungUp on the end notification.
+                c.closer.tick(clock, &Runs::Idle);
+            }
             if runs == Runs::Idle && (ended || self.widget.is_some()) && !c.closer.done() {
                 // Asked/AskedAgain do not transition on tick. The premise is gone.
                 // Re-assess with Closer; an idle tab receives its graceful hang-up.
@@ -252,12 +288,7 @@ impl Tab {
                 self.clear_widget();
                 self.apply_close(act);
             }
-            let c = self.close.as_mut()?;
-            if ended && !c.closer.done() {
-                // Interrupted may have just become HungUp on the end notification.
-                c.closer.tick(clock, &Runs::Idle);
-            }
-            if !ended || !c.closer.done() {
+            if !ended || !self.close.as_ref()?.closer.done() {
                 return None;
             }
         }

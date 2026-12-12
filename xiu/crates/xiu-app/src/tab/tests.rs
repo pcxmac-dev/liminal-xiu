@@ -655,7 +655,7 @@ fn stand_in_session_records_no_program_or_input_content() {
     );
     h.wake();
     assert_eq!(h.tab.title, "private-title-marker");
-    h.tab.preedit = Some(("private-compose-marker".into(), None));
+    h.tab = crate::window::tests::receive_preedit(h.tab, "private-compose-marker");
     h.fed(&b"scroll\r\n".repeat(50));
     h.tab.scroll(super::scroll::Motion::PageUp);
     assert!(h.tab.state.with(|s| s.scroll.anchor.is_some()));
@@ -687,6 +687,7 @@ fn stand_in_session_records_no_program_or_input_content() {
     }
     let records = CAPTURE.0.lock().unwrap().join("\n");
     assert!(records.contains("term.open:") && records.contains("term.end:"));
+    assert!(records.contains("ime Preedit(") && records.contains("term.close:"));
     for marker in [
         "private-grid-marker",
         "private-title-marker",
