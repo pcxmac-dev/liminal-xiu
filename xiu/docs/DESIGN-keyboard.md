@@ -15,22 +15,32 @@ the page can show the physical positions and the OS result for a pressed key.
 The window at this revision hosts Xiu's built-in text shell. It has no child
 PTY. Provide root commands here so the picker and scanner work immediately.
 For a PTY program the interface is a private OSC with numeric selector 20463,
-the literal namespace `xiu-keyboard`, and a version. Requests list, read, set
-or temporarily try a layout, or bracket a scan. Replies and key records have
-their own tags. Unknown OSCs are consumed through their terminator by terminals
-that implement OSC parsing. Clients must time out waiting for acknowledgement.
+the literal namespace `xiu-keyboard`, and a version. The request is
+`ESC ] 20463;xiu-keyboard;1;<request> ST` (BEL also terminates it). Use
+`list`, `get`, `set;<slug>`, `test;<slug>`, `confirm`, `scan` or `off`.
+Unknown selectors are consumed through their terminator on an OSC-aware VT.
+The supplied zeta client waits two seconds for an acknowledgement.
+
+Replies are ASCII lines, `#xiu-keyboard-v1 KIND KEYHEX MESSAGEHEX CR`; a
+hyphen denotes empty key bytes. The normal terminal line discipline can
+deliver these records without changing TTY flags. A client must parse the tag
+and hex fields as data. After a scan starts, `keep` refreshes the lease
+without replying and `renew` requests a fresh acknowledgement. `off` is
+one-way so cleanup does not put another line into the next prompt.
 
 Only the active input owner can consume diagnostic input. A scanner receives
 presses and releases, the code, available native scan code, modifier state,
 resolved text/dead key and the terminal encoder's escaped and hexadecimal
 bytes. The capture diverts the event from the prompt. The root shell itself
 uses editor actions; there is no active zle widget there. In zeta the current
-shell supplies its own bindkey information. A second shell's defaults cannot
-describe bindings customized in the first.
+shell supplies its own bindkey information. The supplied shell functions query
+`bindkey -M "${KEYMAP:-main}"` with the hex-escaped bytes and print the
+returned key sequence and widget. The no-PTY root and its page label their
+bytes as the PTY encoding.
 
 End capture on two q presses, Ctrl-C, focus transfer, an explicit end or lease
-expiry. A test layout is temporary until confirmation and reverts on
-cancellation or expiry. Keep terminal-side deadlines independent of the client
+expiry (30 seconds without renewal). A test layout lasts until the next press
+or ten seconds. Enter confirms and another key reverts. Keep terminal-side deadlines independent of the client
 so dropping the client cannot leave capture enabled. The built-ins change no
 OS TTY flags.
 

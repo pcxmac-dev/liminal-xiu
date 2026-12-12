@@ -15,6 +15,21 @@ ever needed. Every version already released stays 0BSD: a copy you have under 0B
 Contributions from outside are accepted only under 0BSD terms that keep that freedom: by offering one, you license it
 under 0BSD, so it can go on with the code whatever licence a later version takes.
 
+### Keyboard layout charts
+
+The printable key charts and accent combinations in `xiu/crates/xiu-term/src/layouts/` are Liminal-authored
+0BSD data. The chart positions use W3C physical code names. Each row gives the key's base, Shift, AltGr
+and Shift+AltGr characters and the planes affected by Caps Lock. A dotted circle marks a dead accent,
+a middle dot marks an empty level, and ␣ and ⍽ stand for space and non-breaking space. The composition
+chart lists the following characters in the same order as their composed results.
+
+The reference variants are Microsoft's US (`00000409`), US-International (`00020409`), UK (`00000809`),
+German (`00000407`), legacy French AZERTY (`0000040C`), US Dvorak (`00010409`) and Colemak
+(`00060409`). The tests' expected character levels were checked independently against the installed
+Windows layouts. No third-party keyboard artwork, source file or table is distributed.
+[Microsoft keyboard layout charts](https://learn.microsoft.com/en-us/globalization/windows-keyboard-layouts)
+and [Colemak multilingual layout chart](https://colemak.com/Multilingual).
+
 ## Third-party parts in this repository
 
 None in the tracked files: every file here is Liminal's own.
