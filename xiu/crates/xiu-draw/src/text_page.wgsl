@@ -22,10 +22,12 @@ struct Vertex {
 
 override srgb_target: bool = false;
 
-fn glyph_colour(v: Vertex) -> vec4f {
+fn glyph_texel(v: Vertex) -> vec2i {
     // A rotated bitmap's far edge can land on an included pixel centre.
     // Never fetch the first texel of a neighbouring glyph in the atlas.
-    var bounded = v;
-    bounded.texel = clamp(v.texel, v.limits.xy, v.limits.zw);
-    return sample_glyph(bounded);
+    return vec2i(clamp(v.texel, v.limits.xy, v.limits.zw));
+}
+
+fn glyph_colour(v: Vertex) -> vec4f {
+    return sample_glyph(v);
 }

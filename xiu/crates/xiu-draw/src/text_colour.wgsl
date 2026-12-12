@@ -1,8 +1,6 @@
 {
     if v.kind == 0u { return v.tint; }
-    // Round in local coordinates first. Atlas placement must not change
-    // which side of a texel boundary a scaled quad samples.
-    let texel = v.origin + vec2i(v.texel);
+    let texel = glyph_texel(v);
     if v.kind == 1u {
         return vec4f(v.tint.rgb, textureLoad(mask, texel, 0).r * v.tint.a);
     }

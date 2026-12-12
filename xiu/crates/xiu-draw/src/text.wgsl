@@ -17,3 +17,8 @@ struct Vertex {
 @group(0) @binding(1) var colour: texture_2d<f32>;
 
 override srgb_target: bool = false;
+
+fn glyph_texel(v: Vertex) -> vec2i {
+    // Round locally so atlas placement cannot change a scaled sample.
+    return v.origin + vec2i(v.texel);
+}
