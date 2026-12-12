@@ -46,6 +46,10 @@ fn main() {
     // no DLL from the current folder or PATH, before anything else loads one (§4.1, "at its start")
     let hardened = harden();
     let deployment = Deployment::current();
+    if deployment.refuse_root_when_serving().is_err() {
+        eprintln!("liminal-xiu-pty: a hosted (serving) process never runs as root");
+        std::process::exit(1);
+    }
     let version = env!("CARGO_PKG_VERSION");
     let code = match args::parse(std::env::args().skip(1))
         .and_then(|mode| allowed_mode(mode, deployment))
