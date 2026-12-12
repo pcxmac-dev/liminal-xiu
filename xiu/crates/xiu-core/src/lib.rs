@@ -24,6 +24,7 @@ pub mod mystify;
 pub mod overlay;
 pub mod question;
 pub mod redact;
+pub mod scene; // R9a
 pub mod shell;
 pub mod stamp;
 pub mod state;
