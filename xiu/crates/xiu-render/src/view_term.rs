@@ -27,6 +27,7 @@ impl Default for ViewTerm {
             term: xiu_term::Term::new(xiu_term::Config {
                 cols: MIN_COLS,
                 rows: MIN_ROWS,
+                grapheme_always_on: true,
                 scrollback_rows: 0,
                 scrollback_bytes: 0,
                 budget: None,
@@ -144,9 +145,8 @@ impl ViewTerm {
                 if next != col {
                     cup(bytes, r, col);
                 }
-                next = col + write_grapheme(bytes, grapheme, width, col + width == cols);
-                // A narrow base plus VS16 can leave a column unused. Keep any preedit on
-                // its reserved blank as well.
+                next = col + write_grapheme(bytes, grapheme, width);
+                // Width overrides can leave a column unused. Keep its preedit underline.
                 if underlined {
                     while next < col + width {
                         bytes.push(' ');
@@ -191,35 +191,22 @@ fn cup(bytes: &mut String, row: usize, col: usize) {
     write!(bytes, "\x1b[{};{}H", row + 1, col + 1).unwrap();
 }
 
-/// Fit the Program-width scalars to the columns assigned by the shell. A control in a
-/// View is text, so it occupies a blank and never enters the terminal parser as a command.
-fn write_grapheme(bytes: &mut String, grapheme: &str, width: usize, at_margin: bool) -> usize {
+/// Send a whole cluster when the Program width fits the shell's columns. A control in a
+/// View occupies a blank and never enters the terminal parser as a command.
+fn write_grapheme(bytes: &mut String, grapheme: &str, width: usize) -> usize {
     if let [b' '..=b'~'] = grapheme.as_bytes() {
         bytes.push_str(grapheme);
         return 1;
     }
-    let mut used = 0;
-    // A mark after a *narrow* last-column base needs the terminal's pending-wrap state to
-    // join that base. The width bound below prevents printing a character past the margin.
-    if at_margin {
-        bytes.push_str("\x1b[?7h");
+    if grapheme.chars().any(char::is_control) {
+        bytes.push(' ');
+        return 1;
     }
-    for c in grapheme.chars() {
-        let c = if c.is_control() { ' ' } else { c };
-        let w = Widths::default().width(c);
-        if used + w > width {
-            break;
-        }
-        if w == 0 && used == 0 {
-            bytes.push(' ');
-            used = 1;
-        }
-        bytes.push(c);
-        used += w;
+    let used = Widths::default().cluster_width(grapheme);
+    if used > width {
+        return 0;
     }
-    if at_margin {
-        bytes.push_str("\x1b[?7l");
-    }
+    bytes.push_str(grapheme);
     used
 }
 
@@ -400,13 +387,9 @@ mod tests {
                         assert!(!cell.is_wide());
                         continue;
                     }
-                    let expected = match grapheme {
-                        "👩\u{200d}💻" => "👩\u{200d}",
-                        _ => grapheme,
-                    };
-                    assert_eq!(text, expected, "row {r} col {col}");
+                    assert_eq!(text, grapheme, "row {r} col {col}");
                     assert_eq!(cell.fg, fg);
-                    let wide = width == 2 && grapheme != "⚠\u{fe0f}";
+                    let wide = width == 2;
                     assert_eq!(cell.is_wide(), wide);
                     if wide {
                         assert!(term.row_cells(r)[col + 1].is_spacer());
@@ -581,7 +564,6 @@ mod tests {
     /// - Block cursor: original-ink text plus a background-ink redraw in front.
     /// - Preedit: same bottom pixels and tint, now on top of text. Where ink covers a
     ///   bottom pixel the underline wins; the rectangles alone cannot predict font ink.
-    /// - ZWJ: retain the first wide cell and its joiner. VS16: fit the glyph to one column.
     /// - Ambiguous ±, · and λ stay one column. The glibc-wide U+3248..U+324F cannot
     ///   fit the View's single column, so their ink is omitted.
     /// - Screen bounds: drop a wide glyph straddling the right edge; clamp an end-of-full-row
@@ -630,12 +612,6 @@ mod tests {
                             if q.left + q.width
                                 > (margin.left + COLS as u32 * cell.width) as f32 => {}
                         Some(_) => {
-                            if sample.text.as_deref() == Some("👩\u{200d}💻") {
-                                sample.text = Some("👩\u{200d}".into());
-                            }
-                            if sample.text.as_deref() == Some("⚠\u{fe0f}") {
-                                sample.rect[2] = cell.width as f32;
-                            }
                             if q.color == BACKGROUND {
                                 cursor_text = Some(Sample {
                                     text: sample.text.clone(),
