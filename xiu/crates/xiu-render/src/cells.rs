@@ -411,8 +411,8 @@ impl Grid {
             let end = chars.peek().map_or(text.len(), |&(i, _)| i);
             let rect = self.rect(row, col..col + width);
             let ink = Ink::of(term, &source.cells[col]);
-            for column in col..col + width {
-                let bg = Ink::of(term, &source.cells[column]).bg;
+            for (column, cell) in source.cells.iter().enumerate().skip(col).take(width) {
+                let bg = Ink::of(term, cell).bg;
                 front.push(self.instance(self.rect(row, column..column + 1), bg, None));
             }
             if has_ink(c) {
