@@ -106,7 +106,12 @@ impl Drawer {
         } = target;
         let mut stack = vec![Attachment {
             view,
-            bounds: Bounds::full(size),
+            // A tile occupies the entire attachment, with document-space bounds.
+            bounds: if rect.is_some() {
+                Bounds::full(size)
+            } else {
+                viewport
+            },
             format,
         }];
         self.geometry(format);
@@ -138,6 +143,7 @@ impl Drawer {
                 Op::Begin {
                     bounds, end, slot, ..
                 } => {
+                    let bounds = bounds.intersection(viewport);
                     if bounds.is_empty() {
                         i = *end + 1;
                         continue;
@@ -150,18 +156,16 @@ impl Drawer {
                     ));
                     stack.push(Attachment {
                         view,
-                        bounds: *bounds,
+                        bounds,
                         format: PAGE_FORMAT,
                     });
                 }
                 Op::End(begin) => {
-                    let Op::Begin {
-                        bounds, opacity, ..
-                    } = frame.ops[*begin]
-                    else {
+                    let Op::Begin { opacity, .. } = frame.ops[*begin] else {
                         unreachable!()
                     };
                     let layer = stack.pop().unwrap();
+                    let bounds = layer.bounds;
                     let target = stack.last().unwrap();
                     let mut pass = pass(encoder, target.view, wgpu::LoadOp::Load);
                     pass.set_scissor_rect(
@@ -213,6 +217,10 @@ impl Drawer {
                             break;
                         }
                         let s = clip.scissor.intersection(target.bounds);
+                        if s.is_empty() {
+                            i += 1;
+                            continue;
+                        }
                         pass.set_scissor_rect(
                             s.x - target.bounds.x,
                             s.y - target.bounds.y,

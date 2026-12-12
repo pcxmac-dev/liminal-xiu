@@ -3,6 +3,8 @@ use super::*;
 impl Drawer {
     /// Draw the whole document over white and return straight RGBA8. This convenience
     /// entry owns a complete frame. Submit any prior uses of the cache before calling.
+    /// Documents up to 32 Mi pixels are split at the device limit or 8192 per side.
+    /// Draw, layer and batch counts include all tiles. Resource counts are per document.
     pub fn render_offscreen(
         &mut self,
         list: &DisplayList,
@@ -11,54 +13,106 @@ impl Drawer {
         rasterizer: &mut dyn PageRasterizer,
         images: &mut dyn ImageSource,
     ) -> Result<(Rgba8Image, DrawReport), DrawError> {
+        self.render_tiles(list, scale, cache, rasterizer, images, self.side_limit())
+    }
+
+    fn render_tiles(
+        &mut self,
+        list: &DisplayList,
+        scale: f32,
+        cache: &mut GlyphCache,
+        rasterizer: &mut dyn PageRasterizer,
+        images: &mut dyn ImageSource,
+        side: u32,
+    ) -> Result<(Rgba8Image, DrawReport), DrawError> {
         list.validate().map_err(DrawError::InvalidList)?;
         let size = [list.size.width, list.size.height].map(|v| (v * scale).ceil().max(1.) as u32);
-        self.check_size(scale, size)?;
+        Self::check_size(scale, size)?;
         cache.view(&self.device, Kind::Mask)?;
-        let tex = texture(
-            &self.device,
-            "page readback target",
-            size,
-            PAGE_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let view = tex.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         cache.begin_frame();
-        let report = self.draw_validated(
+        // Keep the root and all positions in document pixels. In particular, converting a
+        // tile offset to CSS pixels and back can change subpixel bins and rounded baselines.
+        let root = crate::geometry::Affine::root(scale, [0.; 2], [0; 2]);
+        let mut frame = self.prepare(
             list,
             scale,
             cache,
             rasterizer,
             images,
-            Target {
-                encoder: &mut encoder,
-                view: &view,
-                origin: [0.; 2],
-                rect: None,
-                size,
-                format: PAGE_FORMAT,
-                underlay: Some(Color::WHITE),
-            },
+            Bounds::full(size),
+            None,
+            root,
         )?;
-        // With the white underlay all pixels are opaque, so associated and straight
-        // channels coincide even on partially covered edges.
-        let pixels = self.read_pixels(encoder, &tex)?;
-        Ok((
-            Rgba8Image {
-                width: size[0],
-                height: size[1],
-                pixels,
-            },
-            report,
-        ))
+        let [width, height] = size;
+        let mut image = Rgba8Image {
+            width,
+            height,
+            pixels: vec![0; (width * height * 4) as usize],
+        };
+        for y in (0..height).step_by(side as usize) {
+            for x in (0..width).step_by(side as usize) {
+                let tile = Bounds {
+                    x,
+                    y,
+                    w: side.min(width - x),
+                    h: side.min(height - y),
+                };
+                frame.budget(tile)?;
+                let size = [tile.w, tile.h];
+                let tex = texture(
+                    &self.device,
+                    "page readback target",
+                    size,
+                    PAGE_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                );
+                let view = tex.create_view(&Default::default());
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                self.encode(
+                    &mut frame,
+                    cache,
+                    Target {
+                        encoder: &mut encoder,
+                        view: &view,
+                        origin: [0.; 2],
+                        rect: None,
+                        size,
+                        format: PAGE_FORMAT,
+                        underlay: Some(Color::WHITE),
+                    },
+                    tile,
+                );
+                // With a white underlay every pixel is opaque, so associated and straight
+                // channels coincide. Finish this tile before allocating its successor.
+                self.read_tile(encoder, &tex, &mut image, x, y)?;
+            }
+        }
+        Ok((image, frame.report))
     }
 
+    #[cfg(test)]
     fn read_pixels(
+        &self,
+        encoder: wgpu::CommandEncoder,
+        tex: &wgpu::Texture,
+    ) -> Result<Vec<u8>, DrawError> {
+        let mut image = Rgba8Image {
+            width: tex.width(),
+            height: tex.height(),
+            pixels: vec![0; (tex.width() * tex.height() * 4) as usize],
+        };
+        self.read_tile(encoder, tex, &mut image, 0, 0)?;
+        Ok(image.pixels)
+    }
+
+    fn read_tile(
         &self,
         mut encoder: wgpu::CommandEncoder,
         tex: &wgpu::Texture,
-    ) -> Result<Vec<u8>, DrawError> {
+        image: &mut Rgba8Image,
+        x: u32,
+        y: u32,
+    ) -> Result<(), DrawError> {
         let (width, height) = (tex.width(), tex.height());
         let row = width * 4;
         let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -91,17 +145,18 @@ impl Drawer {
         recv.recv()
             .map_err(|e| DrawError::Readback(e.to_string()))?
             .map_err(|e| DrawError::Readback(e.to_string()))?;
-        let mut pixels = Vec::with_capacity(row as usize * height as usize);
         {
             let data = buffer
                 .get_mapped_range(..)
                 .map_err(|e| DrawError::Readback(format!("{e:?}")))?;
-            for line in data.chunks_exact(stride as usize) {
-                pixels.extend_from_slice(&line[..row as usize]);
+            let start = ((y * image.width + x) * 4) as usize;
+            let rows = image.pixels[start..].chunks_mut(image.width as usize * 4);
+            for (out, line) in rows.zip(data.chunks_exact(stride as usize)) {
+                out[..row as usize].copy_from_slice(&line[..row as usize]);
             }
         }
         buffer.unmap();
-        Ok(pixels)
+        Ok(())
     }
 }
 
@@ -109,6 +164,96 @@ impl Drawer {
 mod tests {
     use super::*;
     use lhtml_display_list::{DisplayItem, Rect, Size};
+
+    #[test]
+    fn forced_tiles_match_one_attachment_across_layers_clips_images_and_text() {
+        use lhtml_display_list::{FontIndex, Glyph, ImageIndex, Point, TextRun};
+        let Some(gpu) = crate::headless_device() else {
+            return;
+        };
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut list =
+            DisplayList::from_bytes(include_bytes!("../../tests/fixtures/hello.lhdl")).unwrap();
+        list.size = Size {
+            width: 29.,
+            height: 23.,
+        };
+        list.items = vec![
+            DisplayItem::PushStackingContext {
+                z_index: 0,
+                opacity: 0.75,
+            },
+            DisplayItem::PushClip {
+                rect: Rect::new(1.5, 2.25, 26., 19.),
+                radii: None,
+            },
+            DisplayItem::Image {
+                image: ImageIndex(0),
+                rect: Rect::new(0., 0., 28., 21.),
+                rendering: lhtml_display_list::ImageRendering::Pixelated,
+            },
+            DisplayItem::PushStackingContext {
+                z_index: 1,
+                opacity: 0.5,
+            },
+            DisplayItem::Text(TextRun {
+                font: FontIndex(0),
+                size: 10.,
+                color: Color::BLACK,
+                origin: Point { x: 8.1, y: 16. },
+                glyphs: vec![Glyph {
+                    id: 'A' as u32,
+                    x: 0.,
+                    y: 0.,
+                }],
+                text: "A".into(),
+                clusters: vec![0],
+            }),
+            DisplayItem::PopStackingContext,
+            DisplayItem::PopClip,
+            DisplayItem::PopStackingContext,
+        ];
+        let mut render = |side| {
+            let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+            let mut calls = 0;
+            let (image, report) = drawer
+                .render_tiles(
+                    &list,
+                    1.25,
+                    &mut cache,
+                    &mut (),
+                    &mut |_| {
+                        calls += 1;
+                        Some(Rgba8Image {
+                            width: 2,
+                            height: 1,
+                            pixels: vec![255, 0, 0, 255, 0, 0, 255, 255],
+                        })
+                    },
+                    side,
+                )
+                .unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(report.atlas_misses, 1);
+            assert_eq!(report.skipped, Skipped::default());
+            (image, report.layers)
+        };
+        let (single, layers) = render(64);
+        let (tiled, tile_layers) = render(16);
+        assert_eq!(layers, 2);
+        assert!(tile_layers > layers);
+        assert_eq!((tiled.width, tiled.height), (37, 29));
+        for (i, (a, b)) in tiled
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(single.pixels.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert_eq!(a, b, "pixel ({}, {})", i % 37, i / 37);
+        }
+    }
 
     /// Draw a page over an existing opaque blue scene and read the attachment.
     fn draw_viewport(

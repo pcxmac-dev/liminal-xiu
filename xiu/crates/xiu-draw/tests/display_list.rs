@@ -458,9 +458,11 @@ fn invalid_layers_and_oversize_offscreen_are_typed_errors() {
     let Some(gpu) = headless_device() else { return };
     let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
     let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
-    let mut l = list(8193., 1., vec![]);
+    let mut l = list(8193., 1., vec![rect(8192., 0., 1., 1., Color::BLACK)]);
     let mut render = |l: &DisplayList| drawer.render_offscreen(l, 1., &mut cache, &mut (), &mut ());
-    assert!(matches!(render(&l), Err(DrawError::TargetTooLarge)));
+    let (wide, _) = render(&l).unwrap();
+    probe(&wide, 8191, 0, WHITE, 0);
+    probe(&wide, 8192, 0, BLACK, 0);
     l.size = size(8192., 4097.);
     assert!(matches!(render(&l), Err(DrawError::TargetTooLarge)));
     l.items = vec![layer(0.5); 33];
@@ -475,10 +477,13 @@ fn every_item_uses_a_viewport_and_reports_unavailable_resources() {
     let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
     let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
     let l = fixture("every-item");
-    assert!(matches!(
-        drawer.render_offscreen(&l, 1., &mut cache, &mut (), &mut ()),
-        Err(DrawError::TargetTooLarge)
-    ));
+    let (whole, full_report) = drawer
+        .render_offscreen(&l, 1., &mut cache, &mut (), &mut ())
+        .unwrap();
+    assert_eq!((whole.width, whole.height), (800, 12000));
+    assert_eq!(whole.pixels.len(), 800 * 12000 * 4);
+    // The translucent canvas over white extends through the final short tile.
+    probe(&whole, 799, 11999, [143, 159, 175, 255], 1);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("every item viewport"),
@@ -528,4 +533,15 @@ fn every_item_uses_a_viewport_and_reports_unavailable_resources() {
             ..Default::default()
         }
     );
+    assert_eq!(full_report.skipped, report.skipped);
+    // Request just the viewport for the reference, independent of the device's
+    // tile size. Use the complete list, including items outside that viewport.
+    let mut visible = l;
+    visible.size = visible.viewport;
+    let (viewport, viewport_report) = drawer
+        .render_offscreen(&visible, 1., &mut cache, &mut (), &mut ())
+        .unwrap();
+    assert_eq!((viewport.width, viewport.height), (800, 600));
+    assert_eq!(viewport_report.skipped, report.skipped);
+    golden(&gpu, "every-item", &visible, &viewport, false);
 }

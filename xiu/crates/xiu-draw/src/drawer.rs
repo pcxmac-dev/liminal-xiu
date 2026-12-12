@@ -164,19 +164,10 @@ impl Drawer {
         target: Target<'_>,
     ) -> Result<DrawReport, DrawError> {
         list.validate().map_err(DrawError::InvalidList)?;
-        self.draw_validated(list, scale, cache, rasterizer, images, target)
-    }
-
-    fn draw_validated(
-        &mut self,
-        list: &DisplayList,
-        scale: f32,
-        cache: &mut GlyphCache,
-        rasterizer: &mut dyn PageRasterizer,
-        images: &mut dyn ImageSource,
-        target: Target<'_>,
-    ) -> Result<DrawReport, DrawError> {
-        self.check_size(scale, target.size)?;
+        Self::check_size(scale, target.size)?;
+        if target.size.iter().any(|&side| side > self.side_limit()) {
+            return Err(DrawError::TargetTooLarge);
+        }
         if !target.origin.iter().all(|x| x.is_finite())
             || !matches!(
                 target.format,
@@ -186,37 +177,58 @@ impl Drawer {
             return Err(DrawError::InvalidTarget);
         }
         let viewport = target.viewport()?;
-        let atlas = cache.view(&self.device, Kind::Mask)?;
-        if self.atlas.as_ref() != Some(atlas) {
-            self.atlas = Some(atlas.clone());
-            self.text.clear();
-        }
         let root = crate::geometry::Affine::root(scale, target.origin, [viewport.x, viewport.y]);
-        let pinned = frame::pin(&self.device, cache, list, rasterizer, root, scale)?;
-        let mut frame = frame::Frame::prepare(
-            self,
+        let mut frame = self.prepare(
             list,
+            scale,
             cache,
             rasterizer,
             images,
             viewport,
             target.rect.and(target.underlay),
             root,
-            pinned,
         )?;
+        frame.budget(viewport)?;
         self.encode(&mut frame, cache, target, viewport);
         Ok(frame.report)
     }
 
-    fn check_size(&self, scale: f32, [w, h]: [u32; 2]) -> Result<(), DrawError> {
+    // One document preparation, even when readback needs several attachments.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        &mut self,
+        list: &DisplayList,
+        scale: f32,
+        cache: &mut GlyphCache,
+        rasterizer: &mut dyn PageRasterizer,
+        images: &mut dyn ImageSource,
+        viewport: Bounds,
+        underlay: Option<Color>,
+        root: crate::geometry::Affine,
+    ) -> Result<frame::Frame, DrawError> {
+        let atlas = cache.view(&self.device, Kind::Mask)?;
+        if self.atlas.as_ref() != Some(atlas) {
+            self.atlas = Some(atlas.clone());
+            self.text.clear();
+        }
+        let pinned = frame::pin(&self.device, cache, list, rasterizer, root, scale)?;
+        frame::Frame::prepare(
+            self, list, cache, rasterizer, images, viewport, underlay, root, pinned,
+        )
+    }
+
+    fn side_limit(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d.min(8192)
+    }
+
+    fn check_size(scale: f32, [w, h]: [u32; 2]) -> Result<(), DrawError> {
         if !scale.is_finite() || scale <= 0. {
             return Err(DrawError::InvalidScale);
         }
         if w == 0 || h == 0 {
             return Err(DrawError::InvalidTarget);
         }
-        let limit = self.device.limits().max_texture_dimension_2d.min(8192);
-        if w.max(h) > limit || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        if u64::from(w) * u64::from(h) > MAX_PIXELS {
             return Err(DrawError::TargetTooLarge);
         }
         Ok(())

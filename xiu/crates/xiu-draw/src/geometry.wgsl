@@ -293,7 +293,13 @@ fn border(p: vec2f, outer: f32, inner: f32) -> vec4f {
     let mode = u32(paint.options.x);
     var color = in.tint;
     if mode == IMAGE {
-        color *= textureSampleLevel(picture, image_filter, in.local/paint.rect.xy, 0.);
+        // Clipping the quad to different tiles can round an interpolated UV to
+        // opposite sides of a nearest-texel boundary. Invert the affine at the
+        // pixel centre instead. Singular shapes are culled before encoding.
+        let p = in.pos.xy - paint.view.zw;
+        let m = paint.affine;
+        let local = vec2f(m.w*p.x - m.z*p.y, m.x*p.y - m.y*p.x) / (m.x*m.w - m.y*m.z);
+        color *= textureSampleLevel(picture, image_filter, local/paint.rect.xy, 0.);
     } else if mode == STYLED_BORDER {
         let outer = box_coverage(in.local, paint.rect.xy, paint.rx, paint.ry);
         color = border(in.local, outer, inset_coverage(in.local, 1.));

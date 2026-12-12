@@ -305,7 +305,6 @@ impl Frame {
         frame.report.skipped.missing_face = glyph_stats.missing_face;
         frame.report.skipped.atlas_full = glyph_stats.atlas_full;
         frame.report.skipped.glyph_too_large = glyph_stats.glyph_too_large;
-        frame.budget()?;
         Ok(frame)
     }
 
@@ -320,13 +319,15 @@ impl Frame {
 
     /// Assign exact-size pool slots by their command-stream lifetimes. All reservation
     /// and limit checks finish before we record the first pass into the caller's encoder.
-    fn budget(&mut self) -> Result<(), DrawError> {
+    pub(super) fn budget(&mut self, viewport: Bounds) -> Result<(), DrawError> {
+        self.layer_sizes.clear();
         let mut free: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
         let mut layer_bytes = 0u64;
         let mut command_bytes = 0usize;
         let mut glyph_bytes = 0usize;
         let mut cached = MaskCache::default();
-        for i in 0..self.ops.len() {
+        let mut i = 0;
+        while i < self.ops.len() {
             match &mut self.ops[i] {
                 Op::Paint(clip, primitive) => {
                     if let Some(id) = clip.mask {
@@ -337,7 +338,14 @@ impl Frame {
                         Primitive::Glyphs(q) => glyph_bytes += Text::page_bytes(q.len()),
                     }
                 }
-                Op::Begin { bounds, slot, .. } if !bounds.is_empty() => {
+                Op::Begin {
+                    bounds, slot, end, ..
+                } => {
+                    let bounds = bounds.intersection(viewport);
+                    if bounds.is_empty() {
+                        i = *end + 1;
+                        continue;
+                    }
                     let size = [bounds.w, bounds.h];
                     *slot = if let Some(index) = free.get_mut(&size).and_then(Vec::pop) {
                         index
@@ -356,12 +364,11 @@ impl Frame {
                     let Op::Begin { bounds, slot, .. } = self.ops[begin] else {
                         unreachable!()
                     };
-                    if !bounds.is_empty() {
-                        free.entry([bounds.w, bounds.h]).or_default().push(slot);
-                    }
+                    let bounds = bounds.intersection(viewport);
+                    free.entry([bounds.w, bounds.h]).or_default().push(slot);
                 }
-                _ => {}
             }
+            i += 1;
             if command_bytes.next_multiple_of(CHUNK_BYTES) + glyph_bytes > INSTANCE_BYTES {
                 return Err(DrawError::Budget("draw data"));
             }
@@ -550,13 +557,13 @@ mod tests {
             .collect();
         let mut frame = empty_frame();
         frame.ops.push(Op::Paint(clip, Primitive::Glyphs(quads)));
-        frame.budget().unwrap();
+        frame.budget(Bounds::full([8192, 4096])).unwrap();
         let shape = Shape::underlay(clip.scissor, Color::WHITE);
         frame
             .ops
             .push(Op::Paint(clip, Primitive::Shape(Box::new(shape), None)));
         assert!(matches!(
-            frame.budget(),
+            frame.budget(Bounds::full([8192, 4096])),
             Err(DrawError::Budget("draw data"))
         ));
     }
@@ -571,7 +578,7 @@ mod tests {
         };
         let mut frame = empty_frame();
         frame.ops = vec![begin(), Op::End(0), begin(), Op::End(2)];
-        frame.budget().unwrap();
+        frame.budget(Bounds::full([8192, 4096])).unwrap();
         assert_eq!(frame.layer_sizes, [[8192, 4096]]);
         frame.layer_sizes.clear();
         frame.ops = vec![
@@ -583,7 +590,7 @@ mod tests {
             Op::End(0),
         ];
         assert!(matches!(
-            frame.budget(),
+            frame.budget(Bounds::full([8192, 4096])),
             Err(DrawError::Budget("opacity textures"))
         ));
     }
