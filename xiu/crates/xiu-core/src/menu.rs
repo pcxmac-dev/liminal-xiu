@@ -299,6 +299,7 @@ pub struct Layout {
     pub title: Vec<Rect>,
     pub title_text: Vec<String>,
     pub rows: Vec<Rect>,
+    pub row_text: Vec<Vec<String>>,
     pub first_item: usize,
     pub focus: Rect,
 }
@@ -311,6 +312,36 @@ fn ellipsis(mut line: String, columns: usize, width: &impl Fn(char) -> usize) ->
     }
     line.push('…');
     line
+}
+
+/// Keep a disabled command and its explanation together. Prefer word breaks,
+/// splitting a single long word only when no whole word fits.
+fn wrap_row(mut text: &str, columns: usize, width: &impl Fn(char) -> usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    while !text.is_empty() {
+        let mut used = 0;
+        let end = text.char_indices().find_map(|(i, c)| {
+            used += width(c);
+            (used > columns).then_some(i)
+        });
+        let Some(end) = end else {
+            lines.push(text.into());
+            break;
+        };
+        if end == 0 {
+            // No complete glyph fits the viewport.
+            break;
+        }
+        let split = if text.as_bytes()[end] == b' ' {
+            end
+        } else {
+            text[..end].rfind(' ').filter(|i| *i > 0).unwrap_or(end)
+        };
+        let (line, rest) = text.split_at(split);
+        lines.push(line.into());
+        text = rest.trim_start_matches(' ');
+    }
+    lines
 }
 
 /// Wrap ordinary titles, reserving only one row for the paste preview. Read only
@@ -421,12 +452,33 @@ pub fn layout(
         .max(12)
         .min(text_cap);
     let panel_w = (content_cols as u32 * cw + 2 * pad + mark).min(vw);
-    let desired_rows = row_h.saturating_mul(menu.items.len() as u32);
-    let vpad = (ch / 2).min(vh.saturating_sub(row_h + ch) / 2);
+    let columns = (panel_w.saturating_sub(2 * pad) / cw) as usize;
+    let all_text: Vec<_> = menu
+        .items
+        .iter()
+        .zip(row_labels)
+        .map(|(item, label)| {
+            if item.enabled.is_err() {
+                wrap_row(&label, columns, &width)
+            } else {
+                vec![label]
+            }
+        })
+        .collect();
+    let heights: Vec<_> = all_text
+        .iter()
+        .map(|lines| row_h.max(ch * lines.len() as u32))
+        .collect();
+    let tallest = heights.iter().copied().max().unwrap_or(row_h);
+    // Leave space for one wrapped explanation beside the enabled focus row.
+    // At the smallest heights the Menu target already identifies the panel.
+    let minimum = row_h + if tallest > row_h { tallest } else { ch };
+    let desired_rows: u32 = heights.iter().sum();
+    let vpad = (ch / 2).min(vh.saturating_sub(minimum) / 2);
     let room = vh.saturating_sub(2 * vpad);
     let title_limit = if menu.help_line.is_some() {
         (room.saturating_sub(row_h) / ch) as usize
-    } else if room >= row_h + ch {
+    } else if room >= row_h + ch && (tallest == row_h || room >= minimum + ch) {
         ((room.saturating_sub(desired_rows) / ch).clamp(1, 4)) as usize
     } else {
         0
@@ -434,10 +486,21 @@ pub fn layout(
     let title_text = title_lines(menu, content_cols, title_limit, &width);
     let title_h = ch * title_text.len() as u32;
     let row_room = room.saturating_sub(title_h);
-    let visible = ((row_room / row_h).max(1) as usize).min(menu.items.len());
-    let first_item = menu.focus.saturating_add(1).saturating_sub(visible);
-    let drawn_row_h = row_h.min(row_room);
-    let panel_h = 2 * vpad + title_h + visible as u32 * drawn_row_h;
+    let mut first_item = menu.focus.min(heights.len().saturating_sub(1));
+    let mut past = first_item;
+    let mut used = 0;
+    for &h in &heights[first_item..] {
+        if used + h > row_room && past > first_item {
+            break;
+        }
+        used += h.min(row_room);
+        past += 1;
+    }
+    while first_item > 0 && used + heights[first_item - 1] <= row_room {
+        first_item -= 1;
+        used += heights[first_item];
+    }
+    let panel_h = 2 * vpad + title_h + used;
     let (x, y) = match anchor {
         Anchor::Center => ((vw - panel_w) / 2, (vh - panel_h) / 2),
         Anchor::Below { x, y } => (x.min(vw - panel_w), y.min(vh - panel_h)),
@@ -456,12 +519,17 @@ pub fn layout(
             height: ch,
         })
         .collect();
-    let rows: Vec<_> = (0..visible)
-        .map(|i| Rect {
-            x,
-            y: y + vpad + title_h + i as u32 * drawn_row_h,
-            width: panel_w,
-            height: drawn_row_h,
+    let rows: Vec<_> = heights[first_item..past]
+        .iter()
+        .scan(y + vpad + title_h, |y, h| {
+            let rect = Rect {
+                x,
+                y: *y,
+                width: panel_w,
+                height: row_room.min(*h),
+            };
+            *y += rect.height;
+            Some(rect)
         })
         .collect();
     let focus = rows
@@ -473,6 +541,11 @@ pub fn layout(
         title,
         title_text,
         rows,
+        row_text: all_text
+            .into_iter()
+            .skip(first_item)
+            .take(past - first_item)
+            .collect(),
         first_item,
         focus,
     }
@@ -490,6 +563,50 @@ pub fn hit(layout: &Layout, point: (f64, f64)) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::question;
+
+    #[test]
+    fn both_disabled_explanations_fit_their_rows_in_a_twenty_by_six_menu() {
+        let mut m = window_menu();
+        let cell = CellSize {
+            width: 9,
+            height: 16,
+        };
+        let mut seen = [false; 2];
+        for _ in 0..4 {
+            let g = layout(
+                &m,
+                (180, 96),
+                cell,
+                1.,
+                Anchor::Below { x: 94, y: 29 },
+                |_| 1,
+            );
+            for (i, row) in g.rows.iter().enumerate() {
+                let n = g.first_item + i;
+                if m.items[n].enabled.is_err() {
+                    let cols = (row.width - 2 * cell.width) / cell.width;
+                    let lines = row.height / cell.height;
+                    assert!(
+                        cols * lines >= m.items[n].row_label().chars().count() as u32,
+                        "disabled row {n} cannot display its reason"
+                    );
+                    let labels = &g.row_text[i];
+                    assert!(labels.iter().all(|s| s.chars().count() <= cols as usize));
+                    assert!(labels.len() <= lines as usize);
+                    assert_eq!(labels.join(" "), m.items[n].row_label());
+                    assert_eq!(
+                        hit(&g, (row.x as f64, (row.y + row.height - 1) as f64)),
+                        Some(n)
+                    );
+                    assert_eq!(activate(&mut m, n), MenuOutcome::Stay);
+                    seen[n - 3] = true;
+                }
+            }
+            key(&mut m, MenuKey::Down);
+            assert!(m.items[m.focus].enabled.is_ok());
+        }
+        assert_eq!(seen, [true, true]);
+    }
 
     #[test]
     fn window_menu_commands_and_disabled_reasons_belong_to_the_window() {

@@ -127,18 +127,31 @@ impl Labels<'_> {
                 MARK,
             );
         }
-        for (item, row) in menu.items[layout.first_item..].iter().zip(&layout.rows) {
+        for ((item, row), lines) in menu.items[layout.first_item..]
+            .iter()
+            .zip(&layout.rows)
+            .zip(&layout.row_text)
+        {
             let rect = Rect {
                 x: row.x + inset,
                 width: row.width.saturating_sub(2 * inset),
                 ..*row
             };
-            self.label(
-                rect,
-                &item.row_label(),
-                Face::Regular,
-                if item.enabled.is_ok() { INK } else { DIM },
-            );
+            let ink = if item.enabled.is_ok() { INK } else { DIM };
+            let h = self.cell.height;
+            let y = rect.y + rect.height.saturating_sub(h * lines.len() as u32) / 2;
+            for (i, line) in lines.iter().enumerate().take((rect.height / h) as usize) {
+                self.label(
+                    Rect {
+                        y: y + i as u32 * h,
+                        height: h,
+                        ..rect
+                    },
+                    line,
+                    Face::Regular,
+                    ink,
+                );
+            }
         }
     }
 }
