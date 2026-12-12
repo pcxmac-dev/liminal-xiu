@@ -649,7 +649,7 @@ fn decrqm_for_every_mode() {
         (1006, 2),
         (1007, 1),
         (1015, 4),
-        (1016, 0),
+        (1016, 2),
         (1034, 4),
         (1036, 3),
         (1039, 3),
@@ -666,12 +666,19 @@ fn decrqm_for_every_mode() {
         assert_eq!(q(&mut t, m), format!("\x1b[?{m};{v}$y"), "mode {m}");
     }
     for m in [
-        1u16, 5, 9, 12, 66, 67, 1000, 1002, 1003, 1004, 1006, 2004, 2026,
+        1u16, 5, 9, 12, 66, 67, 1000, 1002, 1003, 1004, 1006, 1016, 2004, 2026,
     ] {
         feed(&mut t, &format!("\x1b[?{m}h"));
         assert_eq!(q(&mut t, m), format!("\x1b[?{m};1$y"), "mode {m} set");
         feed(&mut t, &format!("\x1b[?{m}l"));
     }
+    assert_eq!(q(&mut t, 1016), "\x1b[?1016;2$y");
+    feed(&mut t, "\x1b[?1002;1006;1016h");
+    assert!(t.input_modes().pixel_mouse);
+    feed(&mut t, "\x1b[?1016l");
+    assert!(!t.input_modes().pixel_mouse);
+    assert!(t.input_modes().sgr_mouse);
+    assert_eq!(t.input_modes().mouse, crate::MouseMode::Button);
     feed(&mut t, "\x1b[?1049h");
     assert_eq!(q(&mut t, 1049), "\x1b[?1049;1$y");
     feed(&mut t, "\x1b[?1049l\x1b[?1007l");

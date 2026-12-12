@@ -404,6 +404,7 @@ impl Core {
             1004 => md.focus = on,
             1006 => md.sgr_mouse = on,
             1007 => md.alt_scroll = on,
+            1016 => md.pixel_mouse = on,
             1047 => {
                 if on {
                     self.set_alt(true, false);
@@ -481,6 +482,7 @@ impl Core {
             1004 => md.focus,
             1006 => md.sgr_mouse,
             1007 => md.alt_scroll,
+            1016 => md.pixel_mouse,
             2004 => md.bracketed_paste,
             2026 => md.sync,
             2027 if self.cfg.grapheme_always_on => return 3,
