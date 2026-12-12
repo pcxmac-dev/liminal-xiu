@@ -7,7 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+page = ["xiu-draw/display-list", "dep:lhtml-display-list"]
+
 [dependencies]
+lhtml-display-list = { workspace = true, optional = true }
 xiu-core.workspace = true
 # what is drawn behind the text: the scheme chosen, run by its host (0.22.5)
 xiu-scheme.workspace = true

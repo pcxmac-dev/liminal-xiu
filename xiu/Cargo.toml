@@ -31,6 +31,11 @@ xiu-scheme = { path = "crates/xiu-scheme" }
 xiu-pty = { path = "crates/xiu-pty" }
 xiu-stream = { path = "crates/xiu-stream" }
 lhtml-display-list = { git = "https://github.com/pcxmac-dev/plugin-xiu-html", rev = "1a9fe0420d6bfccf96a412ffecd2942bc643366a" }
+lhtml-engine = { git = "https://github.com/pcxmac-dev/plugin-xiu-html", rev = "1a9fe0420d6bfccf96a412ffecd2942bc643366a" }
+lhtml-text = { git = "https://github.com/pcxmac-dev/plugin-xiu-html", rev = "1a9fe0420d6bfccf96a412ffecd2942bc643366a" }
+lhtml-resource = { git = "https://github.com/pcxmac-dev/plugin-xiu-html", rev = "1a9fe0420d6bfccf96a412ffecd2942bc643366a" }
+lhtml-image = { git = "https://github.com/pcxmac-dev/plugin-xiu-html", rev = "1a9fe0420d6bfccf96a412ffecd2942bc643366a" }
+url = "2.5.9"
 # The background schemes compiled in (0.22.5): plugin-xiu-demos at a commit of its own, 0.3.0 since 0.22.8 (`ball` first,
 # the default, then `mystify`; xiu-app's src/schemes.rs adds them to the registry). It implements crates/xiu-scheme as
 # liminal-xiu has it: the [patch] below.

@@ -26,6 +26,14 @@ log.workspace = true
 winit.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+xiu-render = { workspace = true, features = ["page"] }
+lhtml-engine.workspace = true
+lhtml-text.workspace = true
+lhtml-resource.workspace = true
+lhtml-image.workspace = true
+url.workspace = true
+# Swash's colour outline and bitmap strikes use different alpha representations.
+read-fonts = "0.37"
 env_logger.workspace = true
 png.workspace = true
 # pasting text natively (Ctrl+V, Shift+Insert): the clipboard's text only, no images (0.22.1)
@@ -36,6 +44,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
