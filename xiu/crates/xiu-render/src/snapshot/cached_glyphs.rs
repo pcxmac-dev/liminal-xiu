@@ -96,6 +96,7 @@ fn cached_quads_survive_eviction_and_warm_start() {
         adapter,
         device,
         queue,
+        ..
     }) = headless_device()
     else {
         return;

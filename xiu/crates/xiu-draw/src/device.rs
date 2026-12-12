@@ -9,6 +9,19 @@ pub fn wgpu_backends(backend: RenderBackend) -> wgpu::Backends {
     }
 }
 
+/// WebGPU caps anisotropy at 16. Downlevel adapters can lack it entirely.
+pub fn anisotropy(adapter: &wgpu::Adapter) -> u16 {
+    if adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+    {
+        16
+    } else {
+        1
+    }
+}
+
 /// The limits asked of a device: WebGL 2's, so the same device works everywhere, with the
 /// adapter's own largest texture (a big window needs more than WebGL 2's 2048).
 pub fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
@@ -39,6 +52,7 @@ mod native {
     pub struct HeadlessDevice {
         pub backend: RenderBackend,
         pub adapter: wgpu::AdapterInfo,
+        pub anisotropy: u16,
         pub device: SharedDevice,
         pub queue: wgpu::Queue,
     }
@@ -88,6 +102,7 @@ mod native {
             Ok(Self {
                 backend,
                 adapter: info,
+                anisotropy: anisotropy(&adapter),
                 device: SharedDevice::new(device),
                 queue,
             })

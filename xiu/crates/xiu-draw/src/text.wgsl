@@ -3,13 +3,14 @@ struct Vertex {
     @location(0) texel: vec2f,
     @location(1) tint: vec4f,
     @location(2) @interpolate(flat) kind: u32,
+    @location(3) @interpolate(flat) origin: vec2i,
 }
 
 @vertex fn vs(@builtin(vertex_index) index: u32, @location(0) rect: vec4f,
               @location(1) atlas: vec4f, @location(2) tint: vec4f, @location(3) kind: u32) -> Vertex {
     let corner = vec2f(f32(index & 1u), f32(index >> 1u));
     return Vertex(vec4f(rect.xy + corner * rect.zw, 0, 1),
-                  atlas.xy + corner * atlas.zw, tint, kind);
+                  corner * atlas.zw, tint, kind, vec2i(atlas.xy));
 }
 
 @group(0) @binding(0) var mask: texture_2d<f32>;

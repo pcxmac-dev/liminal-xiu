@@ -1,10 +1,6 @@
-//! Draws the shell's view on a texture (the window's surface, the browser's canvas, or a
-//! snapshot's texture off-screen): a black background, the background scheme chosen behind the
-//! text when the animation runs (xiu-scheme's host runs it, 0.22.5) and the four symbols (the
-//! overlay's circle, then the window's controls: the triangle, the square and the X) in the
-//! upper-left corner over it (their own pass, first: [`crate::backdrop`], [`crate::toggle`]), then
-//! the terminal pass draws background runs, glyphs, decorations and the cursor. All glyphs share
-//! Xiu's atlas with page text.
+//! Retained console rows, scheme, depth-tested panel and optional post-pass.
+//! Window symbols, flash and menus stay in surface coordinates above the page.
+//! Terminal and page glyphs share one atlas for the entire frame.
 
 use std::collections::HashMap;
 use xiu_core::controls::Chrome;
@@ -23,9 +19,10 @@ use crate::cells::prepare_cells;
 use crate::cells::{CellInstance, CellLayers, CellLook, Grid};
 use crate::console::{Console, Painted, PanelPass, Repaint, row_band, view_damage};
 use crate::glyphs::{Face, GlyphSource, bitmap_for, key_for, strike};
-use crate::toggle;
 use crate::view_term::ViewTerm;
 use crate::viewport::{Row, RowCache, TermExtras, Viewport};
+use crate::{scene, toggle};
+use xiu_core::scene::{Camera, Grid as HitGrid, Pose};
 
 #[path = "chrome.rs"]
 pub mod chrome;
@@ -114,6 +111,9 @@ impl<'a> From<&'a View> for PaintInput<'a> {
 /// are renderer-owned. Consume it before preparing another frame on this painter.
 #[must_use]
 pub struct Prepared {
+    camera: Camera,
+    grid: HitGrid,
+    flat: bool,
     console: Option<wgpu::CommandBuffer>,
     changed: bool,
     painted: Option<Painted>,
@@ -317,6 +317,7 @@ fn resolve_frame_glyph(
 /// Placements live for a single submission. Both the ASCII table and the other
 /// grapheme map span every changed row and all three layers of that submission.
 struct GlyphFrame<'a> {
+    raster: Raster,
     device: &'a wgpu::Device,
     cache: &'a mut GlyphCache,
     source: &'a mut dyn GlyphSource,
@@ -342,7 +343,7 @@ impl GlyphFrame<'_> {
         for instance in instances {
             let placement = if let Some(glyph) = instance.glyph {
                 let grapheme = glyph.visible_text(term, row, preedit, &mut self.cluster);
-                let cell_px = [instance.rect[2] as u16, instance.rect[3] as u16];
+                let cell_px = self.raster.glyph_size(instance.rect);
                 let resolved = resolve_frame_glyph(
                     &mut self.ascii,
                     self.non_ascii,
@@ -379,7 +380,7 @@ impl GlyphFrame<'_> {
                 None
             };
             quads.push(Quad {
-                rect: instance.rect,
+                rect: self.raster.rect(instance.rect),
                 tint: instance.tint,
                 placement,
             });
@@ -396,6 +397,11 @@ pub(crate) struct RecordedFrame {
     pub(crate) mip_passes: usize,
     pub(crate) unresolved: (usize, usize),
     pub(crate) lookups: usize,
+    pub(crate) presented: Option<(Camera, HitGrid)>,
+    pub(crate) row_uploads: usize,
+    pub(crate) uniform_writes: usize,
+    pub(crate) symbol_uploads: usize,
+    pub(crate) glyph_size: Option<[u16; 2]>,
 }
 
 #[cfg(test)]
@@ -405,6 +411,80 @@ pub(crate) enum TestPath {
     Console,
     Direct,
     Background,
+}
+
+/// Map absolute edges, including scissor edges, exactly once. Rounding a
+/// repeated width instead would accumulate gaps across the grid.
+#[derive(Clone, Copy)]
+struct Raster {
+    size: (u32, u32),
+    surface_height: u32,
+    x: f64,
+    y: f64,
+}
+
+impl Raster {
+    fn new(surface: (u32, u32), size: (u32, u32)) -> Self {
+        Self {
+            size,
+            surface_height: surface.1,
+            x: f64::from(size.0) / f64::from(surface.0),
+            y: f64::from(size.1) / f64::from(surface.1),
+        }
+    }
+
+    fn rect(self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        if self.x == 1. && self.y == 1. {
+            return [x, y, w, h];
+        }
+        let horizontal = |p| (f64::from(p) * self.x).round() as f32;
+        let vertical = |p| (f64::from(p) * self.y).round() as f32;
+        let (left, top) = (horizontal(x), vertical(y));
+        [left, top, horizontal(x + w) - left, vertical(y + h) - top]
+    }
+
+    fn band(self, band: std::ops::Range<u32>) -> std::ops::Range<u32> {
+        let edge = |y| (f64::from(y) * self.y).round() as u32;
+        edge(band.start)..edge(band.end)
+    }
+
+    fn glyph_ratio(self) -> f64 {
+        // A receding grid can be much smaller than the minimum font size.
+        // Keep native ink in that case and shrink the destination rectangles.
+        self.x.max(self.y).max(1.)
+    }
+
+    fn glyph_size(self, [_, _, w, h]: [f32; 4]) -> [u16; 2] {
+        [w, h].map(|v| (f64::from(v) * self.glyph_ratio()).ceil() as u16)
+    }
+}
+
+struct Depth {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+}
+
+impl Depth {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: scene::depth_state().format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        Self {
+            size,
+            view: texture.create_view(&Default::default()),
+        }
+    }
 }
 
 /// Persistent row buffers, console texture and panel for one target format.
@@ -418,6 +498,19 @@ pub struct Painter {
     clear: RowClear,
     console: Option<Console>,
     panel: PanelPass,
+    scene: scene::PanelPass,
+    depth: Option<Depth>,
+    pose: Pose,
+    refresh: bool,
+    anisotropy: u16,
+    max_side: u32,
+    pub(crate) submitted: Option<(Camera, HitGrid)>,
+    symbols: Option<(Chrome, (u32, u32), f64)>,
+    pub(crate) defer_symbols: bool,
+    #[cfg(test)]
+    pub(crate) force_nearest: bool,
+    #[cfg(test)]
+    pub(crate) depth_probe: Option<wgpu::RenderPipeline>,
     layers: CellLayers,
     history: RowCache,
     scrollbar: Option<xiu_core::menu::Rect>,
@@ -464,6 +557,19 @@ impl Painter {
             console: None,
             clear: RowClear::new(device, format),
             panel: PanelPass::new(device, format),
+            scene: scene::PanelPass::default(),
+            depth: None,
+            pose: Pose::FLAT,
+            refresh: true,
+            anisotropy: 1,
+            max_side: device.limits().max_texture_dimension_2d,
+            submitted: None,
+            symbols: None,
+            defer_symbols: false,
+            #[cfg(test)]
+            force_nearest: false,
+            #[cfg(test)]
+            depth_probe: None,
             layers: CellLayers::default(),
             history: RowCache::default(),
             scrollbar: None,
@@ -492,6 +598,19 @@ impl Painter {
             #[cfg(test)]
             direct: None,
         }
+    }
+
+    pub(crate) fn set_anisotropy(&mut self, cap: u16) {
+        self.anisotropy = cap;
+    }
+
+    pub(crate) fn set_scene(&mut self, pose: Pose, refresh: bool) {
+        self.pose = pose;
+        self.refresh = refresh;
+    }
+
+    pub(crate) fn set_post_pass(&mut self, post: Option<Box<dyn scene::PostPass>>) {
+        self.scene.set_post_pass(post);
     }
 
     pub fn cell(&self) -> CellSize {
@@ -550,7 +669,7 @@ impl Painter {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         cache: &mut GlyphCache,
-        size: (u32, u32),
+        raster: Raster,
         term: &Term,
         look: CellLook,
         repaint: &Repaint,
@@ -562,12 +681,18 @@ impl Painter {
             scale: self.scale,
             srgb: self.format.is_srgb(),
         };
+        let size = raster.size;
+        let ink_scale = self.scale * raster.glyph_ratio();
+        if ink_scale != self.scale {
+            self.glyphs.set_scale(ink_scale);
+        }
         self.glyphs.prepare_cells(term.cols() * term.rows());
         self.frame_glyphs.iter_mut().for_each(HashMap::clear);
         let mut glyphs = GlyphFrame {
+            raster,
             device,
             cache,
-            strike: strike(self.glyphs.as_ref(), self.scale),
+            strike: strike(self.glyphs.as_ref(), ink_scale),
             source: self.glyphs.as_mut(),
             ascii: [[None; 128]; 4],
             non_ascii: &mut self.frame_glyphs,
@@ -631,6 +756,16 @@ impl Painter {
             .into_iter()
             .zip(updates)
         {
+            #[cfg(test)]
+            {
+                self.recorded.row_uploads += rows.len();
+                if self.recorded.glyph_size.is_none() {
+                    self.recorded.glyph_size = rows
+                        .iter()
+                        .flat_map(|(_, q)| q)
+                        .find_map(|q| q.placement.map(|p| p.size));
+                }
+            }
             text.upload_rows(device, queue, glyphs.cache, size, term.rows(), rows);
         }
         let (full, skipped) = (glyphs.full, glyphs.skipped);
@@ -638,6 +773,10 @@ impl Painter {
         {
             self.recorded.lookups = glyphs.lookups;
             self.recorded.unresolved = (full, skipped);
+        }
+        // The public layout and all chrome always use the original strike.
+        if ink_scale != self.scale {
+            self.glyphs.set_scale(self.scale);
         }
         if full > 0 && !self.warned_full {
             log::warn!("terminal atlas capacity exceeded, skipped {full} cells");
@@ -675,10 +814,34 @@ impl Painter {
             self.scale,
             |surface| host.frame(&gpu, surface, animation),
         );
-        // the four symbols (the overlay's circle, the triangle, the square, the X), drawn over
-        // the scheme in the same pass
-        let shapes = toggle::symbols(chrome, self.scale, size, self.backdrop.srgb());
-        self.backdrop.prepare(device, queue, &shapes);
+        let key = (chrome, size, self.scale);
+        if self.symbols != Some(key) {
+            self.symbols = Some(key);
+            let shapes = toggle::symbols(chrome, self.scale, size, self.backdrop.srgb());
+            self.backdrop.prepare(device, queue, &shapes);
+            #[cfg(test)]
+            {
+                self.recorded.symbol_uploads += 1;
+            }
+        }
+    }
+
+    fn draw_symbols(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mut pass = colour_pass(encoder, "window symbols", target, wgpu::LoadOp::Load);
+        self.backdrop.draw(&mut pass);
+    }
+
+    /// A page submits its own commands between the panel and window chrome.
+    #[cfg(feature = "page")]
+    pub(crate) fn symbols_after_page(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+    ) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.draw_symbols(&mut encoder, target);
+        queue.submit([encoder.finish()]);
     }
 
     fn submit_frame(
@@ -694,8 +857,31 @@ impl Painter {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
+        self.submitted = Some((prepared.camera, prepared.grid));
+        #[cfg(test)]
         {
-            // the background pass: cleared, the scheme drawn on it, then the symbols
+            self.recorded.presented = self.submitted;
+            if prepared.console.is_some() {
+                self.recorded.passes.push("console");
+            }
+        }
+        let console = self.console.as_mut().unwrap();
+        if prepared.changed {
+            console.mips_valid = false;
+        }
+        let flat = prepared.flat;
+        #[cfg(test)]
+        let flat = flat || self.force_nearest;
+        if !flat {
+            // A flat repaint can leave stale levels even on a damage-free turn.
+            let _count = self.panel.encode_mips(&mut encoder, console);
+            #[cfg(test)]
+            {
+                self.recorded.mip_passes = _count;
+            }
+        }
+        {
+            // Clear the surface and draw only the scheme behind the scene.
             let (r, g, b) = BACKGROUND;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("the background"),
@@ -716,7 +902,6 @@ impl Painter {
                 ..Default::default()
             });
             self.host.draw(&mut pass);
-            self.backdrop.draw(&mut pass);
         }
         #[cfg(test)]
         {
@@ -729,23 +914,21 @@ impl Painter {
                         layer.draw(&mut pass);
                     }
                 }
+                self.draw_symbols(&mut encoder, target);
                 queue.submit([encoder.finish()]);
                 return;
             }
         }
-        // Submit the recorded console repaint between the background and panel in the
-        // same queue submission. With no damage both target passes share one encoder.
-        let preceding = prepared.console.map(|console| {
-            #[cfg(test)]
-            self.recorded.passes.push("console");
-            let background = std::mem::replace(
-                &mut encoder,
-                device.create_command_encoder(&Default::default()),
-            );
-            [background.finish(), console]
-        });
-        self.draw_panel(&mut encoder, target);
-        queue.submit(preceding.into_iter().flatten().chain([encoder.finish()]));
+        let _wrote = self.panel.update(queue, &prepared.camera);
+        #[cfg(test)]
+        {
+            self.recorded.uniform_writes = usize::from(_wrote);
+        }
+        self.draw_panel(&mut encoder, target, flat);
+        if !self.defer_symbols {
+            self.draw_symbols(&mut encoder, target);
+        }
+        queue.submit(prepared.console.into_iter().chain([encoder.finish()]));
         log::debug!("the frame is submitted");
     }
 
@@ -754,6 +937,7 @@ impl Painter {
         device: &wgpu::Device,
         repaint: &Repaint,
         rows: usize,
+        raster: Raster,
     ) -> Option<wgpu::CommandBuffer> {
         if *repaint == Repaint::None {
             return None;
@@ -778,7 +962,7 @@ impl Painter {
             let top = self.margins().top;
             let cell_height = self.cell().height;
             for r in repaint.rows(rows) {
-                let band = row_band(r, top, cell_height, size.1);
+                let band = raster.band(row_band(r, top, cell_height, raster.surface_height));
                 if band.is_empty() {
                     continue;
                 }
@@ -794,19 +978,43 @@ impl Painter {
                     self.recorded.draws += _calls + usize::from(partial);
                 }
             }
-            drop(pass);
-            let _mips = self.panel.encode_mips(&mut encoder, console);
-            #[cfg(test)]
-            {
-                self.recorded.mip_passes = _mips;
-            }
         }
         Some(encoder.finish())
     }
 
-    fn draw_panel(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        let mut pass = colour_pass(encoder, "console panel", target, wgpu::LoadOp::Load);
-        self.panel.draw(&mut pass, self.console.as_ref().unwrap());
+    fn draw_panel(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        flat: bool,
+    ) {
+        self.scene.record(encoder, target, |encoder, target| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("console panel"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth.as_ref().unwrap().view,
+                    depth_ops: Some(scene::DEPTH_OPS),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            #[cfg(test)]
+            if let Some(probe) = &self.depth_probe {
+                pass.set_pipeline(probe);
+                pass.draw(0..4, 0..1);
+            }
+            let console = self.console.as_ref().unwrap();
+            self.panel.draw(&mut pass, console, flat);
+        });
         #[cfg(test)]
         self.recorded.passes.push("panel");
     }
@@ -928,14 +1136,39 @@ impl Painter {
         look: CellLook,
         extras: &TermExtras,
     ) -> Prepared {
-        if self
+        let camera = Camera::new(size, self.pose).expect("nonzero configured surface");
+        let flat = self.pose == Pose::FLAT;
+        let grid = HitGrid {
+            cell: self.cell(),
+            margins: self.margins(),
+            cols: term.cols(),
+            rows: term.rows(),
+        };
+        let resized = self.depth.as_ref().is_none_or(|d| d.size != size);
+        if resized {
+            self.depth = Some(Depth::new(device, size));
+        }
+        let current = self
             .console
             .as_ref()
-            .is_none_or(|c| (c.texture.width(), c.texture.height()) != size)
-        {
-            self.console = Some(self.panel.create_console(device, self.format, size));
+            .map(|c| (c.texture.width(), c.texture.height()));
+        let desired = if flat {
+            size
+        } else if resized || self.refresh {
+            scene::raster_size(&camera, self.max_side).unwrap_or(size)
+        } else {
+            current.unwrap_or(size)
+        };
+        self.refresh = false;
+        if current != Some(desired) {
+            self.console =
+                Some(
+                    self.panel
+                        .create_console(device, self.format, desired, self.anisotropy),
+                );
             self.painted = None;
         }
+        let raster = Raster::new(size, desired);
         #[cfg(test)]
         {
             self.recorded = RecordedFrame::default();
@@ -956,13 +1189,25 @@ impl Painter {
             // Only submit_frame can certify this damage reached the console texture.
             // If surface acquisition misses, the next prepare rebuilds the console.
             self.painted = None;
-            self.prepare(device, queue, glyph_cache, size, term, look, &repaint, view)
-                .then(|| Painted::capture_view(term, look, size, self.scale, view))
+            self.prepare(
+                device,
+                queue,
+                glyph_cache,
+                raster,
+                term,
+                look,
+                &repaint,
+                view,
+            )
+            .then(|| Painted::capture_view(term, look, size, self.scale, view))
         } else {
             None
         };
         Prepared {
-            console: self.record_console(device, &repaint, term.rows()),
+            camera,
+            grid,
+            flat,
+            console: self.record_console(device, &repaint, term.rows(), raster),
             changed,
             painted,
         }
@@ -1007,11 +1252,6 @@ impl Painter {
     #[cfg(test)]
     pub(crate) fn console_texture(&self) -> &wgpu::Texture {
         &self.console.as_ref().unwrap().texture
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_panel(&mut self, queue: &wgpu::Queue, panel: crate::console::Panel) {
-        self.panel.set(queue, panel);
     }
 
     #[cfg(test)]

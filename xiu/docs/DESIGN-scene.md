@@ -1,6 +1,6 @@
 # Moving the console in 3D
 
-One window owns a transient `xiu_core::scene::Scene`. A new window always starts flat. R9a supplies the model, GPU data and tests. R9b connects them to the window, command registry and painter. The [console](DESIGN-console.md) still draws flat until that integration lands.
+One window owns a transient `xiu_core::scene::Scene`. A new window always starts flat. The native window passes its pose to the painter for both the line shell and the active terminal. The [console](DESIGN-console.md) retains just the visible grid.
 
 ## Controls and ownership
 
@@ -22,4 +22,8 @@ A move updates only the two column-major matrices in one 128-byte binding. Four 
 
 Keep level zero and nearest sampling for the flat panel. For a moved panel use a full-chain view, trilinear filtering and up to 16× anisotropy where available. Refresh stale mips before sampling, including on the first turn following a flat repaint.
 
-At a separate raster refresh, `raster_size` measures the longer projected edge in each direction, rounds up and caps each side at the device limit. Reuse the existing raster and mips during motion. Refresh after motion settles when the requested resolution changes. At reset restore the original surface dimensions. Scale raster positions, row scissors and glyph resolutions from the original layout together. Keep the grid, history and terminal size unchanged. Profile spacing and padding belong to step 7. Distance fields are outside 1.0.
+At a separate raster refresh, `raster_size` measures the longer projected edge in each direction, rounds up and caps each side at the device limit. Reuse the existing raster and mips during motion. Refresh on layout, resize, drag release or 120 ms of wheel inactivity when the requested resolution changes. At reset restore the original surface dimensions. Scale raster positions, row scissors and glyph resolutions from the original layout together. Keep the grid, history and terminal size unchanged. Profile spacing and padding belong to step 7. Distance fields are outside 1.0.
+
+## Checking the renderer
+
+The snapshot benchmark accepts `XIU_BENCH_TURNED=1` with `--snapshot FILE.png --overlay --bench 5`. It replays a 120 px right, 40 px upward Ctrl drag and four negative wheel lines, then measures settled frames at 60 Hz. Leave the variable unset for the same workload flat. This switch has no effect on a window or a snapshot without a benchmark.

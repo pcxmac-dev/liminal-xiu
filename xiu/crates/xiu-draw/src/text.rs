@@ -9,7 +9,7 @@ type Batch = (Binding, Range<u32>);
 
 /// An axis-aligned quad in target pixels.
 pub struct Quad {
-    /// Left, top, width and height. A glyph draws one atlas texel per target pixel.
+    /// Left, top, width and height. The full atlas placement maps to this rectangle.
     pub rect: [f32; 4],
     /// Straight RGBA channels in 0..=1. Supply linear RGB for an sRGB attachment.
     /// Mask coverage scales alpha. Colour glyphs use their own RGBA.
@@ -25,6 +25,9 @@ impl Quad {
         let (origin, kind) = self.placement.map_or(([0, 0], 0u32), |p| {
             (p.origin, if p.kind == Kind::Mask { 1 } else { 2 })
         });
+        let [atlas_w, atlas_h] = self
+            .placement
+            .map_or([width, height], |p| p.size.map(|x| x as f32));
         for v in [
             left * sx - 1.,
             top * sy + 1.,
@@ -32,8 +35,8 @@ impl Quad {
             height * sy,
             origin[0] as f32,
             origin[1] as f32,
-            width,
-            height,
+            atlas_w,
+            atlas_h,
         ]
         .into_iter()
         .chain(self.tint)

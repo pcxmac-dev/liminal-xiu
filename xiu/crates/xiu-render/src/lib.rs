@@ -24,6 +24,7 @@ use xiu_core::RenderBackend;
 use xiu_core::controls::Chrome;
 use xiu_core::frame::{Acquired, FrameOutcome, FrameSurface, present};
 use xiu_core::grid::{CellSize, Margins, fit_surface};
+use xiu_core::scene::{Camera, Grid, Pose};
 use xiu_core::shell::View;
 
 pub mod backdrop;
@@ -40,7 +41,7 @@ pub mod page;
 pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::Widgets;
-pub mod scene; // R9a
+pub mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 pub mod toggle;
@@ -80,6 +81,7 @@ pub struct Renderer {
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
     painter: Painter,
+    last_presented: Option<(Camera, Grid)>,
     #[cfg(feature = "page")]
     page: Option<page::Page>,
 }
@@ -92,6 +94,7 @@ struct Started {
     config: wgpu::SurfaceConfiguration,
     backend: RenderBackend,
     adapter: wgpu::AdapterInfo,
+    anisotropy: u16,
 }
 
 /// Configures `surface` for `adapter` and `device` at `size` (within the device's largest
@@ -204,6 +207,7 @@ impl Renderer {
             config,
             backend,
             adapter: info,
+            anisotropy: xiu_draw::anisotropy(&adapter),
         })
     }
 
@@ -301,6 +305,7 @@ impl Renderer {
             config,
             backend,
             adapter: info,
+            anisotropy: xiu_draw::anisotropy(&adapter),
         })
     }
 
@@ -317,6 +322,7 @@ impl Renderer {
             config,
             backend,
             adapter,
+            anisotropy,
         } = started;
         log::info!(
             "drawing with {backend} on {} ({:?}, driver {} {}), {:?} at {}x{}",
@@ -344,8 +350,10 @@ impl Renderer {
         );
         #[cfg(not(target_arch = "wasm32"))]
         preload.finish(&device, &mut glyph_cache, glyphs.as_mut());
-        let painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
+        let mut painter = Painter::new(&device, &queue, &glyph_cache, config.format, glyphs, scale);
+        painter.set_anisotropy(anisotropy);
         Renderer {
+            last_presented: None,
             #[cfg(feature = "page")]
             page,
             glyph_cache,
@@ -357,6 +365,20 @@ impl Renderer {
             adapter,
             painter,
         }
+    }
+
+    /// Pass the window's transient pose before preparing either shell or tab.
+    pub fn set_scene(&mut self, pose: Pose, refresh: bool) {
+        self.painter.set_scene(pose, refresh);
+    }
+
+    /// A missed frame leaves pointing tied to the image still on screen.
+    pub fn last_presented(&self) -> Option<(Camera, Grid)> {
+        self.last_presented
+    }
+
+    pub fn set_post_pass(&mut self, post: Option<Box<dyn scene::PostPass>>) {
+        self.painter.set_post_pass(post);
     }
 
     pub fn backend(&self) -> RenderBackend {
@@ -513,6 +535,10 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let size = self.size();
+        #[cfg(feature = "page")]
+        {
+            self.painter.defer_symbols = self.page.is_some();
+        }
         match input {
             SurfaceInput::View(view) => {
                 self.glyph_cache.begin_frame();
@@ -552,6 +578,8 @@ impl Renderer {
                 self.painter.scale() as f32,
                 chrome.overlay,
             );
+            self.painter
+                .symbols_after_page(&self.device, &self.queue, &target);
         }
         self.painter.paint_widgets(
             &self.device,
@@ -562,6 +590,7 @@ impl Renderer {
             widgets,
         );
         self.queue.present(frame);
+        self.last_presented = self.painter.submitted;
     }
 }
 

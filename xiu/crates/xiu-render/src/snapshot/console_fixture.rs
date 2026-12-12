@@ -108,6 +108,15 @@ pub(crate) struct TestConsole {
 impl TestConsole {
     pub(crate) fn new(gpu: &HeadlessDevice, term: &Term, scale: f64, budget: usize) -> Self {
         let cache = GlyphCache::new(&gpu.device, &gpu.queue, budget).unwrap();
+        Self::with_cache(gpu, term, scale, cache)
+    }
+
+    pub(crate) fn with_cache(
+        gpu: &HeadlessDevice,
+        term: &Term,
+        scale: f64,
+        cache: GlyphCache,
+    ) -> Self {
         let boxes = Rc::new(Cell::new(0));
         // Layered's rasterize_for and draw_bitmap_for pass the requested face to draw_for.
         let source = Layered::new(
@@ -117,7 +126,7 @@ impl TestConsole {
                 count: boxes.clone(),
             },
         );
-        let painter = Painter::new(
+        let mut painter = Painter::new(
             &gpu.device,
             &gpu.queue,
             &cache,
@@ -125,6 +134,7 @@ impl TestConsole {
             Box::new(source),
             scale,
         );
+        painter.set_anisotropy(gpu.anisotropy);
         let cell = painter.cell();
         let margins = painter.margins();
         let size = (
@@ -179,8 +189,8 @@ impl TestConsole {
             &gpu.device,
             &gpu.queue,
             texture,
-            self.size.0,
-            self.size.1,
+            texture.width(),
+            texture.height(),
             gpu.backend,
         )
         .unwrap()

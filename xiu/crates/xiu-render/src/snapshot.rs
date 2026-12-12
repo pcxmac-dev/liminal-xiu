@@ -19,6 +19,22 @@ use crate::paint::{Painter, Schemes};
 /// PNG holds them.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// Fixed Ctrl gestures shared with the turned-panel readback. Only the
+/// offscreen benchmark opts in. Window startup always uses the flat pose.
+fn turned_scene() -> xiu_core::scene::Scene {
+    use xiu_core::scene::{Chord, Input, Scene};
+    let mut scene = Scene::default();
+    for input in [
+        Input::LeftDown((50., 80.)),
+        Input::Move((170., 40.)),
+        Input::LeftUp,
+        Input::Wheel(-4.),
+    ] {
+        scene.input(input, Chord::Ctrl, false);
+    }
+    scene
+}
+
 /// A snapshot's pixels, and what drew them.
 pub struct Picture {
     pub width: u32,
@@ -206,6 +222,7 @@ pub fn snapshot(
     let Some(HeadlessDevice {
         backend,
         adapter: info,
+        anisotropy,
         device,
         queue,
     }) = found
@@ -226,6 +243,10 @@ pub fn snapshot(
         preload.finish(&device, &mut cache, glyphs.as_mut());
     }
     let mut painter = Painter::new(&device, &queue, &cache, FORMAT, glyphs, scale);
+    painter.set_anisotropy(anisotropy);
+    if bench.is_some() && std::env::var("XIU_BENCH_TURNED").as_deref() == Ok("1") {
+        painter.set_scene(turned_scene().pose(), true);
+    }
     let (view, animated, chrome) = view_for(backend, &info.name, painter.grid((width, height)));
     let animation = animated.then_some(time);
     // behind the text (0.22.5): the schemes' first, or the one `chosen` names now that the view
@@ -238,6 +259,10 @@ pub fn snapshot(
     let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
     #[cfg(feature = "page")]
     let (top, page_scale) = (painter.margins().top, painter.scale() as f32);
+    #[cfg(feature = "page")]
+    {
+        painter.defer_symbols = page.is_some();
+    }
     #[cfg(feature = "page")]
     let mut draw_page = |cache: &mut xiu_glyphs::GlyphCache| {
         let page = page.as_mut()?;
@@ -267,7 +292,10 @@ pub fn snapshot(
         chrome,
     );
     #[cfg(feature = "page")]
-    draw_page(&mut cache);
+    if painter.defer_symbols {
+        draw_page(&mut cache);
+        painter.symbols_after_page(&device, &queue, &target);
+    }
 
     let rgba = read_pixels(&device, &queue, &texture, width, height, backend)?;
     let bench = bench.map(|(b, mut next_view)| {
@@ -301,6 +329,10 @@ pub fn snapshot(
             #[cfg(feature = "page")]
             if let Some(elapsed) = draw_page(&mut cache) {
                 *page_time.get_or_insert(Duration::ZERO) += elapsed;
+            }
+            #[cfg(feature = "page")]
+            if painter.defer_symbols {
+                painter.symbols_after_page(&device, &queue, &target);
             }
             paint_times.push(began.elapsed());
             let _ = device.poll(wgpu::PollType::wait_indefinitely());

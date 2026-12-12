@@ -31,6 +31,14 @@ fn a_prepared_frame_keeps_its_pixels_and_a_missed_frame_keeps_its_damage() {
         )
     };
     let prepared = prepare(&mut scene, &term);
+    // The window has already requested another pose before acquisition.
+    let mut controls = xiu_core::scene::Scene::default();
+    controls.input(
+        xiu_core::scene::Input::Wheel(-8.),
+        xiu_core::scene::Chord::Ctrl,
+        false,
+    );
+    scene.painter.set_scene(controls.pose(), false);
     term.advance(b"\r\x1b[44mnext!");
     scene.painter.paint_prepared(
         &gpu.device,
@@ -43,6 +51,10 @@ fn a_prepared_frame_keeps_its_pixels_and_a_missed_frame_keeps_its_damage() {
     );
     assert_eq!(scene.pixels(&gpu, false), reference.pixels(&gpu, false));
     drop(prepare(&mut scene, &term)); // Surface acquisition missed both attempts.
+    let (camera, grid) = scene.painter.submitted.unwrap();
+    assert_eq!(camera.project((0., 0.)), Some((0., 0.)));
+    assert_eq!((grid.cols, grid.rows), (8, 3));
+    scene.painter.set_scene(Pose::FLAT, false);
     scene.paint(&gpu, &term);
     reference.paint(&gpu, &term);
     assert_eq!(scene.pixels(&gpu, false), reference.pixels(&gpu, false));
@@ -57,14 +69,14 @@ fn scissored_rows_match_fresh_paint_and_idle_records_only_background_and_panel()
     scene.paint(&gpu, &t);
     assert_eq!(
         scene.painter.recorded.passes,
-        ["background", "console", "panel"]
+        ["console", "background", "panel"]
     );
     let before = scene.pixels(&gpu, true);
     t.advance(b"\x1b[0m\x1b[2K\x1b[92mX\x1b[2;1H");
     scene.paint(&gpu, &t);
     assert_eq!(
         scene.painter.recorded.passes,
-        ["background", "console", "panel"]
+        ["console", "background", "panel"]
     );
     assert_eq!(
         scene.painter.recorded.draws, 2,
@@ -103,10 +115,11 @@ fn panel_transform_moves_existing_console_over_unmodified_background() {
     let mut scene = TestConsole::new(&gpu, &t, 4., BUDGET);
     scene.paint(&gpu, &t);
     let flat = scene.pixels(&gpu, true);
-    let mut panel = Panel::IDENTITY;
-    panel.transform[0][0] = 0.5;
-    panel.transform[1][1] = 0.5;
-    scene.painter.set_panel(&gpu.queue, panel);
+    use xiu_core::scene::{Chord, Input, Scene};
+    let mut controls = Scene::default();
+    controls.input(Input::Wheel(-8.), Chord::Ctrl, false);
+    scene.painter.set_scene(controls.pose(), false);
+    scene.painter.force_nearest = true;
     scene.paint(&gpu, &t);
     assert_eq!(scene.painter.recorded.passes, ["background", "panel"]);
     assert_eq!(scene.painter.recorded.draws, 0);

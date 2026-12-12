@@ -1,4 +1,4 @@
-//! Xiu's own shapes in the first pass, over the background scheme and under the text: triangles
+//! Xiu's own shapes in window space above the console and page: triangles
 //! built on the CPU in clip space, each vertex with its colour, drawn by a pipeline of its own,
 //! blended over what the scheme drew. One buffer written and one draw: the overlay's circle
 //! ([`crate::toggle`]). Until 0.22.5 it drew Mystify's lines too (they moved to plugin-xiu-demos).

@@ -1,4 +1,3 @@
-use super::Panel;
 use crate::snapshot::console_fixture::{TestConsole, term};
 use xiu_draw::headless_device;
 
@@ -11,10 +10,10 @@ fn console_mips_average_the_preceding_level_only_after_a_nonidentity_repaint() {
     scene.paint(&gpu, &t);
     assert_eq!(scene.painter.recorded.mip_passes, 0);
 
-    let mut panel = Panel::IDENTITY;
-    panel.transform[0][0] = 0.5;
-    panel.transform[1][1] = 0.5;
-    scene.painter.set_panel(&gpu.queue, panel);
+    use xiu_core::scene::{Chord, Input, Scene};
+    let mut controls = Scene::default();
+    controls.input(Input::Wheel(-8.), Chord::Ctrl, false);
+    scene.painter.set_scene(controls.pose(), false);
     t.advance(b"\x1b[3;2H\x1b[38;2;245;220;128mMip");
     scene.paint(&gpu, &t);
     let (mut w, mut h) = scene.size;

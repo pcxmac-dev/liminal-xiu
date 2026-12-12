@@ -140,19 +140,22 @@ fn row_bands_meet_without_repainting_padding_or_scissoring_past_target() {
 
 #[test]
 fn panel_identity_maps_every_clip_corner_to_the_target_corner() {
-    let bytes = Panel::IDENTITY.bytes();
+    let camera = Camera::new(SIZE, Pose::FLAT).unwrap();
+    let bytes = PanelUniform::new(&camera).bytes();
     let words: Vec<_> = bytes
         .as_chunks::<4>()
         .0
         .iter()
         .map(|word| f32::from_le_bytes(*word))
         .collect();
+    let apply = |offset: usize, v: [f32; 4]| -> [f32; 4] {
+        std::array::from_fn(|r| (0..4).map(|c| words[offset + c * 4 + r] * v[c]).sum())
+    };
     for x in [-1., 1.] {
         for y in [-1., 1.] {
-            let corner = [x, y, 0., 1.];
-            let clip: [f32; 4] =
-                std::array::from_fn(|r| (0..4).map(|c| words[c * 4 + r] * corner[c]).sum());
-            assert_eq!(clip, corner);
+            let [cx, cy, z, w] = apply(0, apply(16, [x, y, 0., 1.]));
+            assert_eq!([cx, cy, w], [x, y, 1.]);
+            assert!((0.0..1.0).contains(&z));
         }
     }
 }

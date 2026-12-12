@@ -21,4 +21,4 @@ pub use xiu_glyphs::{Bitmap, GlyphCache, GlyphKey, Kind, SharedDevice};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use device::{HeadlessDevice, HeadlessError, headless_device};
-pub use device::{device_descriptor, gpu_required, wgpu_backends};
+pub use device::{anisotropy, device_descriptor, gpu_required, wgpu_backends};

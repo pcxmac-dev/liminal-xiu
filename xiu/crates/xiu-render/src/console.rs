@@ -1,9 +1,11 @@
 //! Damage is relative to the pixels in one persistent console, independent of its panel.
 
 use crate::CellLook;
+use crate::scene::{self, PanelUniform, Sampling};
 use crate::viewport::{Row, RowCache, Viewport};
 use std::ops::Range;
 use wgpu::util::DeviceExt;
+use xiu_core::scene::{Camera, Pose};
 use xiu_term::{CursorShape, Term};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -208,43 +210,12 @@ pub(crate) fn row_band(row: usize, top: u32, cell_height: u32, height: u32) -> R
     y.min(height)..y.saturating_add(cell_height).min(height)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Panel {
-    /// Column-major, operating on a unit quad already mapped to clip space.
-    pub(crate) transform: [[f32; 4]; 4],
-}
-
-impl Panel {
-    pub(crate) const IDENTITY: Self = Self {
-        transform: [
-            [1., 0., 0., 0.],
-            [0., 1., 0., 0.],
-            [0., 0., 1., 0.],
-            [0., 0., 0., 1.],
-        ],
-    };
-    fn wants_mips(self) -> bool {
-        self.transform != Self::IDENTITY.transform
-    }
-
-    fn bytes(self) -> [u8; 64] {
-        let mut bytes = [0; 64];
-        for (word, value) in bytes
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(self.transform.into_iter().flatten())
-        {
-            word.copy_from_slice(&value.to_le_bytes());
-        }
-        bytes
-    }
-}
-
 pub(crate) struct Console {
     pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
-    bindings: wgpu::BindGroup,
+    flat: wgpu::BindGroup,
+    filtered: wgpu::BindGroup,
+    pub(crate) mips_valid: bool,
     mips: Vec<Mip>,
 }
 
@@ -255,16 +226,15 @@ struct Mip {
 
 pub(crate) struct PanelPass {
     pipeline: wgpu::RenderPipeline,
-    uniform: wgpu::Buffer,
-    sampler: wgpu::Sampler,
-    panel: Panel,
+    buffer: wgpu::Buffer,
+    uniform: PanelUniform,
     downsample: wgpu::RenderPipeline,
     linear: wgpu::Sampler,
 }
 
 impl PanelPass {
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let pipeline = |label, wgsl: &'static str, blend| {
+        let pipeline = |label, wgsl: &'static str, blend, depth_stencil| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -292,27 +262,35 @@ impl PanelPass {
                     topology: wgpu::PrimitiveTopology::TriangleStrip,
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil,
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        // Every flat camera has the same projection and visible axes.
+        let camera = Camera::new((1, 1), Pose::FLAT).unwrap();
+        let uniform = PanelUniform::new(&camera);
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("panel transform"),
-            contents: &Panel::IDENTITY.bytes(),
+            contents: &uniform.bytes(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
             pipeline: pipeline(
                 "console panel",
-                include_str!("panel.wgsl"),
+                scene::SHADER,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                Some(scene::depth_state()),
             ),
+            buffer,
             uniform,
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor::default()),
-            panel: Panel::IDENTITY,
-            downsample: pipeline("console downsample", include_str!("console.wgsl"), None),
+            downsample: pipeline(
+                "console downsample",
+                include_str!("console.wgsl"),
+                None,
+                None,
+            ),
             linear: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("console box average"),
                 min_filter: wgpu::FilterMode::Linear,
@@ -327,7 +305,9 @@ impl PanelPass {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         size: (u32, u32),
+        anisotropy: u16,
     ) -> Console {
+        let sampling = Sampling::new(size, anisotropy);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("console pixels"),
             size: wgpu::Extent3d {
@@ -335,7 +315,7 @@ impl PanelPass {
                 height: size.1,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: size.0.max(size.1).ilog2() + 1,
+            mip_level_count: sampling.levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
@@ -356,24 +336,31 @@ impl PanelPass {
             })
         };
         let view = level(0);
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("panel pixels and transform"),
-            layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+        let bind = |view: &wgpu::TextureView, sampler: &wgpu::Sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("panel pixels and transform"),
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            })
+        };
+        let flat = bind(&view, &device.create_sampler(&sampling.flat));
+        let filtered = bind(
+            &texture.create_view(&Default::default()),
+            &device.create_sampler(&sampling.filtered),
+        );
         let mut mips = Vec::new();
         for i in 1..texture.mip_level_count() {
             let previous = mips.last().map_or(&view, |m: &Mip| &m.target);
@@ -399,24 +386,29 @@ impl PanelPass {
         Console {
             texture,
             view,
-            bindings,
+            flat,
+            filtered,
+            mips_valid: false,
             mips,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set(&mut self, queue: &wgpu::Queue, panel: Panel) {
-        self.panel = panel;
-        queue.write_buffer(&self.uniform, 0, &panel.bytes());
+    pub(crate) fn update(&mut self, queue: &wgpu::Queue, camera: &Camera) -> bool {
+        let mut wrote = false;
+        self.uniform.update(camera, |bytes| {
+            queue.write_buffer(&self.buffer, 0, bytes);
+            wrote = true;
+        });
+        wrote
     }
 
-    /// Called after a repaint. Each pass reads exactly the preceding mip.
+    /// Each pass reads exactly the preceding level.
     pub(crate) fn encode_mips(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        console: &Console,
+        console: &mut Console,
     ) -> usize {
-        if !self.panel.wants_mips() {
+        if console.mips_valid {
             return 0;
         }
         for mip in &console.mips {
@@ -438,12 +430,21 @@ impl PanelPass {
             pass.set_bind_group(0, &mip.source, &[]);
             pass.draw(0..4, 0..1);
         }
+        console.mips_valid = true;
         console.mips.len()
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, console: &Console) {
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, console: &Console, flat: bool) {
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &console.bindings, &[]);
+        pass.set_bind_group(
+            0,
+            if flat {
+                &console.flat
+            } else {
+                &console.filtered
+            },
+            &[],
+        );
         pass.draw(0..4, 0..1);
     }
 }
