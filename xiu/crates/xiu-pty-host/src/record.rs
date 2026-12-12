@@ -182,12 +182,12 @@ pub fn run(script: &Path, out: &Path, dll: Option<&Path>) -> i32 {
 }
 
 fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, String> {
-    let text = std::fs::read_to_string(script).map_err(|e| format!("{}: {e}", script.display()))?;
+    let text = std::fs::read_to_string(script).map_err(|e| format!("reading the script: {e}"))?;
     let steps = crate::script::parse(&text)?;
     let base = script.parent().map(Path::to_path_buf).unwrap_or_default();
     let api = match dll {
         None => Api::inbox(),
-        Some(p) => Api::dll(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        Some(p) => Api::dll(p).map_err(|e| format!("loading ConPTY: {}", e.kind()))?,
     };
     let system = xiu_pty::resolve::Probe::system_dir(&SystemProbe).ok_or("no system folder")?;
     let host = match dll {
@@ -206,7 +206,9 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
     let mut text_path = out.as_os_str().to_owned();
     text_path.push(".txt");
     let rec: Shared = Arc::new(parking_lot::Mutex::new(Rec {
-        exact: BufWriter::new(File::create(out).map_err(|e| format!("{}: {e}", out.display()))?),
+        exact: BufWriter::new(
+            File::create(out).map_err(|e| format!("creating the recording: {e}"))?,
+        ),
         text: BufWriter::new(File::create(&text_path).map_err(|e| format!("{e}"))?),
         t0: Instant::now(),
     }));
@@ -220,9 +222,7 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
     let block = xiu_pty::env::windows_block(&xiu_pty::env::child_vars(&env_vars, &additions));
     let console = console_words(has_console());
     log::info!(
-        "record: {} with {} ({host}, Windows {os}), {} environment variables, recorder pid {}; {console}",
-        script.display(),
-        api.name,
+        "record: {host}, Windows {os}, {} environment variables, recorder pid {}; {console}",
         env_vars.len(),
         std::process::id()
     );
@@ -256,7 +256,7 @@ fn run_inner(script: &Path, out: &Path, dll: Option<&Path>) -> Result<bool, Stri
     for step in steps {
         match step {
             Step::Profile(name) => {
-                s.profile = Profile::named(&name).ok_or(format!("unknown profile {name}"))?;
+                s.profile = Profile::named(&name).ok_or("unknown recording profile")?;
                 s.args.clear();
             }
             Step::Arg(a) => s.args.push(a),

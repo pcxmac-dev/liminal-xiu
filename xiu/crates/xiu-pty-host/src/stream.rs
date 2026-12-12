@@ -259,8 +259,8 @@ fn read_input(mut input: Box<dyn Read + Send>, tx: Sender<Heard>, taken: Arc<Ato
 pub enum HostEnd {
     /// The shell ended and `ended` was sent.
     ShellEnded(Ended),
-    /// No shell started: the reason, sent as `ended` (not started).
-    NotStarted(String),
+    /// No shell started. The peer already got its diagnostic, which can contain a folder or profile.
+    NotStarted,
     /// The client went away (its input ended) or was refused: the shell was hung up; its end, if it came in time.
     Hungup(Option<Ended>),
     /// Asked to stop (SIGTERM, the console's shutdown): interrupted, then closed.
@@ -293,9 +293,9 @@ fn not_started(out: &Out, why: String) -> HostEnd {
     out.send(&Host::Ended {
         status: 0,
         kind: EndKind::NotStarted,
-        text: why.clone(),
+        text: why,
     });
-    HostEnd::NotStarted(why)
+    HostEnd::NotStarted
 }
 
 /// A hello's version or profile name: 1 to [`HELLO_NAME_MAX`] bytes of printable ASCII (review m6), so a record or
@@ -336,7 +336,7 @@ pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
         match rx.recv_timeout(TICK) {
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(Heard::InputEnded) => {
-                return HostEnd::NotStarted("the client went away before its hello".into());
+                return HostEnd::NotStarted;
             }
             Ok(Heard::Refused(e)) => return not_started(&out, e.words()),
             Ok(Heard::Client(Client::Hello {
@@ -359,7 +359,7 @@ pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
                     );
                 }
                 log::info!(
-                    "pty.host: client {version:?}, {} capabilities offered, {} agreed",
+                    "pty.host: protocol {protocol}, {} capabilities offered, {} agreed",
                     caps.len(),
                     Agreed::with(&caps).names().len()
                 );

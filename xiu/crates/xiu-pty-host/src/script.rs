@@ -62,7 +62,8 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             Some((w, r)) => (w, r),
             None => (trimmed, ""),
         };
-        let fail = |why: &str| format!("line {}: {why}: {line}", i + 1);
+        // The recorder logs this diagnostic. The source line can include simulated keystrokes.
+        let fail = |why: &str| format!("line {}: {why}", i + 1);
         let nums = |n: usize| -> Result<Vec<u64>, String> {
             let v: Vec<u64> = rest
                 .split_whitespace()
@@ -178,7 +179,7 @@ pub fn unescape(text: &str) -> Result<Vec<u8>, String> {
                 let b = (hex.len() == 2 && hex.chars().all(|c| c.is_ascii_hexdigit()))
                     .then(|| u8::from_str_radix(&hex, 16).ok())
                     .flatten()
-                    .ok_or(format!("bad \\x{hex}: two hex digits"))?;
+                    .ok_or("a hex escape needs two hex digits")?;
                 out.push(b);
             }
             Some('u') => {
@@ -189,11 +190,11 @@ pub fn unescape(text: &str) -> Result<Vec<u8>, String> {
                 let c = u32::from_str_radix(&hex, 16)
                     .ok()
                     .and_then(char::from_u32)
-                    .ok_or(format!("bad \\u{{{hex}}}"))?;
+                    .ok_or("a Unicode escape needs a scalar value")?;
                 let mut buf = [0u8; 4];
                 out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             }
-            Some(other) => return Err(format!("unknown escape \\{other}")),
+            Some(_) => return Err("unknown escape".into()),
             None => return Err("a line ends in \\".into()),
         }
     }
