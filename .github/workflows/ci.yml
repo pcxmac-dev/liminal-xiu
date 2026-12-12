@@ -115,8 +115,18 @@ jobs:
             Copy-Item -LiteralPath $loader[0].FullName -Destination target/debug/deps
             Write-Host "Installed app-local Vulkan loader $version"
           }
+      - name: Diagnose the Windows drivers (temporary)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-ChildItem "$env:RUNNER_TEMP/mesa" -Recurse -Depth 1 | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
+          Get-ChildItem target/debug/deps -Filter *.dll | Select-Object Name, Length | Format-Table -AutoSize | Out-String -Width 300
+          Get-Content $env:VK_DRIVER_FILES
+          Test-Path (Join-Path ([Environment]::SystemDirectory) "vulkan-1.dll")
+          Get-ChildItem target/debug/deps -Filter *.exe | Select-Object -First 3 Name
       - run: cargo test -p xiu-glyphs -p xiu-draw -p xiu-render --locked -- --nocapture
         env:
+          VK_LOADER_DEBUG: error,warn,driver
           XDG_CACHE_HOME: ${{ runner.temp }}/xiu-test-cache
           LOCALAPPDATA: ${{ runner.temp }}/xiu-local-app-data
 
