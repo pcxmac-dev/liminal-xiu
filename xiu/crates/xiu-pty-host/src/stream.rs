@@ -1,8 +1,8 @@
 //! The stream's mode (design §4.4; 0.23.2): the pty host's side of `xiu-stream`, over any reader and writer, with
 //! the pty's start behind [`Starter`], so the whole order is tested with stand-ins and starts nothing.
 //!
-//! - **The order:** the host says hello at once; the client's hello must come within 5 s, naming protocol 1 and a
-//!   profile; the host resolves the profile itself, from its own list, starts the shell and says `started`, or
+//! - **The order:** after the parent grant the host says hello at once. The client's signed hello must come
+//!   within 5 s. A desktop host resolves the granted profile from its own list, starts the shell and says `started`, or
 //!   `ended` with the reason (an unknown profile, another protocol, no hello) and starts nothing.
 //! - **The host only carries bytes:** output goes out exactly as read, in frames of at most 64 KiB; the client's
 //!   emulator answers every query.
@@ -305,7 +305,12 @@ fn hello_name_ok(name: &str) -> bool {
 }
 
 /// Serves one tab: the stream on `input` and `out` until the shell ends or the client goes.
-pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
+pub fn serve(
+    input: Box<dyn Read + Send>,
+    out: Out,
+    parent: crate::parent::Parent,
+    ctx: Ctx,
+) -> HostEnd {
     let (tx, rx) = mpsc::channel::<Heard>();
     let reader_tx = tx.clone();
     let taken = Arc::new(AtomicU64::new(0));
@@ -325,7 +330,7 @@ pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
         version: ctx.version.clone(),
         caps: xiu_stream::hello::offered(),
     });
-    let (profile, size, folder) = loop {
+    let hello = loop {
         if ctx.shutdown.load(Ordering::Acquire) != crate::signals::RUN {
             // asked to stop before the client's hello: nothing starts (review m3)
             return not_started(&out, "the host was asked to stop".into());
@@ -339,39 +344,42 @@ pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
                 return HostEnd::NotStarted;
             }
             Ok(Heard::Refused(e)) => return not_started(&out, e.words()),
-            Ok(Heard::Client(Client::Hello {
-                protocol,
-                version,
-                size,
-                profile,
-                folder,
-                caps,
-            })) => {
-                if let Err(e) = check_protocol(protocol) {
-                    return not_started(&out, e.words());
-                }
-                if !hello_name_ok(&version) || !hello_name_ok(&profile) {
-                    return not_started(
-                        &out,
-                        format!(
-                            "a hello whose version or profile is not 1 to {HELLO_NAME_MAX} printable characters"
-                        ),
-                    );
-                }
-                log::info!(
-                    "pty.host: protocol {protocol}, {} capabilities offered, {} agreed",
-                    caps.len(),
-                    Agreed::with(&caps).names().len()
-                );
-                break (profile, size, folder);
-            }
-            Ok(Heard::Client(m)) => {
-                return not_started(&out, Refused::OutOfOrder(m.ty()).words());
-            }
+            Ok(Heard::Client(m)) => break m,
             Ok(Heard::Session(_)) => continue,
         }
     };
-    let Some(display) = ctx.starter.profile(&profile) else {
+    let Client::Hello {
+        protocol,
+        version,
+        size,
+        profile,
+        folder,
+        caps,
+        ..
+    } = &hello
+    else {
+        return not_started(&out, Refused::OutOfOrder(hello.ty()).words());
+    };
+    if let Err(e) = check_protocol(*protocol) {
+        return not_started(&out, e.words());
+    }
+    if let Err(why) = parent.admit_local(&hello) {
+        return not_started(&out, why.into());
+    }
+    if !hello_name_ok(version) || !hello_name_ok(profile) {
+        return not_started(
+            &out,
+            format!(
+                "a hello whose version or profile is not 1 to {HELLO_NAME_MAX} printable characters"
+            ),
+        );
+    }
+    log::info!(
+        "pty.host: protocol {protocol}, {} capabilities offered, {} agreed",
+        caps.len(),
+        Agreed::with(caps).names().len()
+    );
+    let Some(display) = ctx.starter.profile(profile) else {
         return not_started(&out, format!("this host has no profile named {profile:?}"));
     };
     let size = Size {
@@ -382,7 +390,7 @@ pub fn serve(input: Box<dyn Read + Send>, out: Out, ctx: Ctx) -> HostEnd {
     }
     .clamped();
     let spawn_at = ctx.clock.now();
-    let started = match ctx.starter.start(&profile, size, folder.as_deref()) {
+    let started = match ctx.starter.start(profile, size, folder.as_deref()) {
         Ok(s) => s,
         Err(why) => return not_started(&out, why),
     };

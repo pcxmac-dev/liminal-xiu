@@ -5,6 +5,7 @@
 //! 0.23.0 brought its hidden C1 modes (§16.2): `--record SCRIPT --out FILE [--conpty inbox|DLL]` and
 //! `--pipe-check [--distro NAME] [--out FILE]`. 0.23.2 brings the stream ([`stream`]): with no argument it speaks
 //! `xiu-stream` on its standard input and output, holding one tab's pty, and refuses a terminal.
+//! Protocol 2 also reserves the standard error slot for the private parent pipe ([`parent`]).
 
 mod args;
 // the recorder's parts are Windows' in 0.23.0 (ConPTY); they build and are tested everywhere
@@ -13,6 +14,7 @@ mod digest;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod form;
 mod framelog;
+mod parent;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pipecheck;
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -30,6 +32,7 @@ mod stream_tests;
 mod winlist;
 
 use args::Mode;
+use xiu_core::Deployment;
 
 /// The command line could not be read (sysexits' `EX_USAGE`).
 const EXIT_USAGE: i32 = 64;
@@ -42,8 +45,11 @@ const EXIT_NOT_YET: i32 = 69;
 fn main() {
     // no DLL from the current folder or PATH, before anything else loads one (§4.1, "at its start")
     let hardened = harden();
+    let deployment = Deployment::current();
     let version = env!("CARGO_PKG_VERSION");
-    let code = match args::parse(std::env::args().skip(1)) {
+    let code = match args::parse(std::env::args().skip(1))
+        .and_then(|mode| allowed_mode(mode, deployment))
+    {
         Ok(Mode::Version) => {
             println!("liminal-xiu-pty {version}");
             0
@@ -52,7 +58,7 @@ fn main() {
             print!("{}", args::help(version));
             0
         }
-        Ok(Mode::Stream) => stream(),
+        Ok(Mode::Stream) => stream(deployment),
         Ok(Mode::Record {
             script,
             out,
@@ -72,6 +78,15 @@ fn main() {
     std::process::exit(code);
 }
 
+fn allowed_mode(mode: Mode, deployment: Deployment) -> Result<Mode, String> {
+    match mode {
+        Mode::Record { .. } | Mode::PipeCheck { .. } if deployment == Deployment::Hosted => {
+            Err("local checks are disabled when hosted".into())
+        }
+        _ => Ok(mode),
+    }
+}
+
 /// A command line that cannot be read: said, and its own exit code (not the one for "not pipes").
 fn usage(why: &str) -> i32 {
     eprintln!("liminal-xiu-pty: {why}");
@@ -81,14 +96,19 @@ fn usage(why: &str) -> i32 {
 /// The stream's mode: nothing but pipes on both standard handles, then one tab's stream until its shell ends or
 /// its client goes ([`stream::serve`]). It writes nothing to its standard error once it runs (an undrained pipe could
 /// stall it): its records go out as `log` frames.
-fn stream() -> i32 {
+fn stream(deployment: Deployment) -> i32 {
     if !std_handles_are_pipes() {
-        eprintln!(
-            "liminal-xiu-pty speaks Xiu's stream over pipes only (its standard input and output); \
-             a terminal never receives its frames. Xiu starts it."
+        // The private pipe is read-only. Keep the desktop diagnostic when run by hand.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "liminal-xiu-pty speaks Xiu's stream over pipes only. Xiu starts it."
         );
         return EXIT_NOT_PIPES;
     }
+    let Some(parent) = parent::inherited(deployment) else {
+        return EXIT_NOT_PIPES;
+    };
     let version = env!("CARGO_PKG_VERSION").to_string();
     let out = stream::Out::new(Box::new(std::io::stdout()));
     framelog::FrameLog::install(out.clone());
@@ -97,6 +117,7 @@ fn stream() -> i32 {
     let end = stream::serve(
         Box::new(std::io::stdin()),
         out,
+        parent,
         stream::Ctx {
             starter: Box::new(start::System {
                 version: version.clone(),
@@ -235,6 +256,18 @@ impl log::Log for Stamped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_refuses_both_local_checks() {
+        for args in [
+            vec!["--record", "script", "--out", "out"],
+            vec!["--pipe-check"],
+        ] {
+            let mode = args::parse(args.into_iter().map(String::from)).unwrap();
+            assert!(allowed_mode(mode.clone(), Deployment::Hosted).is_err());
+            assert_eq!(allowed_mode(mode.clone(), Deployment::Desktop), Ok(mode));
+        }
+    }
 
     /// n3: a bad command line and standard handles that are not pipes end with different codes.
     #[test]

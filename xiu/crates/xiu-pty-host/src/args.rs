@@ -86,7 +86,7 @@ pub fn help(version: &str) -> String {
         "liminal-xiu-pty {version}: Liminal Xiu's pty host.\n\
          It holds a tab's pseudo-terminal where the window cannot open one itself, and speaks Xiu's stream on its\n\
          standard input and output, which must be pipes; it takes no argument (the profile arrives in the client's\n\
-         hello). Started by Xiu, not by hand.\n\
+         signed hello). Xiu supplies a separate private read pipe in the standard error slot.\n\
          \n  --version  its version\n  --help     this text\n"
     )
 }

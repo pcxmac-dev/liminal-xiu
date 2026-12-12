@@ -90,11 +90,26 @@ A custom external-command profile (new, later as a named profile) can also host 
 
 ## Connections underneath the tabs
 
+**PTY helper after D61 (T125a).** The helper now requires Xiu stream protocol 2.
+For each helper, the trusted parent generates 32 fresh random bytes and builds
+`xiu_stream::spawn::Grant` with the session root (absolute UTF-8 for Hosted,
+empty for Desktop). It installs a private pipe's read end as fd 2 on Unix or
+`STD_ERROR_HANDLE` on Windows. Immediately after starting the helper it writes
+`Grant::parent_bytes()` to this pipe and closes it. The helper waits up to five
+seconds for this record. The key never enters argv, the environment, logs, or
+the client stream.
+
+The parent verifies the helper's protocol, then uses `Grant::hello` for one
+authorized request. The required HMAC-SHA256 covers the root and all hello
+fields. Reusing the key across helpers would allow replay. Hosted requires a
+confined directory and still refuses local starts until a sandbox is available.
+The ignored C2 check in `xiu-pty-host/tests/c2_stream.rs` illustrates Desktop.
+
 | Connection or layer | Used by | What it carries and where it ends |
 | --- | --- | --- |
 | OS PTY / Windows ConPTY | Root, local shells, SSH and externally installed exec clients | Bidirectional terminal bytes, size and process lifecycle. The local PTY belongs to the session host. The SSH client or exec tool opens a separate connection beyond it. |
 | Stdin/stdout pipe to `xiu-pty-host` (binary `liminal-xiu-pty`) | WSL distro and local host-backed grids | Session host → pipes → helper → guest PTY. Windows selects the distro before launching the helper. The fallback ConPTY path is shown explicitly in the tab's connection details. |
-| `xiu-stream` | The preceding pipe, terminal view/host adapter | Framing and flow control, including resize, busy and close. Keep authenticated attachment and media negotiation outside protocol-1 hello. A pipe ending is meaningful to the helper. |
+| `xiu-stream` | The preceding pipe, terminal view/host adapter | Framing and flow control, including resize, busy and close. Keep viewer attachment and media negotiation separate from the signed spawn hello. A pipe ending is meaningful to the helper. |
 | SSH | T11 | OS SSH client → verified SSH endpoint → remote shell. Conventional SSH trust is specific to that endpoint. Internal Liminal objects and logs use Liminal Net. |
 | Liminal Net | Peer shells, hosted apps/pages, log subscription/shipping, T58, objects, remote viewer | Local secure IPC in 2.0. Gateways between hosts in 3.0. PQC only per D23/T18 (ML-KEM-1024, ML-DSA-87, ChaCha20-Poly1305, SHA3). Verify chain, validity, revocation, user assertion and grant/permit for the act. A valid process certificate alone grants no session rights. |
 | In-process display list / page resource resolver | Local HTML and hosted app pages | Page engine returns layout/paint state. Xiu owns GPU drawing, input and policy-approved retrieval. Remote resources use a permitted app/renderer node and fingerprinted assets. |

@@ -194,14 +194,30 @@ where
 /// [`check`], and waits up to 10 s for it to end by itself. Only for C1, with your yes.
 #[cfg(windows)]
 pub fn run_wsl(distro: &str) -> std::io::Result<(Report, String)> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     use xiu_pty::resolve::{Profile, program};
 
+    xiu_core::Deployment::current().require_desktop()?;
+    let source = xiu_pty::windows::account_environment()?;
+    let vars = xiu_pty::env::child_vars(
+        &source,
+        &xiu_pty::env::Additions {
+            version: env!("CARGO_PKG_VERSION").into(),
+            ..Default::default()
+        },
+    );
     let wsl = program(Profile::Wsl, &xiu_pty::windows::SystemProbe)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e.to_string()))?;
     let mut child = Command::new(&wsl)
+        .env_clear()
+        .envs(
+            vars.iter()
+                .map(|(name, value)| (OsString::from_wide(name), OsString::from_wide(value))),
+        )
         .args(["-d", distro, "--exec", "/bin/cat"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

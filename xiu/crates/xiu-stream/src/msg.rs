@@ -7,6 +7,7 @@
 
 use crate::frame::{FRAME_MAX, Get, LIST_MAX, Put, encode};
 use crate::hello::Agreed;
+use crate::spawn::SpawnToken;
 use crate::{OUTPUT_CHUNK, Refused};
 
 /// The types, host to client.
@@ -187,7 +188,8 @@ pub enum Host {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Client {
     /// Within 5 s of the host's: the protocol, the client's version, the size, the profile's name (never a program
-    /// or a command line), a start folder only on an explicit "New tab here", its capabilities.
+    /// or a command line), the start folder (required when hosted), capabilities and the
+    /// parent's signature. The trusted parent constructs this with [`crate::spawn::Grant::hello`].
     Hello {
         protocol: u16,
         version: String,
@@ -195,6 +197,7 @@ pub enum Client {
         profile: String,
         folder: Option<String>,
         caps: Vec<String>,
+        spawn_token: SpawnToken,
     },
     /// Bytes for the pty: keys, paste, and the emulator's replies.
     Input(Vec<u8>),
@@ -394,6 +397,7 @@ impl Client {
                 profile,
                 folder,
                 caps,
+                spawn_token,
             } => {
                 p.u16(*protocol).text(version);
                 put_cells(&mut p, *size);
@@ -403,6 +407,7 @@ impl Client {
                     None => p.u8(0),
                 };
                 p.texts(caps);
+                p.0.extend_from_slice(&spawn_token.0);
             }
             Client::Input(b) => return input_frames(b).flatten().collect(),
             Client::Resize(c) => put_cells(&mut p, *c),
@@ -447,6 +452,11 @@ impl Client {
                     _ => return Err(Refused::Malformed(ty, "a folder's mark")),
                 },
                 caps: g.texts()?,
+                spawn_token: SpawnToken(
+                    g.rest()
+                        .try_into()
+                        .map_err(|_| Refused::Malformed(ty, "spawn token length"))?,
+                ),
             },
             client::INPUT => Client::Input(g.rest().to_vec()),
             client::RESIZE => Client::Resize(get_cells(&mut g)?),
@@ -578,6 +588,7 @@ mod tests {
             profile: "login".into(),
             folder: Some("/home/x".into()),
             caps: vec!["later".into()],
+            spawn_token: SpawnToken([0; 32]),
         });
         round_client(Client::Hello {
             protocol: 1,
@@ -586,6 +597,7 @@ mod tests {
             profile: "login".into(),
             folder: None,
             caps: vec![],
+            spawn_token: SpawnToken([0; 32]),
         });
         round_client(Client::Input(b"ls\r".to_vec()));
         round_client(Client::Resize(Cells {

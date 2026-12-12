@@ -19,6 +19,7 @@ pub mod flow;
 pub mod frame;
 pub mod hello;
 pub mod msg;
+pub mod spawn;
 
 pub use flow::{Acker, InputCredit, InputWindow, Window};
 pub use frame::{FRAME_MAX, Reader};

@@ -50,6 +50,7 @@ const EXIT_USAGE: i32 = 64;
 fn main() {
     #[cfg(windows)]
     let dll_directories = xiu_pty::windows::default_dll_directories();
+    xiu_core::Deployment::current();
 
     use xiu_core::cli::{Command, help_text, parse, version_line};
 

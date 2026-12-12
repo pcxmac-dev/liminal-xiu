@@ -80,6 +80,7 @@ const POWERSHELL: &str = "Windows PowerShell";
 
 #[cfg(windows)]
 fn windows_start(
+    mode: xiu_core::Deployment,
     size: Size,
     probe: &dyn xiu_pty::resolve::Probe,
     source: &[(xiu_pty::env::Wide, xiu_pty::env::Wide)],
@@ -87,7 +88,7 @@ fn windows_start(
     use xiu_pty::{env, resolve, windows};
     let program = resolve::program(resolve::Profile::WindowsPowerShell, probe)
         .map_err(|_| StartError::io(POWERSHELL, io::ErrorKind::NotFound.into()))?;
-    let vars = env::child_vars(source, &additions());
+    let vars = env::windows_vars(mode, source, &additions());
     Ok(windows::Start {
         program,
         args: Vec::new(),
@@ -102,8 +103,11 @@ fn windows_start(
 impl Starter for SystemStarter {
     fn start(&self, size: Size) -> Result<Started, StartError> {
         use xiu_pty::windows::{self, Api, SystemProbe};
+        let mode = xiu_core::Deployment::current();
+        mode.require_desktop()
+            .map_err(|e| StartError::io(POWERSHELL, e))?;
         let source = windows::account_environment().map_err(|e| StartError::io(POWERSHELL, e))?;
-        let start = windows_start(size, &SystemProbe, &source)?;
+        let start = windows_start(mode, size, &SystemProbe, &source)?;
         let spawned =
             windows::spawn(&Api::inbox(), &start).map_err(|e| StartError::io(POWERSHELL, e))?;
         Ok(Started {
@@ -143,10 +147,10 @@ fn linux_start(
 #[cfg(target_os = "linux")]
 impl Starter for SystemStarter {
     fn start(&self, size: Size) -> Result<Started, StartError> {
-        use std::os::unix::ffi::OsStringExt;
-        let source: Vec<_> = std::env::vars_os()
-            .map(|(k, v)| (k.into_vec(), v.into_vec()))
-            .collect();
+        xiu_core::Deployment::current()
+            .require_desktop()
+            .map_err(|e| StartError::io("Login shell", e))?;
+        let source = xiu_pty::env::unix_source();
         let (profile, start) = linux_start(size, &xiu_pty::shell::SystemAccount, &source);
         let spawned = xiu_pty::linux::spawn(&start).map_err(|e| StartError::io(&profile, e))?;
         Ok(Started {
@@ -198,7 +202,7 @@ mod tests {
             (env::wide("USERPROFILE"), env::wide(r"D:\account")),
             (env::wide("XIU_TAB"), env::wide("old")),
         ];
-        let start = windows_start(size, &Files, &source).unwrap();
+        let start = windows_start(xiu_core::Deployment::Desktop, size, &Files, &source).unwrap();
         assert!(Files.is_file(&start.program));
         assert_eq!(
             start.cwd.as_deref(),

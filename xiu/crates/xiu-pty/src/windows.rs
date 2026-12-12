@@ -265,6 +265,7 @@ pub struct Conpty {
 
 /// Starts `start` in a new pseudoconsole made by `api`.
 pub fn spawn(api: &Arc<Api>, start: &Start) -> io::Result<Spawned> {
+    xiu_core::Deployment::current().require_desktop()?;
     let size = start.size.clamped();
     let (in_read, in_write) = pipe()?;
     let (out_read, out_write) = pipe()?;

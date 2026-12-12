@@ -90,6 +90,7 @@ pub fn has_iutf8(fd: impl AsFd) -> io::Result<bool> {
 /// Starts `start` in a new pty. A missing or non-executable program is an error whose words say "not found"
 /// ([`preexec::start_failed_words`]); no child then runs.
 pub fn spawn(start: &Start) -> io::Result<Spawned> {
+    xiu_core::Deployment::current().require_desktop()?;
     let (leader, follower) = open(start.size)?;
     // SAFETY: sysconf reads a limit.
     let fd_limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as i64;

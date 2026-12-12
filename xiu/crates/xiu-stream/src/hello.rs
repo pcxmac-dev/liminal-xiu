@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use crate::Refused;
 
-/// The stream's protocol: both hellos must name it.
-pub const PROTOCOL: u16 = 1;
+/// Protocol 2 requires a signed spawn token. There is no unsigned protocol-1 fallback.
+pub const PROTOCOL: u16 = 2;
 
 /// The capabilities this build speaks, each with the reserved types it brings: none in 0.23.
 pub const CAPABILITIES: &[(&str, &[u8])] = &[];
@@ -112,9 +112,9 @@ mod tests {
 
     #[test]
     fn the_protocol_must_be_the_same_and_its_refusal_says_both() {
-        assert_eq!(check_protocol(1), Ok(()));
-        let e = check_protocol(2).unwrap_err();
-        assert!(e.words().contains("protocol 2") && e.words().contains("this one 1"));
+        assert_eq!(check_protocol(2), Ok(()));
+        let e = check_protocol(1).unwrap_err();
+        assert!(e.words().contains("protocol 1") && e.words().contains("this one 2"));
     }
 
     /// Objects' 2.1: a hello carrying an unknown name is accepted, and nothing is agreed by it.

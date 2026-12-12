@@ -33,12 +33,23 @@ fn asked() {
 }
 
 fn start(profile: &str, size: Cells) -> HostRun {
+    // One fresh signing key for this desktop helper only. The third inherited
+    // pipe is private to the parent, independent of the framed stream.
+    let mut key = [0; 32];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut key)
+        .unwrap();
+    let grant = xiu_stream::spawn::Grant::new(key, "").unwrap();
+    let (reader, mut writer) = std::io::pipe().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_liminal-xiu-pty"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(reader)
         .spawn()
         .expect("liminal-xiu-pty did not start");
+    writer.write_all(&grant.parent_bytes()).unwrap();
+    drop(writer);
     let mut out = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -67,17 +78,20 @@ fn start(profile: &str, size: Cells) -> HostRun {
     };
     let hello = run.next(Duration::from_secs(5)).expect("no hello");
     assert!(
-        matches!(hello, Host::Hello { protocol: 1, .. }),
+        matches!(
+            hello,
+            Host::Hello {
+                protocol: PROTOCOL,
+                ..
+            }
+        ),
         "{hello:?}"
     );
-    run.send(&Client::Hello {
-        protocol: PROTOCOL,
-        version: "c2".into(),
-        size,
-        profile: profile.into(),
-        folder: None,
-        caps: vec![],
-    });
+    run.send(
+        &grant
+            .hello("c2".into(), size, profile.into(), None, vec![])
+            .unwrap(),
+    );
     run
 }
 

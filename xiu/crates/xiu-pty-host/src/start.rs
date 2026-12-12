@@ -4,7 +4,7 @@
 //! - **Linux** (WSL Ubuntu included): `login`, the account's login shell (§10.1) in a Unix pty, with Xiu's own
 //!   environment (§4.3), in the passwd entry's home or the hello's folder ("New tab here").
 //! - **Windows** (for a browser's terminal later, §13): the profiles of `xiu_pty::resolve` through Windows' own ConPTY,
-//!   each by its full path, with the account's current environment.
+//!   each by its full path, with allowlisted settings from the account.
 
 use crate::stream::{Started, Starter};
 use xiu_pty::Size;
@@ -48,12 +48,12 @@ impl Starter for System {
     }
 
     fn start(&self, name: &str, size: Size, folder: Option<&str>) -> Result<Started, String> {
-        use std::os::unix::ffi::OsStrExt;
+        xiu_core::Deployment::current()
+            .require_desktop()
+            .map_err(|e| e.to_string())?;
         self.profile(name).ok_or("an unknown profile")?;
         let sh = xiu_pty::shell::login_shell(&xiu_pty::shell::SystemAccount, None);
-        let source: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
-            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
-            .collect();
+        let source = xiu_pty::env::unix_source();
         let add = xiu_pty::env::Additions {
             version: self.version.clone(),
             socket: None,
@@ -105,6 +105,9 @@ impl Starter for System {
 
     fn start(&self, name: &str, size: Size, folder: Option<&str>) -> Result<Started, String> {
         use xiu_pty::windows::{self as conpty, Api, Flags, Start, SystemProbe};
+        xiu_core::Deployment::current()
+            .require_desktop()
+            .map_err(|e| e.to_string())?;
         let profile = xiu_pty::resolve::Profile::named(name).ok_or("an unknown profile")?;
         let program =
             xiu_pty::resolve::program(profile, &SystemProbe).map_err(|e| format!("{name}: {e}"))?;

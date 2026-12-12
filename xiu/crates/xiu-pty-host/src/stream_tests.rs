@@ -9,12 +9,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use xiu_core::Deployment;
 use xiu_pty::rules::Clock;
 use xiu_pty::session::Event;
 use xiu_pty::{Ended, Proc, Pty, Size, Spawned};
 use xiu_stream::msg::RESERVED_HOST;
+use xiu_stream::spawn::Grant;
 use xiu_stream::{Agreed, Cells, Client, CloseMode, EndKind, Host, PROTOCOL, Reader};
 
+use crate::parent::Parent;
 use crate::signals::{STOP_CONSOLE, STOP_TERM};
 use crate::stream::{
     CONSOLE_INTERRUPT_WAIT, Ctx, EXIT_WAIT, HostEnd, INTERRUPT_WAIT, LOOK_EVERY, Out, Started,
@@ -150,6 +153,7 @@ impl Pty for FakePty {
 /// What the stand-in starter saw, and the test's ends of the pty it made.
 #[derive(Default)]
 struct Seen {
+    lookups: usize,
     starts: Vec<(String, Size, Option<String>)>,
 }
 
@@ -163,6 +167,7 @@ struct FakeStarter {
 
 impl Starter for FakeStarter {
     fn profile(&self, name: &str) -> Option<String> {
+        self.seen.lock().lookups += 1;
         (name == "login").then(|| "login shell".to_string())
     }
     fn start(&self, name: &str, size: Size, folder: Option<&str>) -> Result<Started, String> {
@@ -224,6 +229,21 @@ fn rig(exit_on_close: bool) -> Rig {
 
 /// A rig whose pty takes no input until the test lets it (`typed.1`).
 fn rig_with(exit_on_close: bool, held: bool) -> Rig {
+    rig_for(
+        exit_on_close,
+        held,
+        Parent {
+            deployment: Deployment::Desktop,
+            grant: desktop(),
+        },
+    )
+}
+
+fn desktop() -> Grant {
+    Grant::new([1; 32], "").unwrap()
+}
+
+fn rig_for(exit_on_close: bool, held: bool, parent: Parent) -> Rig {
     let (to_host, host_in) = mpsc::channel();
     let (host_out, from_host) = mpsc::channel();
     let (shell_out, pty_out_rx) = mpsc::channel();
@@ -262,6 +282,7 @@ fn rig_with(exit_on_close: bool, held: bool) -> Rig {
         serve(
             Box::new(input),
             Out::new(Box::new(ChanWriter(host_out))),
+            parent,
             ctx,
         )
     });
@@ -288,19 +309,22 @@ impl Rig {
         self.to_host.send(Some(m.encode())).unwrap();
     }
     fn hello(&self, profile: &str, cols: u16, rows: u16) {
-        self.send(&Client::Hello {
-            protocol: PROTOCOL,
-            version: "0.23.2".into(),
-            size: Cells {
-                cols,
-                rows,
-                px_width: 8 * cols,
-                px_height: 16 * rows,
-            },
-            profile: profile.into(),
-            folder: None,
-            caps: vec!["from-a-later-version".into()],
-        });
+        self.send(
+            &desktop()
+                .hello(
+                    "0.23.2".into(),
+                    Cells {
+                        cols,
+                        rows,
+                        px_width: 8 * cols,
+                        px_height: 16 * rows,
+                    },
+                    profile.into(),
+                    None,
+                    vec!["from-a-later-version".into()],
+                )
+                .unwrap(),
+        );
     }
     /// The host's next message, within 10 s of real time.
     fn next(&mut self) -> Host {
@@ -419,7 +443,7 @@ fn the_host_says_hello_at_once_then_starts_the_named_profile_and_says_started() 
     else {
         panic!("not a hello first")
     };
-    assert_eq!((protocol, version.as_str()), (1, "0.23.2"));
+    assert_eq!((protocol, version.as_str()), (PROTOCOL, "0.23.2"));
     assert!(caps.is_empty());
     assert!(
         r.seen.lock().starts.is_empty(),
@@ -438,6 +462,104 @@ fn the_host_says_hello_at_once_then_starts_the_named_profile_and_says_started() 
     let starts = &r.seen.lock().starts;
     assert_eq!(starts.len(), 1);
     assert_eq!((starts[0].1.cols, starts[0].1.px_width), (1000, 40000));
+}
+
+#[test]
+fn replaying_a_signed_hello_never_starts_a_second_shell() {
+    let mut r = rig(true);
+    assert!(matches!(r.started(), Host::Started { .. }));
+    r.hello("login", 120, 30);
+    assert!(matches!(r.next_said(), Host::Notice(words) if words.contains("out of its order")));
+    wait_for(|| r.pty.closed.load(Ordering::SeqCst));
+    r.end();
+    let seen = r.seen.lock();
+    assert_eq!(seen.lookups, 1);
+    assert_eq!(seen.starts.len(), 1);
+}
+
+#[test]
+fn a_bad_signature_never_reaches_profile_lookup() {
+    for (deployment, root) in [(Deployment::Desktop, ""), (Deployment::Hosted, "session")] {
+        let caller = Grant::new([2; 32], root).unwrap();
+        let hello = caller
+            .hello("v".into(), Cells::default(), "login".into(), None, vec![])
+            .unwrap();
+        refused_before_lookup(deployment, root, &hello, "invalid spawn token");
+    }
+}
+
+fn refused_before_lookup(deployment: Deployment, root: &str, hello: &Client, why: &str) {
+    let mut r = rig_for(
+        true,
+        false,
+        Parent {
+            deployment,
+            grant: Grant::new([1; 32], root).unwrap(),
+        },
+    );
+    assert!(matches!(r.next_said(), Host::Hello { .. }));
+    r.send(hello);
+    let Host::Ended { kind, text, .. } = r.next_said() else {
+        panic!("expected refusal before profile lookup");
+    };
+    assert_eq!(kind, EndKind::NotStarted);
+    assert_eq!(text, why);
+    assert_eq!(r.end(), HostEnd::NotStarted);
+    let seen = r.seen.lock();
+    assert_eq!(seen.lookups, 0);
+    assert!(seen.starts.is_empty());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_hosted_hello_needs_a_confined_directory_and_still_cannot_start_locally() {
+    let root = std::env::current_dir().unwrap();
+    let name = root.to_str().unwrap();
+    let sign = |parent: &Grant, path: Option<&std::path::Path>| {
+        parent
+            .hello(
+                "v".into(),
+                Cells::default(),
+                "login".into(),
+                path.map(|p| p.to_str().unwrap().to_owned()),
+                vec![],
+            )
+            .unwrap()
+    };
+    let hosted = Grant::new([1; 32], name).unwrap();
+    for path in [
+        None,
+        Some(std::path::Path::new("src")),
+        root.parent(),
+        Some(&root.join("Cargo.toml")),
+        Some(&root.join("src/..")),
+    ] {
+        refused_before_lookup(
+            Deployment::Hosted,
+            name,
+            &sign(&hosted, path),
+            "invalid session folder",
+        );
+    }
+    let valid = sign(&hosted, Some(&root.join("src")));
+    refused_before_lookup(
+        Deployment::Hosted,
+        name,
+        &valid,
+        "hosted sessions require a sandbox",
+    );
+    refused_before_lookup(
+        Deployment::Hosted,
+        "",
+        &sign(&desktop(), None),
+        "parent grant does not match deployment",
+    );
+    refused_before_lookup(
+        Deployment::Desktop,
+        name,
+        &valid,
+        "parent grant does not match deployment",
+    );
 }
 
 #[test]
@@ -491,19 +613,18 @@ fn no_hello_within_five_seconds_starts_nothing_and_says_why() {
 fn another_protocol_an_unknown_profile_or_a_message_before_the_hello_starts_nothing() {
     let mut r = rig(true);
     r.next();
-    r.send(&Client::Hello {
-        protocol: 2,
-        version: "9".into(),
-        size: Cells::default(),
-        profile: "login".into(),
-        folder: None,
-        caps: vec![],
-    });
+    let mut hello = desktop()
+        .hello("9".into(), Cells::default(), "login".into(), None, vec![])
+        .unwrap();
+    if let Client::Hello { protocol, .. } = &mut hello {
+        *protocol = 1;
+    }
+    r.send(&hello);
     let Host::Ended { kind, text, .. } = r.next_said() else {
         panic!()
     };
     assert_eq!(kind, EndKind::NotStarted);
-    assert!(text.contains("protocol 2"));
+    assert!(text.contains("protocol 1"));
     r.end();
     let mut r = rig(true);
     r.next();
@@ -531,14 +652,17 @@ fn hello_and_start_failure_keep_client_strings_out_of_host_records() {
     assert!(matches!(r.next(), Host::Hello { .. }));
     let version = "client-version-private-71";
     let profile = "unknown-profile-private-38";
-    r.send(&Client::Hello {
-        protocol: PROTOCOL,
-        version: version.into(),
-        size: Cells::default(),
-        profile: profile.into(),
-        folder: None,
-        caps: vec![],
-    });
+    r.send(
+        &desktop()
+            .hello(
+                version.into(),
+                Cells::default(),
+                profile.into(),
+                None,
+                vec![],
+            )
+            .unwrap(),
+    );
     let Host::Ended { kind, text, .. } = r.next_said() else {
         panic!("expected the client's start diagnostic");
     };
@@ -1000,13 +1124,13 @@ fn private_recorder_and_pty_data_never_reaches_the_log() {
     let line = cmdline::command_line("program", &[marker.into()]);
     assert_eq!(cmdline::split(&line), ["program", marker]);
     let vars = env::child_vars(
-        &[(env::wide("TEST"), env::wide(marker))],
+        &[(env::wide("HOME"), env::wide(marker))],
         &Default::default(),
     );
     assert_eq!(
         env::lookup(
             &env::parse_windows_block(&env::windows_block(&vars)),
-            "TEST"
+            "HOME"
         )
         .as_deref(),
         Some(marker)
@@ -1322,14 +1446,17 @@ fn a_hello_with_a_long_or_unprintable_name_starts_nothing() {
     ] {
         let mut r = rig(true);
         r.next();
-        r.send(&Client::Hello {
-            protocol: PROTOCOL,
-            version: version.into(),
-            size: Cells::default(),
-            profile: profile.into(),
-            folder: None,
-            caps: vec![],
-        });
+        r.send(
+            &desktop()
+                .hello(
+                    version.into(),
+                    Cells::default(),
+                    profile.into(),
+                    None,
+                    vec![],
+                )
+                .unwrap(),
+        );
         let Host::Ended { kind, text, .. } = r.next_said() else {
             panic!()
         };
