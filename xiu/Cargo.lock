@@ -3404,6 +3404,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xiu-command"
+version = "0.23.4"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "xiu-core"
 version = "0.23.4"
 dependencies = [

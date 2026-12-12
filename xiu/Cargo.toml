@@ -14,6 +14,7 @@ members = [
     "crates/xiu-term",
     # the stream between a window and its pty host (0.23.2, design §19 step 2): no I/O, natively and for wasm32
     "crates/xiu-stream",
+    "crates/xiu-command",
 ]
 
 [workspace.package]
