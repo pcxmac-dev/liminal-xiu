@@ -2,7 +2,7 @@
 use super::Tab;
 use super::io::{CloseAction, CloseTarget};
 use std::time::Duration;
-use xiu_core::menu::Action;
+use xiu_core::menu::{Action, Scope};
 use xiu_core::question;
 use xiu_pty::close::{Act, Choice, Closer, Runs};
 use xiu_pty::running::{besides_shell, is_opaque};
@@ -155,7 +155,15 @@ impl Tab {
                 if q.choices.contains(&Choice::EndForcibly) {
                     c.question = "still-running";
                 }
-                self.show_widget(question::close(q.words, &choices, action(q.default)));
+                let window = c.target == CloseTarget::Window;
+                let mut menu = question::close(q.words, &choices, action(q.default));
+                if window {
+                    menu.title_lines.insert(0, format!("Tab {}", self.id));
+                    for item in &mut menu.items {
+                        item.scope = Scope::Window;
+                    }
+                }
+                self.show_widget(menu);
             }
             Act::Interrupt => {
                 c.in_progress = true;

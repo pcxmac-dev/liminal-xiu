@@ -636,6 +636,10 @@ fn idle_closes_at_once_and_busy_unknown_or_opaque_wait_for_an_answer() {
             CloseAction::Wait
         );
         assert_eq!(h.tab.close_target(), Some(CloseTarget::Window));
+        let window = h.tab.widget.as_ref().unwrap();
+        assert_eq!(window.title_lines[0], "Tab 1");
+        assert!(window.title_lines[1].contains(expected));
+        assert!(window.items.iter().all(|i| i.scope == xiu_core::menu::Scope::Window));
         h.tab.widget.as_mut().unwrap().focus = 2;
         h.tab.request_close(7, CloseTarget::Tab);
         h.tab.request_close(10007, CloseTarget::Window);
