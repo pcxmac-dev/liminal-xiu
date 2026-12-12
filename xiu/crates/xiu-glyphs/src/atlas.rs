@@ -102,10 +102,6 @@ impl SlotTable {
         self.len
     }
 
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     fn insert(&mut self, key: Arc<GlyphKey>, resident: Resident) -> usize {
         let entry = Some(Slot { key, resident });
         self.len += 1;
@@ -180,6 +176,15 @@ struct Allocated {
     allocation: AllocId,
     origin: [u32; 2],
     alloc_size: [u16; 2],
+}
+
+/// What [`Region::plan_eviction`] would do. Committing applies it; [`Region::can_fit`]
+/// only asks whether a plan exists, so the two cannot drift.
+struct EvictionPlan {
+    /// `None` reuses the victim's existing shelf slot. `Some` replaces the allocator.
+    allocator: Option<AtlasAllocator>,
+    victims: Vec<Victim>,
+    allocated: Allocated,
 }
 
 #[derive(Clone, Copy)]
@@ -294,6 +299,35 @@ impl Region {
         frame: u64,
         mut on_evict: impl FnMut(Arc<GlyphKey>),
     ) -> Result<Allocated, CacheError> {
+        let plan = self.plan_eviction(req_w, req_h, frame)?;
+        Ok(self.commit_eviction(plan, &mut on_evict))
+    }
+
+    /// Whether `insert` would place `req_w`×`req_h` on this frame: a free shelf
+    /// first, otherwise the same eviction plan insert commits.
+    fn can_fit(&mut self, req_w: u16, req_h: u16, frame: u64) -> bool {
+        if self.undoable_free(req_w, req_h) {
+            return true;
+        }
+        self.plan_eviction(req_w, req_h, frame).is_ok()
+    }
+
+    /// `try_allocate_free`, then give the shelf slot back. `true` means insert
+    /// would take that slot without evicting.
+    fn undoable_free(&mut self, req_w: u16, req_h: u16) -> bool {
+        let Some(allocated) = self.try_allocate_free(req_w, req_h) else {
+            return false;
+        };
+        self.allocator.deallocate(allocated.allocation);
+        true
+    }
+
+    fn plan_eviction(
+        &mut self,
+        req_w: u16,
+        req_h: u16,
+        frame: u64,
+    ) -> Result<EvictionPlan, CacheError> {
         if req_w == 0 || req_h == 0 || req_w > self.width || req_h > self.height {
             return Err(CacheError::Full);
         }
@@ -332,35 +366,35 @@ impl Region {
             && first.alloc_size[1] >= req_h
             && first_area <= req_area.saturating_add(req_area / 4)
         {
-            let removed = self.remove_victim(first.slot);
-            on_evict(removed.key);
-            return Ok(Allocated {
-                allocation: first.allocation,
-                origin: first.origin,
-                alloc_size: first.alloc_size,
+            return Ok(EvictionPlan {
+                allocator: None,
+                victims: vec![first],
+                allocated: Allocated {
+                    allocation: first.allocation,
+                    origin: first.origin,
+                    alloc_size: first.alloc_size,
+                },
             });
         }
         let size = size2(req_w.into(), req_h.into());
-        if self.entries.len() == 1 {
-            self.allocator.deallocate(first.allocation);
-            let allocation = self
-                .allocator
-                .allocate(size)
-                .expect("empty region fits any validated bitmap");
-            let removed = self.remove_victim(first.slot);
-            on_evict(removed.key);
-            return Ok(self.placed_allocation(allocation, req_w, req_h));
+        // At the entry cap a free shelf can still take the bitmap. One victim
+        // is dropped so the count does not grow. Done on a copy: a rejected
+        // can_fit must not leave the live allocator holding that shelf.
+        if self.entries.len() >= self.max_entries {
+            let mut trial = self.allocator.clone();
+            if let Some(allocation) = trial.allocate(size) {
+                trial.deallocate(first.allocation);
+                return Ok(EvictionPlan {
+                    allocator: Some(trial),
+                    victims: vec![first],
+                    allocated: self.placed_allocation(allocation, req_w, req_h),
+                });
+            }
         }
-        if self.entries.len() >= self.max_entries
-            && let Some(allocation) = self.allocator.allocate(size)
-        {
-            self.allocator.deallocate(first.allocation);
-            let removed = self.remove_victim(first.slot);
-            on_evict(removed.key);
-            return Ok(self.placed_allocation(allocation, req_w, req_h));
-        }
-        // Try each prefix against the actual shelf layout. Only commit a prefix
-        // once the request fits, preserving pins, placements and unsaved hits on failure.
+        // One resident is not special. Deallocating it on the live allocator and
+        // expecting a new shelf aborts when the trial cannot place the bitmap,
+        // and the slot still holds the freed id. The copy below returns Full
+        // with this region unchanged.
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             self.allocator_clones += 1;
@@ -368,10 +402,11 @@ impl Region {
         let mut trial = self.allocator.clone();
         trial.deallocate(first.allocation);
         if let Some(allocation) = trial.allocate(size) {
-            self.allocator = trial;
-            let removed = self.remove_victim(first.slot);
-            on_evict(removed.key);
-            return Ok(self.placed_allocation(allocation, req_w, req_h));
+            return Ok(EvictionPlan {
+                allocator: Some(trial),
+                victims: vec![first],
+                allocated: self.placed_allocation(allocation, req_w, req_h),
+            });
         }
         let mut offset = 1;
         while offset < victims.len() {
@@ -382,61 +417,41 @@ impl Region {
                 tail.select_nth_unstable_by_key(batch_len, |v| v.priority);
             }
             tail[..batch_len].sort_unstable_by_key(|v| v.priority);
+            let mut placed = None;
+            let mut taken = 0;
             for (step, victim) in victims[offset..end].iter().enumerate() {
                 trial.deallocate(victim.allocation);
                 if let Some(allocation) = trial.allocate(size) {
-                    self.allocator = trial;
-                    for evicted in &victims[..=offset + step] {
-                        let removed = self.remove_victim(evicted.slot);
-                        on_evict(removed.key);
-                    }
-                    return Ok(self.placed_allocation(allocation, req_w, req_h));
+                    placed = Some(allocation);
+                    taken = offset + step;
+                    break;
                 }
+            }
+            if let Some(allocation) = placed {
+                return Ok(EvictionPlan {
+                    allocator: Some(trial),
+                    victims: victims[..=taken].to_vec(),
+                    allocated: self.placed_allocation(allocation, req_w, req_h),
+                });
             }
             offset = end;
         }
         Err(CacheError::Full)
     }
 
-    fn can_fit(&mut self, req_w: u16, req_h: u16, frame: u64) -> bool {
-        if req_w == 0 || req_h == 0 || req_w > self.width || req_h > self.height {
-            return false;
+    fn commit_eviction(
+        &mut self,
+        plan: EvictionPlan,
+        on_evict: &mut impl FnMut(Arc<GlyphKey>),
+    ) -> Allocated {
+        if let Some(allocator) = plan.allocator {
+            self.allocator = allocator;
         }
-        self.start_pins(frame);
-        let req_area = u32::from(req_w) * u32::from(req_h);
-        if self.total_area() - self.pinned_area < req_area {
-            return false;
+        for victim in plan.victims {
+            let removed = self.remove_victim(victim.slot);
+            on_evict(removed.key);
         }
-        if self.entries.is_empty() {
-            return true;
-        }
-        let size = size2(req_w.into(), req_h.into());
-        if self.total_area() - self.used_area >= req_area
-            && self.entries.len() < self.max_entries
-            && let Some(allocation) = self.allocator.allocate(size)
-        {
-            self.allocator.deallocate(allocation.id);
-            return true;
-        }
-        if self.pins == self.entries.len() {
-            return false;
-        }
-        if self.entries.iter().any(|(_, entry)| {
-            let r = &entry.resident;
-            r.last_frame != frame
-                && r.alloc_size[0] >= req_w
-                && r.alloc_size[1] >= req_h
-                && r.alloc_area() <= req_area.saturating_add(req_area / 4)
-        }) {
-            return true;
-        }
-        let mut trial = self.allocator.clone();
-        for (_, entry) in self.entries.iter() {
-            if entry.resident.last_frame != frame {
-                trial.deallocate(entry.resident.allocation);
-            }
-        }
-        trial.allocate(size).is_some()
+        plan.allocated
     }
 
     fn commit_insert(
@@ -1404,5 +1419,88 @@ mod tests {
         }
         assert!(pages.repin(&missing.key, placed_missing, 3));
         assert!(!pages.can_fit(&extra.key, [16, 32], 3));
+    }
+
+    #[test]
+    fn sole_resident_replacement_uses_the_shelf_trial() {
+        let mut region = Region::new(128, 0);
+        let old = record(1, 1, 128, 8);
+        region
+            .insert(old.key.clone(), &old.bitmap, old.clone(), 1, 1)
+            .unwrap();
+        let tall = record(2, 1, 128, 60);
+        let placed = region
+            .insert(tall.key.clone(), &tall.bitmap, tall.clone(), 1, 2)
+            .unwrap();
+        assert_eq!(region.entries.len(), 1);
+        assert!(!region.entries.contains_key(&old.key));
+        assert_eq!(region.entries[&tall.key].placement, placed);
+        assert!(placed.origin[1] + u32::from(tall.bitmap.height) <= u32::from(region.height));
+        // Restoring the live deallocate-and-expect branch places this bitmap
+        // without cloning, and panics if the shelf trial would have returned None.
+        assert_eq!(region.allocator_clones, 1);
+    }
+
+    #[test]
+    fn can_fit_matches_insert_when_a_hotter_slot_is_the_only_close_fit() {
+        let build = || {
+            let mut region = Region::new(128, 0);
+            let hot = record(1, 1, 40, 40);
+            region
+                .insert(hot.key.clone(), &hot.bitmap, hot.clone(), 50, 1)
+                .unwrap();
+            let mut id = 2u32;
+            loop {
+                let mut probe = region.allocator.clone();
+                if probe.allocate(etagere::size2(36, 36)).is_none() {
+                    break;
+                }
+                let filler = record(id, 1, 16, 16);
+                region
+                    .insert(filler.key.clone(), &filler.bitmap, filler.clone(), 1, 1)
+                    .unwrap_or_else(|_| {
+                        panic!("filler {id} must pack until 36x36 has no free shelf")
+                    });
+                id += 1;
+                assert!(id < 80, "region never filled");
+            }
+            assert!(
+                region
+                    .entries
+                    .iter()
+                    .any(|(_, slot)| slot.resident.alloc_size == [40, 40]),
+                "hot 40x40 stays resident"
+            );
+            region
+        };
+
+        let mut probed = build();
+        let before: Vec<_> = probed
+            .entries
+            .iter()
+            .map(|(_, slot)| slot.key.clone())
+            .collect();
+        let clones_before = probed.allocator_clones;
+        assert!(probed.can_fit(36, 36, 2));
+        let after: Vec<_> = probed
+            .entries
+            .iter()
+            .map(|(_, slot)| slot.key.clone())
+            .collect();
+        assert_eq!(before, after, "can_fit must not evict");
+        // The removed .any shortcut answered from the hot 40x40 and never ran
+        // the shelf trial. Insert's lowest victim is a colder 16x16, which is
+        // not an in-place fit, so the shared plan clones.
+        assert!(
+            probed.allocator_clones > clones_before,
+            "can_fit took the close-fit shortcut"
+        );
+
+        let mut region = build();
+        let req = record(900, 1, 36, 36);
+        let placed = region
+            .insert(req.key.clone(), &req.bitmap, req.clone(), 1, 2)
+            .expect("insert places the bitmap can_fit accepted");
+        assert_eq!(region.entries[&req.key].placement, placed);
     }
 }
