@@ -3397,6 +3397,7 @@ dependencies = [
  "web-sys",
  "windows-sys 0.61.2",
  "winit",
+ "xiu-command",
  "xiu-core",
  "xiu-demos",
  "xiu-pty",

@@ -1333,7 +1333,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                             .map_or(Effect::None, |text| self.keyboard.paste(shell, &text, now))
                     }
                     _ => shell_key(&event.logical_key, event.text.as_deref(), self.modifiers)
-                        .map_or(Effect::None, |key| self.keyboard.editor(shell, key, now)),
+                        // R6 hook (begin)
+                        .map_or(Effect::None, |k| {
+                            commands::key(&mut self.keyboard, shell, k, now)
+                        }),
                 };
                 self.after(event_loop, effect);
             }
@@ -1349,6 +1352,9 @@ fn save_placement(store: &dyn PlaceStore, tracker: PlaceTracker) {
         }
     }
 }
+
+#[path = "commands.rs"]
+mod commands;
 
 impl ApplicationHandler<UserEvent> for Xiu {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -1372,24 +1378,16 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     ));
                 }
             }
-            UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => {
-                if let Some(target) = self.tab_wake(tab) {
-                    self.finish_close(event_loop, target);
-                }
-            }
-            UserEvent::Wake => {
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
-            }
-            other => log::debug!("unhandled user event: {}", other.kind()),
+            other => commands::event(self, event_loop, other),
         }
     }
 
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        commands::stop();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() && self.exit_code == 0 {
-            self.open(event_loop);
-        }
+        commands::resume(self, event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1401,6 +1399,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
             }
             return;
         }
+        commands::sync(self);
+        // R6 hook (end)
         if self.window.is_some()
             && !self.revealed
             && self.exit_code == 0

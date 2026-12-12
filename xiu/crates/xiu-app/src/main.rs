@@ -344,6 +344,7 @@ let b = \"//\"; "
         }
     }
 
+    // R6 hook (begin)
     #[test]
     fn the_tab_prepares_under_its_lock_and_presents_the_owned_frame_after_unlock() {
         let w = flat(&code(WINDOW));
@@ -374,7 +375,9 @@ let b = \"//\"; "
     #[test]
     fn the_native_window_receives_tab_wakes_and_releases_keys_on_focus_loss() {
         let w = flat(&code(WINDOW));
-        assert!(w.contains("UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => { if let Some(target) = self.tab_wake(tab)"));
+        let glue = flat(&code(include_str!("commands.rs")));
+        assert!(w.contains("commands::event(self, event_loop, event)"));
+        assert!(glue.contains("UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => { if let Some(target) = xiu.tab_wake(tab)"));
         assert!(w.contains("WindowEvent::Focused(false) => { self.focus_lost();"));
         let wheel = w
             .split_once("WindowEvent::MouseWheel { delta, phase, .. } => {")
@@ -382,6 +385,20 @@ let b = \"//\"; "
             .1;
         assert!(wheel.contains("if self.tab_visible() { self.tab_wheel(delta); self.after(event_loop, Effect::Redraw); return; }"));
     }
+
+    #[test]
+    fn command_server_follows_the_window() {
+        let w = flat(&code(WINDOW));
+        let glue = flat(&code(include_str!("commands.rs")));
+        assert!(w.contains("commands::resume(self, event_loop)"));
+        assert!(w.contains("commands::sync(self)"));
+        assert!(w.contains("commands::key("));
+        assert!(w.contains("fn exiting(&mut self, _: &ActiveEventLoop) { commands::stop();"));
+        assert!(glue.contains("Server::start("));
+        assert!(glue.contains("window.set_title("));
+        assert!(glue.contains("UserEvent::Command { ticket } =>"));
+    }
+    // R6 hook (end)
 
     #[test]
     fn the_dll_search_is_set_before_the_first_startup_operation() {
