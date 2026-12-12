@@ -51,7 +51,7 @@ use wasm_bindgen_futures::js_sys::{Function, Promise, Reflect};
 use web_sys::{HtmlCanvasElement, HtmlTextAreaElement};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
 use winit::window::{Window, WindowId};
@@ -64,6 +64,7 @@ use xiu_core::mystify::{ANIMATION_QUERY, animation_from_query, keeps_drawing};
 use xiu_core::overlay::{self, Follow};
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::title::{APP_TITLE, no_renderer_message};
+use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_render::{Renderer, StartError};
 
 use crate::input::{Wheel, ime, is_overlay_shortcut, pointer, shell_key, show_cursor};
@@ -90,7 +91,7 @@ pub fn start() {
         .and_then(|l| l.parse::<log::LevelFilter>().ok())
         .unwrap_or(log::LevelFilter::Info);
     let _ = log::set_logger(&CONSOLE).map(|()| log::set_max_level(level));
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
             show_failure(&format!("{APP_TITLE} cannot start in this browser: {e}"));
@@ -103,7 +104,8 @@ pub fn start() {
         env!("CARGO_PKG_VERSION")
     );
     let animation = animation_from_query(page_query(ANIMATION_QUERY).as_deref());
-    event_loop.spawn_app(WebXiu::new(order, animation));
+    let xiu = WebXiu::new(event_loop.create_proxy(), order, animation);
+    event_loop.spawn_app(xiu);
 }
 
 /// A renderer starting (the browser answers its adapter and device later), and what came of it.
@@ -115,6 +117,7 @@ struct Deadline {
 }
 
 struct WebXiu {
+    events: WakeSender<EventLoopProxy<UserEvent>>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     starting: Starting,
@@ -147,8 +150,9 @@ struct WebXiu {
 }
 
 impl WebXiu {
-    fn new(order: Vec<RenderBackend>, animation: bool) -> Self {
+    fn new(proxy: EventLoopProxy<UserEvent>, order: Vec<RenderBackend>, animation: bool) -> Self {
         WebXiu {
+            events: WakeSender::new(proxy, |p, event| p.send_event(event).is_ok()),
             order,
             window: None,
             starting: Rc::new(RefCell::new(None)),
@@ -220,11 +224,15 @@ impl WebXiu {
             (at(canvas.client_width()), at(canvas.client_height()))
         };
         self.pointer.set_size(size);
-        let (order, slot, waker) = (self.order.clone(), self.starting.clone(), window.clone());
+        let (order, slot, waker) = (
+            self.order.clone(),
+            self.starting.clone(),
+            self.events.clone(),
+        );
         wasm_bindgen_futures::spawn_local(async move {
             let started = Renderer::start_web(canvas, size, &order, scale).await;
             *slot.borrow_mut() = Some(started);
-            waker.request_redraw();
+            waker.send(UserEvent::Wake);
         });
         self.window = Some(window);
     }
@@ -269,8 +277,8 @@ impl WebXiu {
         }
     }
 
-    fn fail(&mut self, text: &str) {
-        log::error!("{}", text.replace('\n', " "));
+    fn fail(&mut self, diagnostic: &str) {
+        log::error!("{}", diagnostic.replace('\n', " "));
         self.failed = true;
         self.renderer = None;
         // nothing is typed any more: the textarea goes, and with it the focus it held
@@ -278,7 +286,7 @@ impl WebXiu {
             input.remove();
         }
         self.owner.queue.borrow_mut().clear();
-        show_failure(text);
+        show_failure(diagnostic);
     }
 
     fn preferences(&mut self) {
@@ -498,7 +506,18 @@ impl WebXiu {
     }
 }
 
-impl ApplicationHandler for WebXiu {
+impl ApplicationHandler<UserEvent> for WebXiu {
+    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            other => log::debug!("unhandled user event: {}", other.kind()),
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() && !self.failed {
             self.open(event_loop);

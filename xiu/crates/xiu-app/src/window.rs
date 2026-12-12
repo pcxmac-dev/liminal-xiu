@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event::{ElementState, Ime, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
@@ -35,9 +35,11 @@ use xiu_core::geometry::{opening_place, scale_frame, should_draw};
 use xiu_core::grid::cell_origin;
 use xiu_core::mystify::keeps_drawing;
 use xiu_core::overlay::{self, Follow};
+use xiu_core::redact::ImeDescription;
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo, View};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, window_title};
+use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_render::Renderer;
 use xiu_render::fonts::system_glyphs;
@@ -56,6 +58,8 @@ pub const EXIT_NO_WINDOW: i32 = 3;
 const FIRST_FRAME_RETRY: Duration = Duration::from_millis(16);
 
 struct Xiu {
+    /// Workers clone this handle when their tab or command queue is attached.
+    events: WakeSender<EventLoopProxy<UserEvent>>,
     store: Box<dyn PlaceStore>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
@@ -95,8 +99,14 @@ struct Xiu {
 }
 
 impl Xiu {
-    fn new(store: Box<dyn PlaceStore>, order: Vec<RenderBackend>, animation: bool) -> Self {
+    fn new(
+        proxy: EventLoopProxy<UserEvent>,
+        store: Box<dyn PlaceStore>,
+        order: Vec<RenderBackend>,
+        animation: bool,
+    ) -> Self {
         Xiu {
+            events: WakeSender::new(proxy, |p, event| p.send_event(event).is_ok()),
             store,
             order,
             window: None,
@@ -152,11 +162,11 @@ impl Xiu {
         }
     }
 
-    fn fail(&mut self, event_loop: &ActiveEventLoop, code: i32, text: &str) {
-        log::error!("{}", text.replace('\n', " "));
+    fn fail(&mut self, event_loop: &ActiveEventLoop, code: i32, diagnostic: &str) {
+        log::error!("{}", diagnostic.replace('\n', " "));
         self.renderer = None;
         self.window = None;
-        notice::error(APP_TITLE, text);
+        notice::error(APP_TITLE, diagnostic);
         self.exit_code = code;
         event_loop.exit();
     }
@@ -562,7 +572,18 @@ impl Xiu {
     }
 }
 
-impl ApplicationHandler for Xiu {
+impl ApplicationHandler<UserEvent> for Xiu {
+    fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            other => log::debug!("unhandled user event: {}", other.kind()),
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() && self.exit_code == 0 {
             self.open(event_loop);
@@ -709,7 +730,13 @@ impl ApplicationHandler for Xiu {
                 {
                     return;
                 }
-                log::debug!("ime {event:?}");
+                let description = match &event {
+                    Ime::Enabled => ImeDescription::Enabled,
+                    Ime::Preedit(text, cursor) => ImeDescription::preedit(text, *cursor),
+                    Ime::Commit(text) => ImeDescription::commit(text),
+                    Ime::Disabled => ImeDescription::Disabled,
+                };
+                log::debug!("ime {description}");
                 if let Some(shell) = &mut self.shell {
                     let effect = ime(shell, &event);
                     self.after(event_loop, effect);
@@ -787,22 +814,27 @@ pub fn run(animation: bool) -> i32 {
         env!("CARGO_PKG_VERSION")
     );
     let order = attempt_order(std::env::var(BACKEND_ENV).ok().as_deref());
-    let mut xiu = Xiu::new(open_store(location), order, animation);
+    let store = open_store(location);
 
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
-            let text = format!("{APP_TITLE} cannot start its window system: {e}");
-            log::error!("{text}");
-            notice::error(APP_TITLE, &text);
+            let diagnostic = format!("{APP_TITLE} cannot start its window system: {e}");
+            log::error!("{diagnostic}");
+            notice::error(APP_TITLE, &diagnostic);
             return EXIT_NO_WINDOW;
         }
     };
+    let mut xiu = Xiu::new(event_loop.create_proxy(), store, order, animation);
     if let Err(e) = event_loop.run_app(&mut xiu) {
         log::error!("the event loop ended with an error: {e}");
         if xiu.exit_code == 0 {
             xiu.exit_code = EXIT_NO_WINDOW;
         }
+    }
+    let dropped = xiu.events.dropped();
+    if dropped != 0 {
+        log::debug!("dropped {dropped} user events");
     }
     log::info!("closed (exit code {})", xiu.exit_code);
     xiu.exit_code
