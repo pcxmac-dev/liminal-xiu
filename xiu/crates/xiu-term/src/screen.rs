@@ -191,6 +191,7 @@ impl Core {
         }
     }
 
+    #[inline(never)]
     fn print_grapheme_char(&mut self, c: char) {
         if self.extend_grapheme(c) {
             return;
@@ -203,10 +204,17 @@ impl Core {
 
     #[inline]
     pub(crate) fn end_grapheme(&mut self) {
-        if self.grapheme_col.take().is_some() {
-            self.grapheme_backup = None;
-            self.grapheme_tail.clear();
+        if self.grapheme_col.is_some() {
+            self.clear_open_grapheme();
         }
+    }
+
+    // Keep freeing provisional rows and their history out of the per-control legacy path.
+    #[inline(never)]
+    fn clear_open_grapheme(&mut self) {
+        self.grapheme_col = None;
+        self.grapheme_backup = None;
+        self.grapheme_tail.clear();
     }
 
     fn place_grapheme(&mut self, ch: u32, w: usize) {
@@ -362,21 +370,25 @@ impl Core {
             }
             return;
         }
-        // A UAX #29 Prepend character can join the first ASCII byte of a span. All remaining
-        // printable ASCII pairs break, so the rest still uses the bulk writer.
         if self.modes.grapheme {
-            let joined = self.last_char.is_some_and(|c| !c.is_ascii())
-                && self.extend_grapheme(bytes[0] as char);
-            let (last, prefix) = bytes[usize::from(joined)..].split_last().unwrap();
-            self.end_grapheme();
-            if !prefix.is_empty() {
-                self.print_ascii_run(prefix);
-            }
-            // The final base can still grow in the next read, including at the right margin.
-            self.print_grapheme_char(*last as char);
+            self.print_ascii_graphemes(bytes);
             return;
         }
         self.print_ascii_run(bytes);
+    }
+
+    #[inline(never)]
+    fn print_ascii_graphemes(&mut self, bytes: &[u8]) {
+        // A Prepend character can join the first ASCII byte. The final base can still grow
+        // in the next read, including at the right margin. Interior pairs always break.
+        let joined =
+            self.last_char.is_some_and(|c| !c.is_ascii()) && self.extend_grapheme(bytes[0] as char);
+        let (last, prefix) = bytes[usize::from(joined)..].split_last().unwrap();
+        self.end_grapheme();
+        if !prefix.is_empty() {
+            self.print_ascii_run(prefix);
+        }
+        self.print_grapheme_char(*last as char);
     }
 
     fn print_ascii_run(&mut self, bytes: &[u8]) {
@@ -446,12 +458,26 @@ impl Core {
                     self.clear_pair_at(row, last_col);
                 }
             }
+            // Past the written bound every cell is the row's fill. If its attributes
+            // already match the pen, this span needs only the new character words.
+            let blank = Cell {
+                ch: ' ' as u32,
+                ..template
+            };
+            let fresh = col >= self.grid().occ(row) && self.grid().fill(row) == blank;
             let r = self.grid_mut().row_mut_upto_narrow(row, col + k);
-            for (cell, &b) in r.cells[col..col + k].iter_mut().zip(&rest[..k]) {
-                *cell = Cell {
-                    ch: b as u32,
-                    ..template
-                };
+            let cells = &mut r.cells[col..col + k];
+            if fresh {
+                for (cell, &b) in cells.iter_mut().zip(&rest[..k]) {
+                    cell.ch = u32::from(b);
+                }
+            } else {
+                for (cell, &b) in cells.iter_mut().zip(&rest[..k]) {
+                    *cell = Cell {
+                        ch: b as u32,
+                        ..template
+                    };
+                }
             }
             r.damage = damage;
             if now != 0 && r.time == 0 {
@@ -828,6 +854,10 @@ impl Core {
         if self.primary.is_stale(row) && (n > 0 || self.primary.row_flags(row) & WRAPPED != 0) {
             self.primary.settle_row(row);
         }
+        if self.grapheme_backup.as_ref().is_some_and(|b| b.scrolled) {
+            self.push_provisional_row(row);
+            return n;
+        }
         let r = self.primary.row_held(row);
         let t = Tables {
             widths: self.widths,
@@ -835,19 +865,23 @@ impl Core {
             extras: &mut self.extras,
             links: &mut self.links,
         };
-        let gone = if let Some(backup) = &mut self.grapheme_backup
-            && backup.scrolled
-        {
-            let (gone, undo) = self
-                .sb
-                .push_reversible(compact(r, &t), &mut self.row_extras);
-            backup.history = Some(undo);
-            gone
-        } else {
-            self.sb.push_compact(r, n, &t, &mut self.row_extras)
-        };
+        let gone = self.sb.push_compact(r, n, &t, &mut self.row_extras);
         self.counts.scrollback_evicted += gone as u64;
         n
+    }
+
+    #[inline(never)]
+    fn push_provisional_row(&mut self, row: usize) {
+        let t = Tables {
+            widths: self.widths,
+            clusters: &mut self.clusters,
+            extras: &mut self.extras,
+            links: &mut self.links,
+        };
+        let r = compact(self.primary.row_held(row), &t);
+        let (gone, undo) = self.sb.push_reversible(r, &mut self.row_extras);
+        self.grapheme_backup.as_mut().unwrap().history = Some(undo);
+        self.counts.scrollback_evicted += gone as u64;
     }
 
     /// How many of `n` rows a budgeted scroll may move (0.23.2, the 0.23.1 verify's question 1 (a)): the first
