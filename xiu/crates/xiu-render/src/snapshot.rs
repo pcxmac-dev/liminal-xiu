@@ -475,7 +475,11 @@ mod tests {
 #[cfg(test)]
 mod cached_glyphs;
 #[cfg(test)]
+mod churn;
+#[cfg(test)]
 pub(crate) mod console_fixture;
+#[cfg(test)]
+mod goldens;
 #[cfg(test)]
 mod mask_alpha;
 #[cfg(all(test, feature = "page"))]

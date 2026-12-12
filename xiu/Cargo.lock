@@ -3489,6 +3489,7 @@ dependencies = [
  "js-sys",
  "lhtml-display-list",
  "log",
+ "png",
  "pollster",
  "wasm-bindgen",
  "wasm-bindgen-futures",

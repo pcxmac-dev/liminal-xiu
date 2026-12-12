@@ -50,3 +50,6 @@ web-sys = { workspace = true, features = [
     "TextMetrics",
     "Window",
 ] }
+
+[dev-dependencies]
+png.workspace = true
