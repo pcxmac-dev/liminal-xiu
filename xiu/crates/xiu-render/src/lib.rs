@@ -40,6 +40,7 @@ pub mod page;
 pub mod paint;
 pub use paint::Prepared;
 pub use paint::chrome::Widgets;
+pub mod scene; // R9a
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
 pub mod toggle;
