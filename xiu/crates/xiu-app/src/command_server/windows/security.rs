@@ -165,6 +165,7 @@ impl Identity {
 
     fn compare(&self, client: &Self) -> Caller {
         Caller {
+            principal: xiu_command::Principal::DesktopOwner,
             account_matches: client.sid == self.sid,
             same_session: client.session == self.session,
             integrity_at_least_window: !client.container

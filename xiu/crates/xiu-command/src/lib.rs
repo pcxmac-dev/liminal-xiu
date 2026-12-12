@@ -6,7 +6,7 @@ mod registry;
 pub mod wire;
 
 pub use builtin::{DEFAULT_MARK, builtins, current_scheme, format_help};
-pub use registry::{Caller, LocalRegistry, RegisterError, Registry, check};
+pub use registry::{Caller, LocalRegistry, Principal, RegisterError, Registry, check};
 
 /// The authorization a command requires (design §11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

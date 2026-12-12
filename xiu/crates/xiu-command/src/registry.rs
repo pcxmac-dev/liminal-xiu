@@ -111,10 +111,23 @@ impl Registry {
     }
 }
 
+/// Trusted transport evidence, never decoded from a command. Identifiers
+/// represent an already verified session, never the capability bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Principal {
+    #[default]
+    DesktopOwner,
+    Liminal {
+        user: u64,
+        session: u64,
+    },
+}
+
 /// Facts supplied by the host after authenticating the connection. The admin bit describes
 /// the signed-in Xiu session (D23), independently of the OS caller's integrity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
+    pub principal: Principal,
     pub account_matches: bool,
     pub same_session: bool,
     pub integrity_at_least_window: bool,

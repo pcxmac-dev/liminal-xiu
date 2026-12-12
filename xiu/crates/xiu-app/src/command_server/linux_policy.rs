@@ -9,6 +9,7 @@ pub(super) fn private_dir(uid: u32, owner: u32, mode: u32, is_dir: bool) -> bool
 
 pub(super) fn caller(uid: u32, peer_uid: u32, same_session: bool) -> Caller {
     Caller {
+        principal: xiu_command::Principal::DesktopOwner,
         account_matches: peer_uid == uid,
         integrity_at_least_window: true,
         same_session,

@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use xiu_command::Principal;
 use xiu_command::wire::{self, AnswerEncoder, Call, Chunk, Decoder, Direction, Message, Progress};
 use xiu_command::{Caller, Context, Output, OutputClosed, Rating, Registry, Status, Where, check};
+use xiu_core::Deployment;
 
 /// Socket and pipe endpoints are owned by these workers. No worker waits indefinitely
 /// for the UI or a client, including during a partially successful start.
@@ -73,6 +75,7 @@ enum Decision {
     Account,
     Integrity,
     Session,
+    Principal,
     Admin,
     Unknown,
     Frame,
@@ -116,7 +119,30 @@ impl Output for Reply {
     }
 }
 
-fn authorize(rating: Rating, peer: Caller) -> Result<(), Decision> {
+// D61. No login/broker supplies a verified tab binding yet. A tab number,
+// OS login session or process ancestry cannot manufacture one.
+fn tab_principal(_tab: Option<u64>) -> Option<Principal> {
+    None
+}
+
+fn authorize(
+    mode: Deployment,
+    rating: Rating,
+    peer: Caller,
+    tab: Option<u64>,
+) -> Result<(), Decision> {
+    if rating == Rating::Act {
+        let bound = match (mode, peer.principal) {
+            (Deployment::Desktop, Principal::DesktopOwner) => true,
+            (Deployment::Hosted, principal @ Principal::Liminal { .. }) => {
+                tab_principal(tab) == Some(principal)
+            }
+            _ => false,
+        };
+        if !bound {
+            return Err(Decision::Principal);
+        }
+    }
     if check(rating, peer) {
         Ok(())
     } else if !peer.account_matches {
@@ -156,6 +182,7 @@ struct Pending {
 type Wake = dyn Fn(&Dispatcher, u64) + Send + Sync;
 
 struct Queue {
+    mode: Deployment,
     registry: Registry,
     wake: Box<Wake>,
     next: AtomicU64,
@@ -177,7 +204,12 @@ pub(super) struct Change {
 
 impl Dispatcher {
     pub(crate) fn new(wake: impl Fn(&Self, u64) + Send + Sync + 'static) -> Self {
+        Self::with_mode(Deployment::current(), wake)
+    }
+
+    fn with_mode(mode: Deployment, wake: impl Fn(&Self, u64) + Send + Sync + 'static) -> Self {
         Self(Arc::new(Queue {
+            mode,
             registry: xiu_command::builtins(),
             wake: Box::new(wake),
             next: AtomicU64::new(1),
@@ -364,7 +396,12 @@ fn request(
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
         _ => return Reply::refused(Decision::Frame),
     }
-    if let Err(kind) = authorize(command.map_or(Rating::Query, |cmd| cmd.rating()), caller) {
+    if let Err(kind) = authorize(
+        dispatch.0.mode,
+        command.map_or(Rating::Query, |cmd| cmd.rating()),
+        caller,
+        call.tab,
+    ) {
         return Reply::refused(kind);
     }
     if command.is_none_or(|cmd| cmd.runs_on() != Where::UiThread) {

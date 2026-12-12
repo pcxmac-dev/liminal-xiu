@@ -144,6 +144,7 @@ fn every_caller_kind_has_the_reviewed_ratings() {
         (true, true, true, true, [true, true, true]),
     ] {
         let caller = Caller {
+            principal: Default::default(),
             account_matches,
             integrity_at_least_window,
             same_session,

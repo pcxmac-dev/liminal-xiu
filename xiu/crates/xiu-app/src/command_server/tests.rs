@@ -13,12 +13,13 @@ fn shell() -> Shell {
 
 // The fake UI consumes the real ticket synchronously, including in the transport tests.
 pub(super) fn test_dispatcher() -> Dispatcher {
-    Dispatcher::new(|dispatch, ticket| {
+    Dispatcher::with_mode(Deployment::Desktop, |dispatch, ticket| {
         dispatch.execute(ticket, &mut shell(), Some(17));
     })
 }
 
 const OWNER: Caller = Caller {
+    principal: Principal::DesktopOwner,
     account_matches: true,
     same_session: true,
     integrity_at_least_window: true,
@@ -132,17 +133,68 @@ fn only_os_facts_can_admit_a_command() {
         &chunks[..],
         [Chunk::Out(_), Chunk::End(Status::Done)]
     ));
-    assert_eq!(authorize(Rating::Log, OWNER), Err(Decision::Admin));
+    assert_eq!(
+        authorize(Deployment::Desktop, Rating::Log, OWNER, None),
+        Err(Decision::Admin)
+    );
     assert!(
         authorize(
+            Deployment::Desktop,
             Rating::Log,
             Caller {
                 window_session_is_admin: true,
                 ..OWNER
-            }
+            },
+            None,
         )
         .is_ok()
     );
+}
+
+#[test]
+fn hosted_act_requires_a_verified_tab_binding_before_wake() {
+    let hosted = Dispatcher::with_mode(Deployment::Hosted, |_, _| panic!("unbound Act dispatched"));
+    for principal in [
+        Principal::DesktopOwner,
+        Principal::Liminal {
+            user: 1,
+            session: 7,
+        },
+        Principal::Liminal {
+            user: 1,
+            session: 8,
+        },
+        Principal::Liminal {
+            user: 2,
+            session: 7,
+        },
+    ] {
+        let caller = Caller { principal, ..OWNER };
+        assert!(authorize(Deployment::Hosted, Rating::Query, caller, None).is_ok());
+        assert_eq!(
+            authorize(Deployment::Hosted, Rating::Log, caller, None),
+            Err(Decision::Admin)
+        );
+        for tab in [None, Some(0), Some(17), Some(18)] {
+            assert_eq!(
+                authorize(Deployment::Hosted, Rating::Act, caller, tab),
+                Err(Decision::Principal)
+            );
+            for args in [&["title", "change"][..], &["scheme", "set", "mystify"]] {
+                let mut request = call(args);
+                request.tab = tab;
+                let mut peer = Peer::new(request.encode().unwrap());
+                peer.identity = Some(caller);
+                assert_eq!(peer.run(&hosted), [Chunk::End(Status::Refused)]);
+            }
+        }
+    }
+    assert_eq!(
+        authorize(Deployment::Desktop, Rating::Act, OWNER, Some(17)),
+        Ok(())
+    );
+    let direct = Dispatcher::new(|_, _| panic!("unexpected wake"));
+    assert_eq!(direct.0.mode, Deployment::current());
 }
 
 #[test]
@@ -200,7 +252,7 @@ fn scene_only_changes_the_window_for_a_valid_reset_on_the_ui_ticket() {
 
 #[test]
 fn title_runs_on_a_ticket_exactly_once() {
-    let ui = Dispatcher::new(|dispatch, ticket| {
+    let ui = Dispatcher::with_mode(Deployment::Desktop, |dispatch, ticket| {
         let mut shell = shell();
         assert_eq!(
             dispatch.execute(ticket, &mut shell, Some(17)).unwrap().tab,
@@ -227,7 +279,9 @@ fn disconnect_cancels_before_a_late_wake() {
     let mut closed = Peer::new(call(&["title", "cancelled"]).encode().unwrap());
     closed.closed = true;
     assert_eq!(
-        closed.run(&Dispatcher::new(|_, _| panic!("closed"))),
+        closed.run(&Dispatcher::with_mode(Deployment::Desktop, |_, _| panic!(
+            "closed"
+        ))),
         [Chunk::End(Status::Failed)]
     );
 }
