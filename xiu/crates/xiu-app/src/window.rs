@@ -45,6 +45,7 @@ use xiu_render::fonts::system_glyphs;
 use crate::input::{
     Wheel, direction, ime, is_overlay_shortcut, is_paste, pointer, shell_key, show_cursor,
 };
+use crate::keyboard::{Keyboard, Route};
 use crate::{account, monitors, notice, os};
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
@@ -73,6 +74,7 @@ struct Xiu {
     misses: Misses,
     /// The shell the surface shows, made once the renderer is known (`backend` names it).
     shell: Option<Shell>,
+    keyboard: Keyboard,
     wheel: Wheel,
     modifiers: ModifiersState,
     exit_code: i32,
@@ -107,6 +109,7 @@ impl Xiu {
             first_retry_at: None,
             misses: Misses::new(),
             shell: None,
+            keyboard: Keyboard::default(),
             wheel: Wheel::default(),
             modifiers: ModifiersState::empty(),
             exit_code: 0,
@@ -306,7 +309,10 @@ impl Xiu {
         if let Some(name) = shell.scheme() {
             renderer.set_scheme(name);
         }
-        Some(shell.view())
+        Some(
+            self.keyboard
+                .view(shell, self.started.elapsed().as_millis() as u64),
+        )
     }
 
     /// The animation's time now, in seconds, while the shell has it on.
@@ -333,6 +339,7 @@ impl Xiu {
     /// Shows or hides the shell's text (the circle, its shortcut; the `overlay` command does it
     /// in the shell).
     fn toggle_overlay(&mut self, event_loop: &ActiveEventLoop) {
+        self.keyboard.dismiss();
         let Some(shell) = &mut self.shell else { return };
         let effect = shell.toggle_overlay();
         let shown = if shell.overlay() { "shown" } else { "hidden" };
@@ -344,7 +351,10 @@ impl Xiu {
     /// for a shell that takes nothing (however it was hidden: the circle, its shortcut, the
     /// `overlay` command).
     fn follow_overlay(&mut self) {
-        let shown = self.shell.as_ref().is_none_or(Shell::overlay);
+        let now = self.started.elapsed().as_millis() as u64;
+        let shown = self.shell.as_ref().is_none_or(Shell::overlay)
+            && !self.keyboard.exclusive(now)
+            && self.keyboard.layout(now) == xiu_term::layout::Layout::System;
         if let Some(window) = &self.window
             && let Some(allowed) = self.ime.now(shown)
         {
@@ -370,6 +380,11 @@ impl Xiu {
         log::debug!("pointer action {action:?}");
         match action {
             Action::ToggleOverlay => self.toggle_overlay(event_loop),
+            Action::Menu => {
+                self.keyboard.menu();
+                self.follow_overlay();
+                window.request_redraw();
+            }
             Action::Minimise => {
                 log::info!("minimising");
                 window.set_minimized(true);
@@ -562,6 +577,17 @@ impl ApplicationHandler for Xiu {
         {
             self.try_first_frame(event_loop);
         }
+        if self.revealed {
+            if self
+                .keyboard
+                .tick(self.started.elapsed().as_millis() as u64)
+            {
+                self.after(event_loop, Effect::Redraw);
+            }
+            event_loop.set_control_flow(self.keyboard.deadline().map_or(ControlFlow::Wait, |ms| {
+                ControlFlow::WaitUntil(self.started + Duration::from_millis(ms))
+            }));
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -630,28 +656,37 @@ impl ApplicationHandler for Xiu {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Focused(focused) => log::debug!("focused: {focused}"),
+            WindowEvent::Focused(false) => {
+                self.keyboard.dismiss();
+                self.after(event_loop, Effect::Redraw);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
-                log::debug!(
-                    "key {:?} {:?} text {:?}{}",
-                    event.physical_key,
-                    event.state,
-                    event.text,
-                    if event.repeat { " (repeat)" } else { "" }
-                );
-                if event.state != ElementState::Pressed {
-                    return;
-                }
-                if is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers) {
+                let now = self.started.elapsed().as_millis() as u64;
+                let stroke = self.keyboard.winit_stroke(&event, self.modifiers, now);
+                if event.state == ElementState::Pressed
+                    && !self.keyboard.exclusive(now)
+                    && is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers)
+                {
                     // held down, it does not flicker: a repeat does nothing
                     if !event.repeat {
                         self.toggle_overlay(event_loop);
                     }
                     return;
                 }
-                if is_paste(&event.logical_key, event.physical_key, self.modifiers) {
+                let Some(shell) = &mut self.shell else { return };
+                let route = self.keyboard.route(shell, &stroke, now);
+                if let Route::Taken(effect) = route {
+                    self.after(event_loop, effect);
+                    return;
+                }
+                if !stroke.pressed {
+                    return;
+                }
+                if matches!(route, Route::Paste)
+                    || is_paste(&event.logical_key, event.physical_key, self.modifiers)
+                {
                     let effect = match (clipboard_text(), &mut self.shell) {
-                        (Some(text), Some(shell)) => shell.paste(&text),
+                        (Some(text), Some(shell)) => self.keyboard.paste(shell, &text, now),
                         _ => Effect::None,
                     };
                     self.after(event_loop, effect);
@@ -659,7 +694,7 @@ impl ApplicationHandler for Xiu {
                 }
                 let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);
                 if let (Some(key), Some(shell)) = (key, &mut self.shell) {
-                    let effect = shell.key(key);
+                    let effect = self.keyboard.editor(shell, key, now);
                     self.after(event_loop, effect);
                 }
             }
@@ -668,6 +703,12 @@ impl ApplicationHandler for Xiu {
                 self.modifiers = m.state();
             }
             WindowEvent::Ime(event) => {
+                if self
+                    .keyboard
+                    .exclusive(self.started.elapsed().as_millis() as u64)
+                {
+                    return;
+                }
                 log::debug!("ime {event:?}");
                 if let Some(shell) = &mut self.shell {
                     let effect = ime(shell, &event);
@@ -680,6 +721,15 @@ impl ApplicationHandler for Xiu {
             | WindowEvent::Touch(_) => {
                 log::debug!("pointer {event:?}");
                 let now = self.started.elapsed().as_secs_f64() * 1000.0;
+                if self.keyboard.page.active()
+                    && let Some(r) = &self.renderer
+                {
+                    self.keyboard
+                        .pointer(now as u64, &event, r.cell(), r.margins());
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
                 let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
                     return;
                 };
@@ -687,6 +737,18 @@ impl ApplicationHandler for Xiu {
             }
             WindowEvent::CursorEntered { .. } => log::debug!("pointer entered"),
             WindowEvent::MouseWheel { delta, phase, .. } => {
+                if self.keyboard.page.active() {
+                    if let Some(r) = &self.renderer {
+                        self.keyboard.pointer(
+                            self.started.elapsed().as_millis() as u64,
+                            &event,
+                            r.cell(),
+                            r.margins(),
+                        );
+                    }
+                    self.after(event_loop, Effect::Redraw);
+                    return;
+                }
                 log::debug!("wheel {delta:?} {phase:?}");
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
                 let rows = self.wheel.rows(delta, row);

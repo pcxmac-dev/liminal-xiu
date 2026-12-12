@@ -3058,6 +3058,7 @@ version = "0.23.4"
 dependencies = [
  "arboard",
  "env_logger",
+ "js-sys",
  "log",
  "png",
  "wasm-bindgen",
@@ -3069,6 +3070,7 @@ dependencies = [
  "xiu-demos",
  "xiu-render",
  "xiu-scheme",
+ "xiu-term",
 ]
 
 [[package]]

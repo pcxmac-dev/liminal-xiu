@@ -14,28 +14,30 @@
 //! textarea at once. Full screen is the whole document's (`web.rs`), so the textarea is in it and
 //! keeps the focus there.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::keyboard::{Keyboard, Stroke};
+use crate::web::now_ms;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     ClipboardEvent, CompositionEvent, Event, HtmlCanvasElement, HtmlTextAreaElement, InputEvent,
     KeyboardEvent,
 };
+use winit::keyboard::ModifiersState;
 use winit::window::Window;
-use xiu_core::browser::{
-    InputInfo, Reaction, Textarea, TextareaEvent, Typed, give, give_then_toggle,
-};
-use xiu_core::shell::Shell;
+use xiu_core::browser::{InputInfo, Reaction, Textarea, TextareaEvent, Typed};
+use xiu_core::shell::{Effect, Shell};
 
 /// The textarea's class (its look is in xiu.css: out of sight, nothing of its own shown).
 pub const INPUT_CLASS: &str = "xiu-input";
 
 /// The textarea's events Xiu reads.
-const EVENTS: [&str; 9] = [
+const EVENTS: [&str; 10] = [
     "keydown",
+    "keyup",
     "beforeinput",
     "paste",
     "compositionstart",
@@ -49,26 +51,55 @@ const EVENTS: [&str; 9] = [
 /// What came, oldest first, until the next frame takes it.
 pub type Queue = Rc<RefCell<Vec<Typed>>>;
 
+#[derive(Clone, Default)]
+pub struct Owner {
+    pub keyboard: Rc<RefCell<Keyboard>>,
+    pub shell: Rc<RefCell<Option<Shell>>>,
+    pub queue: Queue,
+    right_alt: Rc<Cell<bool>>,
+    followup: Rc<RefCell<crate::web_keys::Followup>>,
+}
+
+impl Owner {
+    fn blur(&self) {
+        self.right_alt.set(false);
+        self.followup.borrow_mut().arm(None);
+        let mut keys = self.keyboard.borrow_mut();
+        if let Some(shell) = self.shell.borrow_mut().as_mut() {
+            take(&self.queue, shell, &mut keys, now_ms() as u64);
+        }
+        keys.dismiss();
+    }
+}
+
 /// Gives the shell what came, in order (the overlay's shortcut among it: what came after it while
 /// the text is hidden reaches nothing); whether anything changed what it shows.
-pub fn take(queue: &Queue, shell: &mut Shell) -> bool {
+pub fn take(queue: &Queue, shell: &mut Shell, keyboard: &mut Keyboard, now: u64) -> bool {
     let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
-    let changed = give(typed, shell, given);
+    let mut changed = false;
+    for item in typed {
+        given(&item);
+        changed |= crate::web_keys::deliver(keyboard, shell, item, now) != Effect::None;
+    }
     #[cfg(feature = "probe")]
     probe::line(shell.input().0);
     changed
 }
 
 /// A click or a tap on the overlay's circle (0.22.4): what came before it is given to the shell
-/// first, then the overlay is toggled ([`give_then_toggle`]), so nothing typed while the text was
+/// first, then the overlay is toggled, so nothing typed while the text was
 /// hidden reaches the shell that click shows, and nothing typed just before a click that hides
 /// it is lost. Whether anything changed what the shell shows.
-pub fn toggle(queue: &Queue, shell: &mut Shell) -> bool {
-    let typed: Vec<Typed> = queue.borrow_mut().drain(..).collect();
-    let changed = give_then_toggle(typed, shell, given);
-    #[cfg(feature = "probe")]
-    probe::line(shell.input().0);
-    changed
+pub fn toggle(owner: &Owner) -> bool {
+    owner.queue.borrow_mut().push(Typed::ToggleOverlay);
+    owner.shell.borrow_mut().as_mut().is_some_and(|shell| {
+        take(
+            &owner.queue,
+            shell,
+            &mut owner.keyboard.borrow_mut(),
+            now_ms() as u64,
+        )
+    })
 }
 
 /// What the shell is given, for a check's probe (`--features probe`; nothing otherwise).
@@ -81,7 +112,7 @@ fn given(_typed: &Typed) {
 /// for a frame whenever something came.
 pub fn attach(
     canvas: &HtmlCanvasElement,
-    queue: &Queue,
+    owner: &Owner,
     window: &Arc<Window>,
 ) -> Option<HtmlTextAreaElement> {
     let document = canvas.owner_document()?;
@@ -102,14 +133,84 @@ pub fn attach(
     let state = Rc::new(RefCell::new(Textarea::default()));
     for name in EVENTS {
         listen(&input, name, {
-            let (queue, window, area, state) =
-                (queue.clone(), window.clone(), input.clone(), state.clone());
+            let (owner, window, area, state, canvas) = (
+                owner.clone(),
+                window.clone(),
+                input.clone(),
+                state.clone(),
+                canvas.clone(),
+            );
             move |event: Event| {
                 #[cfg(feature = "probe")]
                 let before = area.value();
-                let reaction = read(name, &event, &area, &mut state.borrow_mut());
-                if let Some(reaction) = reaction {
-                    act(reaction, &event, &area, &queue, &window, &state);
+                let now = now_ms() as u64;
+                if owner.keyboard.borrow_mut().tick(now) {
+                    window.request_redraw();
+                }
+                let consumed = match name {
+                    "keydown" | "keyup" => event.dyn_ref::<KeyboardEvent>().is_some_and(|key| {
+                        let mut keyboard = owner.keyboard.borrow_mut();
+                        let mut bound = owner.shell.borrow_mut();
+                        let Some(shell) = bound.as_mut() else {
+                            return false;
+                        };
+                        take(&owner.queue, shell, &mut keyboard, now);
+                        let keydown = name == "keydown";
+                        let mut stroke = dom_stroke(key, keydown);
+                        if stroke.code == "AltRight" {
+                            owner.right_alt.set(keydown);
+                        }
+                        if keyboard.layout(now) != xiu_term::layout::Layout::System {
+                            stroke.altgr |= owner.right_alt.get();
+                        }
+                        let taken = crate::web_keys::physical(
+                            &mut keyboard,
+                            shell,
+                            &stroke,
+                            key.is_composing(),
+                            key.key_code(),
+                            now,
+                        );
+                        let text = stroke.text.filter(|_| keydown && taken);
+                        if let Some(n) = owner.followup.borrow_mut().arm(text) {
+                            let follow = owner.followup.clone();
+                            let end = Closure::once_into_js(move || follow.borrow_mut().end(n));
+                            if let Some(browser) = web_sys::window() {
+                                let _ = browser
+                                    .set_timeout_with_callback_and_timeout_and_arguments_0(
+                                        end.unchecked_ref(),
+                                        0,
+                                    );
+                            }
+                        }
+                        taken
+                    }),
+                    "blur" => false,
+                    "input" | "beforeinput" => {
+                        owner.keyboard.borrow_mut().exclusive(now)
+                            || event.dyn_ref::<InputEvent>().is_some_and(|input| {
+                                owner.followup.borrow_mut().consumes(
+                                    name,
+                                    &input.input_type(),
+                                    &input.data().unwrap_or_else(|| area.value()),
+                                )
+                            })
+                    }
+                    _ => owner.keyboard.borrow_mut().exclusive(now),
+                };
+                if consumed {
+                    event.prevent_default();
+                    area.set_value("");
+                    *state.borrow_mut() = Textarea::default();
+                    window.request_redraw();
+                } else if let Some(reaction) = read(name, &event, &area, &mut state.borrow_mut()) {
+                    act(reaction, &event, &area, &owner.queue, &window, &state);
+                }
+                // Clicking our canvas momentarily moves focus there on the way back to its
+                // textarea. Only a transfer out of Xiu releases the keyboard owner.
+                if name == "blur" && !focus_to_canvas(&event, &canvas) {
+                    owner.blur();
+                    window.request_redraw();
                 }
                 #[cfg(feature = "probe")]
                 probe::seen(name, &event, &before, &area.value());
@@ -123,8 +224,44 @@ pub fn attach(
             let _ = area.focus();
         }
     });
+    if let Some(browser) = web_sys::window() {
+        listen(&browser, "blur", {
+            let (owner, window) = (owner.clone(), window.clone());
+            move |_: Event| {
+                owner.blur();
+                window.request_redraw();
+            }
+        });
+    }
     let _ = input.focus();
     Some(input)
+}
+
+fn focus_to_canvas(event: &Event, canvas: &HtmlCanvasElement) -> bool {
+    wasm_bindgen_futures::js_sys::Reflect::get(event, &"relatedTarget".into())
+        .is_ok_and(|to| &to == canvas.as_ref() as &wasm_bindgen::JsValue)
+}
+
+fn dom_stroke(key: &KeyboardEvent, pressed: bool) -> Stroke {
+    let mut mods = ModifiersState::empty();
+    mods.set(ModifiersState::SHIFT, key.shift_key());
+    mods.set(ModifiersState::ALT, key.alt_key());
+    mods.set(ModifiersState::CONTROL, key.ctrl_key());
+    mods.set(ModifiersState::SUPER, key.meta_key());
+    let logical = key.key();
+    let text = (logical.chars().count() == 1).then(|| logical.clone());
+    Stroke {
+        code: key.code(),
+        scan: None,
+        logical,
+        text,
+        mods,
+        pressed,
+        repeat: key.repeat(),
+        altgr: key.get_modifier_state("AltGraph"),
+        caps: key.get_modifier_state("CapsLock"),
+        numlock: Some(key.get_modifier_state("NumLock")),
+    }
 }
 
 /// The page went in or out of full screen (`fullscreenchange`, or WebKit's prefixed
