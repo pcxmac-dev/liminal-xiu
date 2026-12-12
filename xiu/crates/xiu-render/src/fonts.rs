@@ -322,13 +322,7 @@ impl FontGlyphs {
         xiu_glyphs::face_hash(&signature)
     }
 
-    fn draw_shaped(
-        &mut self,
-        grapheme: &str,
-        w: i32,
-        h: i32,
-        mut out: Vec<u8>,
-    ) -> Option<Vec<u8>> {
+    fn draw_shaped(&mut self, grapheme: &str, w: i32, h: i32, mut out: Vec<u8>) -> Option<Vec<u8>> {
         self.shape(grapheme);
         // a grapheme any part of which no font here holds is handed on whole (the browser's
         // fallback on the web, Xiu's missing box natively), never drawn with a .notdef in it:
@@ -608,7 +602,7 @@ fn sfnt_directory_identity(data: &[u8], index: u32) -> Option<[u8; 32]> {
     let dir_end = dir_start.checked_add(num_tables.checked_mul(16)?)?;
     let header_and_dir = data.get(face_offset..dir_end)?;
     let mut head_bytes: &[u8] = &[];
-    for rec in header_and_dir[12..].chunks_exact(16) {
+    for rec in header_and_dir[12..].as_chunks::<16>().0 {
         if rec.starts_with(b"head") {
             let head_off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
             let head_len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
@@ -1805,18 +1799,14 @@ mod tests {
         let mut font = vec![0u8; total];
         font[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
         font[4..6].copy_from_slice(&3u16.to_be_bytes());
-        let write_rec = |buf: &mut [u8],
-                         slot: usize,
-                         tag: &[u8; 4],
-                         csum: u32,
-                         off: usize,
-                         len: usize| {
-            let at = 12 + slot * 16;
-            buf[at..at + 4].copy_from_slice(tag);
-            buf[at + 4..at + 8].copy_from_slice(&csum.to_be_bytes());
-            buf[at + 8..at + 12].copy_from_slice(&(off as u32).to_be_bytes());
-            buf[at + 12..at + 16].copy_from_slice(&(len as u32).to_be_bytes());
-        };
+        let write_rec =
+            |buf: &mut [u8], slot: usize, tag: &[u8; 4], csum: u32, off: usize, len: usize| {
+                let at = 12 + slot * 16;
+                buf[at..at + 4].copy_from_slice(tag);
+                buf[at + 4..at + 8].copy_from_slice(&csum.to_be_bytes());
+                buf[at + 8..at + 12].copy_from_slice(&(off as u32).to_be_bytes());
+                buf[at + 12..at + 16].copy_from_slice(&(len as u32).to_be_bytes());
+            };
         write_rec(&mut font, 0, b"cmap", 0x1111_2222, cmap_off, cmap_len);
         write_rec(&mut font, 1, b"glyf", 0x3333_4444, glyf_off, PAYLOAD);
         write_rec(&mut font, 2, b"head", 0x5555_6666, head_off, head_len);

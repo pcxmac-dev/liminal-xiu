@@ -678,12 +678,7 @@ impl Painter {
             .all(|(key, p)| glyph_cache.repin(device, key, *p) == Ok(true))
     }
 
-    fn submit_frame(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target: &wgpu::TextureView,
-    ) {
+    fn submit_frame(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("liminal-xiu frame"),
         });
@@ -813,8 +808,7 @@ impl Painter {
         self.drawn
             .get_or_init(|| {
                 let view = self.prepared.view().or(self.last_view.as_ref());
-                let (Some(view), Some((cell, margins, scale))) = (view, self.drawn_metrics)
-                else {
+                let (Some(view), Some((cell, margins, scale))) = (view, self.drawn_metrics) else {
                     return Vec::new();
                 };
                 lay_out(view, cell, margins, scale)
@@ -1494,7 +1488,12 @@ mod tests {
         assert_eq!(painter.prepared.view_compares(), 0);
 
         // Lazy laid_out() still matches lay_out() on the moved View.
-        let expected = lay_out(&shell.view(), painter.cell(), painter.margins(), painter.scale());
+        let expected = lay_out(
+            &shell.view(),
+            painter.cell(),
+            painter.margins(),
+            painter.scale(),
+        );
         assert_eq!(painter.laid_out().len(), expected.len());
 
         // Typing bumps generation and prepares once more, still with zero View clones.

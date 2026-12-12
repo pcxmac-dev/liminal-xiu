@@ -1903,7 +1903,10 @@ mod tests {
         assert_eq!(s.lines().count(), SCROLLBACK_LINES);
         let view = s.view();
         assert_eq!(s.rows.borrow().scrollback_lines_wrapped - before, 1);
-        assert_eq!(view.rows[view.rows.len() - 2].text, "newest line after 5000");
+        assert_eq!(
+            view.rows[view.rows.len() - 2].text,
+            "newest line after 5000"
+        );
 
         // Pushing a multi-row CJK/ASCII wrapping line also wraps only that 1 line and drops
         // the exact evicted row count from the front.
@@ -2045,7 +2048,10 @@ mod tests {
         let mut prev = g0;
         let mut assert_bumped = |s: &Shell, what: &str| {
             let now = s.view_generation();
-            assert!(now > prev, "{what}: expected generation > {prev}, got {now}");
+            assert!(
+                now > prev,
+                "{what}: expected generation > {prev}, got {now}"
+            );
             prev = now;
         };
 
