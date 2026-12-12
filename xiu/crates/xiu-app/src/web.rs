@@ -67,7 +67,9 @@ use xiu_core::title::{APP_TITLE, no_renderer_message};
 use xiu_render::{Renderer, StartError};
 
 use crate::input::{Wheel, ime, is_overlay_shortcut, pointer, shell_key, show_cursor};
-use crate::web_input::{self, Queue};
+use crate::keyboard::Route;
+use crate::web_input::{self, Owner};
+use crate::web_keyboard_settings::{SettingsEvent, WebKeyboardSettings};
 
 /// The id of the page's canvas (index.html).
 pub const CANVAS_ID: &str = "xiu";
@@ -106,13 +108,22 @@ pub fn start() {
 
 /// A renderer starting (the browser answers its adapter and device later), and what came of it.
 type Starting = Rc<RefCell<Option<Result<Renderer, StartError>>>>;
+struct Deadline {
+    at: u64,
+    timer: i32,
+    _callback: wasm_bindgen::closure::Closure<dyn FnMut()>,
+}
 
 struct WebXiu {
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     starting: Starting,
     renderer: Option<Renderer>,
-    shell: Option<Shell>,
+    owner: Owner,
+    settings: WebKeyboardSettings,
+    saved_revision: u64,
+    /// A single timer wakes a stationary page when a scan lease or layout trial expires.
+    deadline: Option<Deadline>,
     misses: Misses,
     wheel: Wheel,
     modifiers: ModifiersState,
@@ -125,8 +136,6 @@ struct WebXiu {
     started: f64,
     /// Whether the browser says the canvas cannot be seen.
     occluded: bool,
-    /// What Xiu's textarea brought since the last frame.
-    queue: Queue,
     /// Xiu's textarea, and where it was last put (CSS pixels: left, top, height).
     input: Option<HtmlTextAreaElement>,
     placed: Option<(i64, i64, i64)>,
@@ -144,7 +153,10 @@ impl WebXiu {
             window: None,
             starting: Rc::new(RefCell::new(None)),
             renderer: None,
-            shell: None,
+            owner: Owner::default(),
+            settings: WebKeyboardSettings::default(),
+            saved_revision: 0,
+            deadline: None,
             misses: Misses::new(),
             wheel: Wheel::default(),
             modifiers: ModifiersState::empty(),
@@ -153,7 +165,6 @@ impl WebXiu {
             animation,
             started: now_ms(),
             occluded: false,
-            queue: Rc::new(RefCell::new(Vec::new())),
             input: None,
             placed: None,
             pointer: Pointer::new(Layout::new(Host::Browser), DoubleClick::default()),
@@ -181,7 +192,8 @@ impl WebXiu {
         };
         // typed text, pastes and compositions go to Xiu's textarea from the start: read-only
         // while the shell's text is hidden, as it is at start
-        self.input = web_input::attach(&canvas, &self.queue, &window);
+        self.input = web_input::attach(&canvas, &self.owner, &window);
+        self.settings.open(&window);
         if let Some(input) = &self.input {
             input.set_read_only(!overlay::SHOWN_AT_START);
         }
@@ -243,7 +255,7 @@ impl WebXiu {
                 // the schemes compiled in (crate::schemes): the first drawn until `scheme set`
                 let schemes = crate::schemes::compiled();
                 shell.set_schemes(&schemes.registry.names(), schemes.registry.default_name());
-                self.shell = Some(shell);
+                *self.owner.shell.borrow_mut() = Some(shell);
                 // the page's scale may have changed while the renderer was starting (a
                 // ScaleFactorChanged then found no renderer): the text at the scale it is now
                 let mut renderer = renderer;
@@ -265,14 +277,69 @@ impl WebXiu {
         if let Some(input) = self.input.take() {
             input.remove();
         }
-        self.queue.borrow_mut().clear();
+        self.owner.queue.borrow_mut().clear();
         show_failure(text);
+    }
+
+    fn preferences(&mut self) {
+        let Some(window) = &self.window else { return };
+        let mut keyboard = self.owner.keyboard.borrow_mut();
+        if self.saved_revision != keyboard.revision() {
+            self.saved_revision = keyboard.revision();
+            self.settings.save(keyboard.saved(), window);
+        }
+        while let Some(event) = self.settings.take_event() {
+            match event {
+                SettingsEvent::Loaded(layout) => keyboard.restore(layout),
+                SettingsEvent::Notice(text) => keyboard.notice(text),
+            }
+        }
+    }
+
+    fn arm_timer(&mut self) {
+        let due = self.owner.keyboard.borrow().deadline();
+        if due == self.deadline.as_ref().map(|d| d.at) {
+            return;
+        }
+        let Some(page) = web_sys::window() else {
+            return;
+        };
+        if let Some(previous) = self.deadline.take() {
+            page.clear_timeout_with_handle(previous.timer);
+        }
+        if let (Some(due), Some(window)) = (due, self.window.clone()) {
+            let keyboard = self.owner.keyboard.clone();
+            let timer = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+                keyboard.borrow_mut().tick(now_ms() as u64);
+                window.request_redraw();
+            });
+            let delay = due.saturating_sub(now_ms() as u64) + 1;
+            if let Ok(handle) = page.set_timeout_with_callback_and_timeout_and_arguments_0(
+                timer.as_ref().unchecked_ref(),
+                delay.min(i32::MAX as u64) as i32,
+            ) {
+                self.deadline = Some(Deadline {
+                    at: due,
+                    timer: handle,
+                    _callback: timer,
+                });
+            }
+        }
     }
 
     fn draw(&mut self) {
         self.take_renderer();
+        let now = now_ms() as u64;
+        if let Some(shell) = self.owner.shell.borrow_mut().as_mut() {
+            let mut keys = self.owner.keyboard.borrow_mut();
+            keys.tick(now);
+            web_input::take(&self.owner.queue, shell, &mut keys, now);
+        }
+        self.preferences();
+        self.arm_timer();
+        let mut bound = self.owner.shell.borrow_mut();
         let (Some(window), Some(renderer), Some(shell)) =
-            (&self.window, &mut self.renderer, &mut self.shell)
+            (&self.window, &mut self.renderer, bound.as_mut())
         else {
             return;
         };
@@ -295,10 +362,10 @@ impl WebXiu {
         show_cursor(window, moved);
         let (cols, rows) = renderer.grid();
         shell.resize(cols, rows);
-        web_input::take(&self.queue, shell);
         let overlay = shell.overlay();
-        follow(self.input.as_ref(), &mut self.writable, overlay, false);
-        let view = shell.view();
+        let writable = overlay && !self.owner.keyboard.borrow_mut().exclusive(now);
+        follow(self.input.as_ref(), &mut self.writable, writable, false);
+        let view = self.owner.keyboard.borrow_mut().view(shell, now);
         #[cfg(feature = "probe")]
         web_input::probe_drawn(overlay, view.rows.len(), view.cursor.is_some());
         // the textarea beside the cursor, for an input method's candidates
@@ -347,9 +414,13 @@ impl WebXiu {
     /// before it is given to the shell first (`browser::give_then_toggle`: the pointer's events
     /// come at once, the textarea's wait for the next frame), and the textarea follows at once.
     fn toggle_overlay(&mut self) {
-        let Some(shell) = &mut self.shell else { return };
-        let changed = web_input::toggle(&self.queue, shell);
-        let shown = shell.overlay();
+        let changed = web_input::toggle(&self.owner);
+        let shown = self
+            .owner
+            .shell
+            .borrow()
+            .as_ref()
+            .is_some_and(Shell::overlay);
         log::info!("the overlay is {}", if shown { "shown" } else { "hidden" });
         follow(self.input.as_ref(), &mut self.writable, shown, true);
         self.after(if changed {
@@ -373,6 +444,15 @@ impl WebXiu {
         }
         match outcome.action {
             None => {}
+            Some(Action::Menu) => {
+                if let Some(shell) = self.owner.shell.borrow_mut().as_mut() {
+                    let mut keys = self.owner.keyboard.borrow_mut();
+                    web_input::take(&self.owner.queue, shell, &mut keys, now_ms() as u64);
+                    shell.set_preedit("");
+                    keys.menu();
+                }
+                self.after(Effect::Redraw);
+            }
             Some(Action::ToggleOverlay) => self.toggle_overlay(),
             Some(Action::MaximiseRestore) => {
                 let full = full_screen();
@@ -403,6 +483,18 @@ impl WebXiu {
             self.misses.rearm();
             window.request_redraw();
         }
+    }
+
+    fn page_pointer(&mut self, event: &WindowEvent) -> bool {
+        let Some(renderer) = &self.renderer else {
+            return false;
+        };
+        let mut keyboard = self.owner.keyboard.borrow_mut();
+        if !keyboard.page.active() {
+            return false;
+        }
+        keyboard.pointer(now_ms() as u64, event, renderer.cell(), renderer.margins());
+        true
     }
 }
 
@@ -441,6 +533,9 @@ impl ApplicationHandler for WebXiu {
             | WindowEvent::CursorLeft { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::Touch(_) => {
+                if self.page_pointer(&event) {
+                    self.after(Effect::Redraw);
+                }
                 let now = now_ms() - self.started;
                 let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
                     return;
@@ -448,37 +543,75 @@ impl ApplicationHandler for WebXiu {
                 self.act(outcome);
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
+                // A focused textarea has its own DOM listeners; only its canvas fallback
+                // uses winit keys, so the same physical event cannot be routed twice.
+                if self.input.is_some() {
                     return;
                 }
-                if is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers) {
+                if event.state == ElementState::Pressed
+                    && !self.owner.keyboard.borrow_mut().exclusive(now_ms() as u64)
+                    && is_overlay_shortcut(event.physical_key, &event.logical_key, self.modifiers)
+                {
                     if !event.repeat {
                         self.toggle_overlay();
                     }
                     return;
                 }
-                let key = shell_key(&event.logical_key, event.text.as_deref(), self.modifiers);
-                if let (Some(key), Some(shell)) = (key, &mut self.shell) {
-                    let effect = shell.key(key);
-                    self.after(effect);
-                }
+                let now = now_ms() as u64;
+                let effect = self
+                    .owner
+                    .shell
+                    .borrow_mut()
+                    .as_mut()
+                    .map_or(Effect::None, |shell| {
+                        let mut keyboard = self.owner.keyboard.borrow_mut();
+                        let stroke = keyboard.winit_stroke(&event, self.modifiers, now);
+                        match keyboard.route(shell, &stroke, now) {
+                            Route::Taken(effect) => effect,
+                            Route::Host if stroke.pressed => {
+                                shell_key(&event.logical_key, event.text.as_deref(), self.modifiers)
+                                    .map_or(Effect::None, |key| keyboard.editor(shell, key, now))
+                            }
+                            _ => Effect::None,
+                        }
+                    });
+                self.after(effect);
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::Ime(event) => {
-                if let Some(shell) = &mut self.shell {
-                    let effect = ime(shell, &event);
-                    self.after(effect);
+                if self.input.is_some()
+                    || self.owner.keyboard.borrow_mut().exclusive(now_ms() as u64)
+                {
+                    return;
                 }
+                let effect = self
+                    .owner
+                    .shell
+                    .borrow_mut()
+                    .as_mut()
+                    .map_or(Effect::None, |s| ime(s, &event));
+                self.after(effect);
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.page_pointer(&event) {
+                    self.after(Effect::Redraw);
+                    return;
+                }
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
                 let rows = self.wheel.rows(delta, row);
-                if let Some(shell) = &mut self.shell {
-                    let effect = shell.scroll_by(rows);
-                    self.after(effect);
-                }
+                let effect = self
+                    .owner
+                    .shell
+                    .borrow_mut()
+                    .as_mut()
+                    .map_or(Effect::None, |s| s.scroll_by(rows));
+                self.after(effect);
             }
             WindowEvent::Focused(true) => self.after(Effect::Redraw),
+            WindowEvent::Focused(false) if self.input.is_none() => {
+                self.owner.keyboard.borrow_mut().dismiss();
+                self.after(Effect::Redraw);
+            }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 if !occluded {
@@ -588,7 +721,7 @@ fn page_canvas() -> Option<HtmlCanvasElement> {
 }
 
 /// The page's clock, in milliseconds (0 when the page gives none).
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     web_sys::window()
         .and_then(|w| w.performance())
         .map_or(0.0, |p| p.now())

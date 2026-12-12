@@ -18,6 +18,7 @@ probe = []
 
 [dependencies]
 xiu-core.workspace = true
+xiu-term = { path = "../xiu-term" }
 xiu-render.workspace = true
 # the schemes this Xiu draws behind its text (src/schemes.rs, 0.22.5): plugin-xiu-demos's, in xiu-scheme's registry
 xiu-scheme.workspace = true
@@ -57,6 +58,7 @@ windows-sys = { version = "0.61", features = [
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "ClipboardEvent",
     "CompositionEvent",
@@ -66,6 +68,7 @@ web-sys = { workspace = true, features = [
     "Element",
     "Event",
     "EventTarget",
+    "Headers",
     "HtmlCanvasElement",
     "HtmlElement",
     "HtmlTextAreaElement",
@@ -74,6 +77,11 @@ web-sys = { workspace = true, features = [
     "Location",
     "Node",
     "Performance",
+    "RequestCredentials",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
     "UiEvent",
     "Window",
     "console",

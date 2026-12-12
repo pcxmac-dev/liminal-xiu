@@ -409,7 +409,36 @@ pub fn triangles(
     out
 }
 
-/// The four symbols' triangles, left to right, as the painter draws them over the scheme: each in
+/// Draw the fixed Menu wordmark in the chrome pass, centred inside its pointer target.
+/// The page and its layout labels use the regular grid font.
+fn menu_label(scale: f64, size: (u32, u32)) -> Vec<f32> {
+    const MARK: [&str; 5] = [
+        "#   # ### #  # #  #",
+        "## ## #   ## # #  #",
+        "# # # ### # ## #  #",
+        "#   # #   #  # #  #",
+        "#   # ### #  #  ## ",
+    ];
+    let (left, top, right, bottom) = controls::menu_target(scale);
+    let pixel = (right - left) / 25.0;
+    let x = (left + right - MARK[0].len() as f64 * pixel) / 2.0;
+    let y = (top + bottom - MARK.len() as f64 * pixel) / 2.0;
+    let mut vertices = Vec::new();
+    for (row, bits) in MARK.iter().enumerate() {
+        for (col, _) in bits.match_indices('#') {
+            let x0 = x + col as f64 * pixel;
+            let y0 = y + row as f64 * pixel;
+            for (dx, dy) in [(0., 0.), (1., 0.), (0., 1.), (0., 1.), (1., 0.), (1., 1.)] {
+                let x = (2.0 * (x0 + dx * pixel) / f64::from(size.0.max(1)) - 1.0) as f32;
+                let y = (1.0 - 2.0 * (y0 + dy * pixel) / f64::from(size.1.max(1))) as f32;
+                vertices.extend_from_slice(&[x, y, 1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+    }
+    vertices
+}
+
+/// The four symbols and Menu, left to right, as the painter draws them over the scheme: each in
 /// its own box at `scale`, drawn as `chrome` says ([`Chrome::look`]: the circle red while the
 /// shell's text is shown and grey while not; the triangle, the square and the X coloured while
 /// each can act, brighter under the mouse, hollow and dim while it cannot), the square a restore
@@ -427,6 +456,7 @@ pub fn symbols(chrome: Chrome, scale: f64, size: (u32, u32), srgb: bool) -> Vec<
             srgb,
         ));
     }
+    shapes.extend(menu_label(scale, size));
     shapes
 }
 
@@ -855,7 +885,9 @@ mod tests {
                             triangles(c, sym, chrome.look(sym), chrome.restore, s, size, false)
                         })
                         .collect();
-                    assert_eq!(symbols(chrome, s, size, false), alone);
+                    let mut expected = alone;
+                    expected.extend(menu_label(s, size));
+                    assert_eq!(symbols(chrome, s, size, false), expected);
                 }
             }
         }

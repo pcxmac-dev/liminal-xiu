@@ -10,7 +10,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod input;
+mod keyboard;
+mod keyboard_page;
 mod schemes;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod web_keyboard_settings;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod web_keys;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod account;

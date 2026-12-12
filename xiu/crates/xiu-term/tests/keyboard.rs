@@ -1,0 +1,342 @@
+//! Exercise the commands through the real OSC reader, without a window or PTY.
+
+use std::num::NonZeroU16;
+use xiu_term::key_event::RawKey;
+use xiu_term::{
+    Config, Term, input,
+    keyboard::{Activity, SCAN_MS, ScanEvent, TEST_MS},
+    layout::Layout,
+};
+
+#[test]
+fn the_pty_and_scanner_use_identical_layout_and_terminal_mode_bytes() {
+    fn raw<'a>(code: &'a str, logical: &'a str) -> RawKey<'a> {
+        RawKey {
+            code,
+            logical,
+            pressed: true,
+            ..Default::default()
+        }
+    }
+    let mut t = owner();
+    let up = raw("ArrowUp", "ArrowUp");
+    let key_y = raw("KeyY", "y");
+    let ctrl_y = RawKey {
+        mods: input::Mods {
+            ctrl: true,
+            ..Default::default()
+        },
+        ..key_y
+    };
+    let altgr_q = RawKey {
+        mods: input::Mods {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        },
+        altgr: true,
+        ..raw("KeyQ", "q")
+    };
+    let space = raw("Space", "Space");
+    let cyrillic = RawKey {
+        mods: input::Mods {
+            ctrl: true,
+            ..Default::default()
+        },
+        ..raw("KeyA", "ф")
+    };
+    for (layout, modes, key, expected) in [
+        ("system", b"".as_slice(), up, b"\x1b[A".as_slice()),
+        ("system", b"\x1b[?1h", up, b"\x1bOA"),
+        ("system", b"", cyrillic, b"\x01"),
+        ("system", b"", space, b" "),
+        (
+            "system",
+            b"",
+            RawKey {
+                mods: input::Mods {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                text: Some("\0"),
+                ..space
+            },
+            b"\0",
+        ),
+        ("system", b"\x1b[?1l", raw("Numpad5", "Clear"), b"\x1b[E"),
+        (
+            "system",
+            b"",
+            RawKey {
+                text: Some("日本"),
+                ..raw("Unidentified", "")
+            },
+            "日本".as_bytes(),
+        ),
+        (
+            "system",
+            b"\x1b=",
+            RawKey {
+                numlock: Some(false),
+                ..raw("NumpadAdd", "+")
+            },
+            b"\x1bOk",
+        ),
+        ("german", b"", key_y, b"z"),
+        ("german", b"", ctrl_y, b"\x1a"),
+        ("german", b"", altgr_q, b"@"),
+    ] {
+        t.keyboard_command(0, &format!("keymap set {layout}"));
+        t.advance(modes);
+        let ordinary = t.pty_key(1, &key);
+        assert_eq!(ordinary, expected, "{layout} {key:?}");
+        t.keyboard_command(2, "keyscan");
+        assert!(t.pty_key(3, &key).is_empty());
+        let reply = String::from_utf8(t.take_replies()).unwrap();
+        let hex: String = ordinary.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(reply.split_whitespace().nth(2), Some(hex.as_str()));
+        assert!(
+            t.pty_key(
+                4,
+                &RawKey {
+                    pressed: false,
+                    ..key
+                }
+            )
+            .is_empty()
+        );
+        assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 event - "));
+        t.keyboard_release();
+    }
+    t.keyboard_owner(false);
+    assert!(t.pty_key(5, &up).is_empty());
+}
+
+#[test]
+fn a_pending_dead_key_does_not_cross_a_layout_or_input_owner_change() {
+    let mut t = owner();
+    t.keyboard_command(0, "keymap set us-international");
+    let accent = RawKey {
+        code: "Quote",
+        logical: "'",
+        pressed: true,
+        ..Default::default()
+    };
+    let e = RawKey {
+        code: "KeyE",
+        logical: "e",
+        pressed: true,
+        ..Default::default()
+    };
+    assert!(t.pty_key(1, &accent).is_empty());
+    let release = t.resolve_key(
+        2,
+        &RawKey {
+            pressed: false,
+            ..accent
+        },
+    );
+    assert!(release.scan.result.starts_with("dead "));
+    assert_eq!(t.pty_key(3, &e), "é".as_bytes());
+    t.pty_key(4, &accent);
+    let back = RawKey {
+        code: "Backspace",
+        logical: "Backspace",
+        pressed: true,
+        ..Default::default()
+    };
+    assert!(t.pty_key(5, &back).is_empty()); // cancel accent without deleting text
+    assert_eq!(t.pty_key(6, &e), b"e");
+    t.pty_key(7, &accent);
+    t.keyboard_owner(false);
+    t.keyboard_owner(true);
+    assert_eq!(t.pty_key(8, &e), b"e");
+    t.pty_key(9, &accent);
+    t.keyboard_command(10, "keymap set us");
+    assert_eq!(t.pty_key(11, &e), b"e");
+}
+
+#[test]
+fn restoring_a_saved_preference_during_a_trial_or_scan_keeps_the_lease() {
+    let mut t = owner();
+    t.keyboard_command(0, "keymap test german");
+    t.keyboard_restore(Layout::Colemak);
+    assert_eq!(t.keyboard_layout(1), Layout::German);
+    assert_eq!(t.keyboard_activity(1), Activity::Test);
+    let y = RawKey {
+        code: "KeyY",
+        logical: "y",
+        pressed: true,
+        ..Default::default()
+    };
+    assert!(t.pty_key(2, &y).is_empty());
+    assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 done 7a "));
+    assert_eq!(t.keyboard_layout(3), Layout::Colemak);
+    t.keyboard_command(4, "keyscan");
+    t.keyboard_restore(Layout::Dvorak);
+    assert_eq!(t.keyboard_activity(5), Activity::Scan);
+    assert_eq!(t.keyboard_layout(5), Layout::Dvorak);
+}
+
+fn owner() -> Term {
+    let mut t = Term::new(Config::default());
+    t.keyboard_owner(true);
+    t
+}
+
+fn key(code: &str, text: &str, bytes: &[u8]) -> ScanEvent {
+    ScanEvent {
+        physical: code.into(),
+        scancode: Some(30),
+        pressed: true,
+        result: text.into(),
+        bytes: bytes.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn keymap_commands_use_the_parser_and_leave_other_replies_in_order() {
+    let mut t = owner();
+    t.advance(b"\x1b[5n");
+    assert_eq!(t.keyboard_command(0, "keymap").as_deref(), Some("system"));
+    let list = t.keyboard_command(0, "keymap list").unwrap();
+    for layout in Layout::ALL {
+        assert!(list.split_whitespace().any(|name| name == layout.name()));
+        let command = format!("keymap set {}", layout.name());
+        assert_eq!(
+            t.keyboard_command(0, &command).as_deref(),
+            Some(layout.name())
+        );
+        assert_eq!(t.keyboard_saved_layout(), layout);
+    }
+    assert_eq!(t.take_replies(), b"\x1b[0n");
+    let saved = t.keyboard_saved_layout();
+    t.keyboard_command(0, "keymap set bogus\x07");
+    assert_eq!(t.keyboard_saved_layout(), saved);
+    assert_eq!(t.keyboard_command(0, "keymaps"), None);
+}
+
+#[test]
+fn preview_can_confirm_revert_expire_or_lose_the_owner() {
+    let mut t = owner();
+    let german = Layout::parse("german").unwrap();
+    let enter = key("Enter", "", b"\r");
+    t.keyboard_command(0, "keymap test german");
+    assert_eq!(t.keyboard_activity(1), Activity::Test);
+    assert_eq!(t.keyboard_layout(1), german);
+    assert_eq!(t.keyboard_saved_layout(), Layout::System);
+    t.keyboard_event(2, &key("KeyY", "z", b"z"));
+    assert_eq!(t.keyboard_layout(3), Layout::System);
+    t.keyboard_command(4, "keymap test german");
+    assert!(t.keyboard_tick(4 + TEST_MS).is_some());
+    assert_eq!(t.keyboard_layout(4 + TEST_MS), Layout::System);
+    t.keyboard_command(20_000, "keymap test german");
+    t.keyboard_event(20_001, &enter);
+    assert_eq!(t.keyboard_saved_layout(), german);
+    t.keyboard_command(20_002, "keymap test us");
+    t.keyboard_owner(false);
+    assert_eq!(t.keyboard_activity(20_003), Activity::Idle);
+    assert_eq!(t.keyboard_layout(20_003), german);
+}
+
+#[test]
+fn keyscan_formats_the_encoded_press_and_empty_release_and_restores_input() {
+    let mut t = owner();
+    t.advance(b"\x1b[?1h");
+    let up = input::KeyInput::plain(input::Key::Named(input::Named::Up));
+    let bytes = input::encode_key(&up, &t.input_modes()).unwrap();
+    let mut event = key("ArrowUp", "", &bytes);
+    event.binding = Some("viins: up-line-or-history".into());
+    assert!(
+        t.keyboard_command(5, "keyscan")
+            .unwrap()
+            .contains("Scanning")
+    );
+    let press = t.keyboard_event(6, &event).unwrap();
+    for detail in [
+        "press",
+        "ArrowUp",
+        "0x1e",
+        "mods=none",
+        "bytes=\"^[OA\"",
+        "hex=1b4f41",
+        "viins: up-line-or-history",
+    ] {
+        assert!(press.contains(detail), "{detail}: {press}");
+    }
+    event.pressed = false;
+    event.scancode = None;
+    event.bytes.clear();
+    let release = t.keyboard_event(7, &event).unwrap();
+    assert!(release.contains("release physical=ArrowUp scancode=unavailable"));
+    assert!(release.contains("bytes=\"\""));
+    let mut q = key("KeyQ", "q", b"q");
+    t.keyboard_event(8, &q);
+    q.repeat = true;
+    t.keyboard_event(9, &q);
+    assert_eq!(t.keyboard_activity(9), Activity::Scan);
+    q.repeat = false;
+    t.keyboard_event(10, &q);
+    assert_eq!(t.keyboard_event(11, &q), None);
+    t.keyboard_command(12, "keyscan");
+    t.keyboard_event(13, &key("KeyC", "c", &[3]));
+    assert_eq!(t.keyboard_activity(14), Activity::Idle);
+}
+
+#[test]
+fn shell_protocol_accepts_only_complete_versioned_requests_for_an_owner() {
+    let mut t = Term::new(Config::default());
+    let on = b"\x1b]20463;xiu-keyboard;1;scan\x1b\\";
+    t.advance(on);
+    assert!(t.take_replies().is_empty());
+    t.keyboard_owner(true);
+    for byte in &on[..on.len() - 2] {
+        t.advance_at(20, &[*byte]);
+    }
+    assert!(t.take_replies().is_empty());
+    t.advance_at(20, b"\x1b\\");
+    assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 scan - "));
+    let event = key("KeyA", "a", b"a");
+    assert!(t.keyboard_input(22, &event));
+    let reply = t.take_replies();
+    assert!(reply.starts_with(b"#xiu-keyboard-v1 event 61 "));
+    assert!(reply.ends_with(b"\r"));
+    t.advance_at(23, b"\x1b]20463;xiu-keyboard;1;off\x07");
+    assert!(!t.keyboard_input(24, &event));
+    assert!(t.take_replies().is_empty()); // off cannot enter the next prompt
+    t.advance(b"\x1b]20463;xiu-keyboard;9;scan\x07\x1b]20463;other;1;scan\x07");
+    assert_eq!(t.keyboard_activity(25), Activity::Idle);
+}
+
+#[test]
+fn missing_cleanup_after_a_crash_expires_before_the_next_key() {
+    let mut t = owner();
+    t.keyboard_command(10, "keyscan");
+    let a = key("KeyA", "a", b"a");
+    // Raw events cannot themselves renew the dead client's lease.
+    assert!(t.keyboard_input(9 + SCAN_MS, &a));
+    assert!(!t.keyboard_input(10 + SCAN_MS, &a));
+    t.keyboard_command(40_000, "keyscan");
+    t.advance_at(45_000, b"\x1b]20463;xiu-keyboard;1;keep\x07");
+    assert_eq!(t.keyboard_activity(74_999), Activity::Scan);
+    assert_eq!(t.keyboard_activity(75_000), Activity::Idle);
+    t.keyboard_command(75_001, "keyscan");
+    t.keyboard_event(76_000, &a);
+    assert_eq!(t.keyboard_deadline(), Some(76_000 + SCAN_MS));
+    t.keyboard_command(80_000, "keyscan");
+    drop(t);
+    let mut fresh = owner();
+    assert_eq!(fresh.keyboard_activity(0), Activity::Idle);
+    fresh.keyboard_command(0, "keyscan");
+    fresh.advance(b"\x1bc");
+    assert_eq!(fresh.keyboard_activity(1), Activity::Idle);
+}
+
+#[test]
+fn an_unaware_vt_consumes_the_osc_without_printing_it() {
+    let mut other =
+        vt100::Parser::new(NonZeroU16::new(3).unwrap(), NonZeroU16::new(20).unwrap(), 0);
+    other.process(b"a\x1b]20463;xiu-keyboard;1;scan\x1b\\b");
+    assert_eq!(other.screen().contents(), "ab");
+}

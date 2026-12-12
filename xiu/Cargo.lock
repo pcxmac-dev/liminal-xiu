@@ -3382,6 +3382,7 @@ version = "0.23.4"
 dependencies = [
  "arboard",
  "env_logger",
+ "js-sys",
  "lhtml-engine",
  "lhtml-image",
  "lhtml-resource",
@@ -3399,6 +3400,7 @@ dependencies = [
  "xiu-demos",
  "xiu-render",
  "xiu-scheme",
+ "xiu-term",
 ]
 
 [[package]]

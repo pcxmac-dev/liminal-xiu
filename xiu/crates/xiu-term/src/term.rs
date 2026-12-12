@@ -361,6 +361,7 @@ pub(crate) enum Dcs {
 
 /// The emulator's state; [`Term`] puts the parser in front of it.
 pub struct Core {
+    pub(crate) keyboard: crate::keyboard::Session,
     pub(crate) cfg: Config,
     pub(crate) widths: Widths,
     pub(crate) cols: usize,
@@ -449,6 +450,7 @@ impl Core {
         );
         let theme = cfg.theme.clone();
         Core {
+            keyboard: Default::default(),
             widths,
             cols,
             rows,

@@ -917,6 +917,7 @@ impl Core {
             }
             8 => self.osc_link(rest),
             52 => self.osc_clipboard(rest),
+            20463 => self.keyboard_request(rest),
             133 => {
                 self.prompt_mark = rest
                     .first()

@@ -888,6 +888,7 @@ impl Core {
 
     /// RIS: everything back to its start, both screens emptied (their rows' extras let go); the scrollback stays.
     pub(crate) fn full_reset(&mut self) {
+        self.keyboard.release();
         if self.alt_on {
             self.set_alt(false, true);
         }

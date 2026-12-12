@@ -160,6 +160,12 @@ pub fn symbol(sym: Symbol, scale: f64) -> Circle {
 /// Where the last symbol's target ends at scale 1 (89): the top strip moves the window right of it.
 pub const SYMBOLS_END_X_PX: f64 = CROSS_CENTRE_X_PX + overlay::TARGET_PX / 2.0;
 
+/// Bounds of the Menu label and its click/tap target, beside the four window controls.
+pub fn menu_target(scale: f64) -> (f64, f64, f64, f64) {
+    let s = scale_of(scale);
+    (94.0 * s, 4.0 * s, 138.0 * s, 29.0 * s)
+}
+
 /// The width of the border, inside the window's edges, that resizes it at scale 1 (natively,
 /// while the window is not maximised). The symbols and the text are all further in.
 pub const RESIZE_BORDER_PX: f64 = 4.0;
@@ -235,6 +241,8 @@ pub enum Zone {
     Content,
     /// A symbol's target (whether or not the symbol can act here).
     Symbol(Symbol),
+    /// The Menu button, available on both hosts.
+    Menu,
     /// The top strip, outside the symbols: it moves the window (natively).
     Drag,
     /// The border along the edges: it resizes the window (natively, while not maximised).
@@ -340,6 +348,10 @@ impl Layout {
         {
             return Zone::Symbol(sym);
         }
+        let (left, top, right, bottom) = menu_target(self.scale);
+        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+            return Zone::Menu;
+        }
         if self.host.moves() && y < DRAG_STRIP_PX * scale_of(self.scale) {
             return Zone::Drag;
         }
@@ -427,6 +439,8 @@ impl Chrome {
 /// What the window is to do after a pointer event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// Toggle the host menu.
+    Menu,
     /// Show or hide the shell's text (the circle).
     ToggleOverlay,
     /// Minimise the window (the triangle, natively).
@@ -513,12 +527,12 @@ pub struct Pointer {
     /// it left.
     at: Option<(f64, f64)>,
     /// A press of the main button began on this symbol.
-    armed: Option<Symbol>,
+    armed: Option<Action>,
     /// The main button is held: pressed over the surface (anywhere: a symbol, the strip, the
     /// border or the shell's text) and not yet released, nor given up by the mouse leaving.
     down: bool,
     /// The finger whose touch began on a symbol, that symbol, and when (milliseconds).
-    finger: Option<(u64, Symbol, f64)>,
+    finger: Option<(u64, Action, f64)>,
     /// The last press on the top strip: when (milliseconds) and where on the screen (the press
     /// plus [`Pointer::origin`] then).
     last_drag: Option<(f64, f64, f64)>,
@@ -559,6 +573,7 @@ impl Pointer {
     /// The cursor the pointer has now.
     pub fn cursor(&self) -> Cursor {
         match self.zone() {
+            Zone::Menu => Cursor::Hand,
             Zone::Symbol(sym) if self.layout.usable(sym) => Cursor::Hand,
             Zone::Resize(edge) => Cursor::Resize(edge),
             _ => Cursor::Default,
@@ -575,7 +590,7 @@ impl Pointer {
             Zone::Symbol(sym)
                 if sym != Symbol::Circle
                     && self.layout.usable(sym)
-                    && (!self.down || self.armed == Some(sym)) =>
+                    && (!self.down || self.armed == Some(sym.action())) =>
             {
                 Some(sym)
             }
@@ -644,10 +659,11 @@ impl Pointer {
         Outcome::default()
     }
 
-    /// The symbol under (`x`, `y`) if it acts here.
-    fn usable_at(&self, x: f64, y: f64) -> Option<Symbol> {
-        match self.layout.zone(x, y) {
-            Zone::Symbol(sym) if self.layout.usable(sym) => Some(sym),
+    /// The action a click or tap ending in this zone can invoke.
+    fn button_action(&self, zone: Zone) -> Option<Action> {
+        match zone {
+            Zone::Menu => Some(Action::Menu),
+            Zone::Symbol(sym) if self.layout.usable(sym) => Some(sym.action()),
             _ => None,
         }
     }
@@ -712,7 +728,7 @@ impl Pointer {
             Zone::Symbol(sym) if sym != Symbol::Circle && self.completes_double(x, y, now) => {
                 action = Some(Action::MaximiseRestore);
             }
-            Zone::Symbol(sym) if self.layout.usable(sym) => self.armed = Some(sym),
+            zone @ (Zone::Menu | Zone::Symbol(_)) => self.armed = self.button_action(zone),
             Zone::Drag => {
                 if self.completes_double(x, y, now) {
                     action = Some(Action::MaximiseRestore);
@@ -722,7 +738,7 @@ impl Pointer {
                 }
             }
             Zone::Resize(edge) => action = Some(Action::Resize(edge)),
-            Zone::Symbol(_) | Zone::Content => {}
+            Zone::Content => {}
         }
         // a double click is two presses on the strip in a row: any other press starts again
         self.last_drag = strip_press;
@@ -735,10 +751,8 @@ impl Pointer {
         let before = self.state();
         self.down = false;
         let began = self.armed.take();
-        let ends = self.zone();
-        let action = began
-            .filter(|sym| ends == Zone::Symbol(*sym))
-            .map(Symbol::action);
+        let ends = self.button_action(self.zone());
+        let action = began.filter(|button| Some(*button) == ends);
         self.outcome(before, action)
     }
 
@@ -748,7 +762,7 @@ impl Pointer {
     pub fn touch_started(&mut self, finger: u64, x: f64, y: f64, now: f64) -> Outcome {
         let before = self.state();
         if self.finger.is_none()
-            && let Some(sym) = self.usable_at(x, y)
+            && let Some(sym) = self.button_action(self.layout.zone(x, y))
         {
             self.finger = Some((finger, sym, now));
         }
@@ -768,8 +782,9 @@ impl Pointer {
             return self.outcome(before, None);
         }
         self.finger = None;
-        let tap = sym == Symbol::Circle || (0.0..HOLD_MS).contains(&(now - began));
-        let action = (tap && self.layout.zone(x, y) == Zone::Symbol(sym)).then(|| sym.action());
+        let tap = sym == Action::ToggleOverlay || (0.0..HOLD_MS).contains(&(now - began));
+        let action =
+            (tap && self.button_action(self.layout.zone(x, y)) == Some(sym)).then_some(sym);
         self.outcome(before, action)
     }
 
@@ -1439,6 +1454,24 @@ mod tests {
     }
 
     #[test]
+    fn menu_takes_a_click_or_tap_beside_the_controls_on_both_hosts() {
+        for s in SCALES {
+            for host in HOSTS {
+                let mut p = pointer(host, s);
+                let (left, top, right, bottom) = menu_target(s);
+                let at = ((left + right) / 2.0, (top + bottom) / 2.0);
+                assert!(left > symbol(Symbol::Cross, s).target().2);
+                assert_eq!(click(&mut p, at, 0.0), Some(Action::Menu));
+                assert_eq!(p.cursor(), Cursor::Hand);
+                assert_eq!(tap(&mut p, 12, at), Some(Action::Menu));
+                p.pressed(1000.0);
+                p.moved(right + 1.0, at.1);
+                assert_eq!(p.released().action, None);
+            }
+        }
+    }
+
+    #[test]
     fn the_top_strip_starts_right_of_the_last_target() {
         for s in [1.0, 1.25, 1.5, 2.0] {
             let l = layout(Host::Native, s, false);
@@ -1454,7 +1487,7 @@ mod tests {
                     "{s} {y}"
                 );
                 assert_eq!(l.zone(end, y), Zone::Drag, "{s} {y}");
-                assert_eq!(l.zone(end + 20.0 * s, y), Zone::Drag, "{s} {y}");
+                assert_eq!(l.zone(end + 20.0 * s, y), Zone::Menu, "{s} {y}");
             }
             // every point left of the end, on the targets' rows, is a symbol's: none is the strip
             let mut x = 4.0 * s;
