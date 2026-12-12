@@ -263,9 +263,20 @@ pub enum Event {
     /// The title changed (cleaned, design §5.10).
     Title(String),
     Bell,
-    /// A program wrote the clipboard (OSC 52): the window applies §8.3's rules (focus, a write a second, the notice).
+    /// Untrusted requests. Only the viewer policy can deliver these.
+    Viewer(ViewerAction),
+}
+
+/// A request carries data only. No terminal escape opens a link by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerAction {
+    /// A viewer selected an OSC 8 hyperlink.
+    Open(String),
+    /// Only a desktop viewer may issue this after judging a local file URI.
+    Reveal(String),
+    /// OSC 52 write, after decoding and cleaning.
     Clipboard(String),
-    /// The working folder a program reported (OSC 7), as written.
+    /// OSC 7 report. This is never evidence of a usable cwd.
     Folder(String),
 }
 
@@ -274,7 +285,13 @@ impl Event {
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Event>()
             + match self {
-                Event::Title(s) | Event::Clipboard(s) | Event::Folder(s) => s.len(),
+                Event::Title(s)
+                | Event::Viewer(
+                    ViewerAction::Clipboard(s)
+                    | ViewerAction::Folder(s)
+                    | ViewerAction::Open(s)
+                    | ViewerAction::Reveal(s),
+                ) => s.len(),
                 Event::Bell => 0,
             }
     }
@@ -568,7 +585,10 @@ impl Core {
         let same = |w: &Event| {
             matches!(
                 (w, &e),
-                (Event::Clipboard(_), Event::Clipboard(_)) | (Event::Title(_), Event::Title(_))
+                (
+                    Event::Viewer(ViewerAction::Clipboard(_)),
+                    Event::Viewer(ViewerAction::Clipboard(_))
+                ) | (Event::Title(_), Event::Title(_))
             )
         };
         if let Some(i) = self.events.iter().position(same) {
@@ -709,6 +729,7 @@ impl Term {
         &self.core.title
     }
 
+    /// Raw OSC 7 metadata for display only. Apply viewer policy before use.
     pub fn folder(&self) -> Option<&str> {
         self.core.folder.as_deref()
     }
@@ -731,6 +752,19 @@ impl Term {
     /// The bytes to write to the pty, in order.
     pub fn take_replies(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.core.replies)
+    }
+
+    /// Called for an explicit viewer gesture on the visible grid. Queue the
+    /// address on the same bounded channel as clipboard and cwd requests.
+    pub fn request_open_link(&mut self, row: usize, col: usize) {
+        if row >= self.rows() || col >= self.cols() {
+            return;
+        }
+        let id = self.cell_extra(&self.row_cells(row)[col]).link;
+        if let Some(link) = self.core.links.get(id) {
+            self.core
+                .event(Event::Viewer(ViewerAction::Open(link.uri.to_string())));
+        }
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {

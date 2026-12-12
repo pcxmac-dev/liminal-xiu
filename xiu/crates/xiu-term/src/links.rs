@@ -1,13 +1,13 @@
 //! What Xiu does with a link a program wrote (design §8.6, question 12 (a)): a program writes both a link's text and
 //! its target, so only `http` and `https` addresses open, a `file:` link reveals its folder and never runs the file,
-//! and every other scheme is refused. The window acts on the answer (0.23.6); this is the rule, without I/O.
+//! and every other scheme is refused. Viewer policy further restricts these choices in Hosted mode.
 
 /// A link's address at most this long.
 pub const URI_MAX: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkAction {
-    /// Open in the browser (natively `ShellExecuteExW` with the parsed address, or `xdg-open` with it as one argument).
+    /// Browser candidate. The viewer alone decides whether to follow it.
     Open(String),
     /// Reveal this path's folder with the file selected; never open or run it.
     Reveal(String),

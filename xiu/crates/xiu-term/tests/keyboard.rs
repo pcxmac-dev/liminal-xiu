@@ -1,10 +1,10 @@
-//! Exercise the commands through the real OSC reader, without a window or PTY.
+//! Exercise the trusted editor and the untrusted OSC reader, without a window or PTY.
 
 use std::num::NonZeroU16;
 use xiu_term::key_event::RawKey;
 use xiu_term::{
     Config, Term, input,
-    keyboard::{Activity, SCAN_MS, ScanEvent, TEST_MS},
+    keyboard::{APPROVAL_MS, Activity, Request, SCAN_MS, ScanEvent, TEST_MS},
     layout::Layout,
 };
 
@@ -196,7 +196,7 @@ fn key(code: &str, text: &str, bytes: &[u8]) -> ScanEvent {
 }
 
 #[test]
-fn keymap_commands_use_the_parser_and_leave_other_replies_in_order() {
+fn keymap_commands_leave_other_replies_in_order() {
     let mut t = owner();
     t.advance(b"\x1b[5n");
     assert_eq!(t.keyboard_command(0, "keymap").as_deref(), Some("system"));
@@ -296,6 +296,9 @@ fn shell_protocol_accepts_only_complete_versioned_requests_for_an_owner() {
     }
     assert!(t.take_replies().is_empty());
     t.advance_at(20, b"\x1b\\");
+    assert!(t.take_replies().is_empty());
+    let question = t.keyboard_pending(20).unwrap();
+    t.keyboard_answer(21, question, true);
     assert!(t.take_replies().starts_with(b"#xiu-keyboard-v1 scan - "));
     let event = key("KeyA", "a", b"a");
     assert!(t.keyboard_input(22, &event));
@@ -307,6 +310,95 @@ fn shell_protocol_accepts_only_complete_versioned_requests_for_an_owner() {
     assert!(t.take_replies().is_empty()); // off cannot enter the next prompt
     t.advance(b"\x1b]20463;xiu-keyboard;9;scan\x07\x1b]20463;other;1;scan\x07");
     assert_eq!(t.keyboard_activity(25), Activity::Idle);
+}
+
+#[test]
+fn osc_never_captures_or_saves_a_layout_without_host_approval() {
+    for (wire, request) in [
+        ("scan", Request::Scan),
+        ("test;german", Request::Test(Layout::German)),
+        ("set;german", Request::Set(Layout::German)),
+    ] {
+        let mut t = owner();
+        t.keyboard_foreground(1);
+        t.advance_at(
+            1,
+            format!("\x1b]20463;xiu-keyboard;1;{wire}\x07").as_bytes(),
+        );
+        let question = t.keyboard_pending(2).unwrap();
+        assert_eq!(question.request, request);
+        assert!(t.take_replies().is_empty());
+        t.advance_at(3, b"\x1b]20463;xiu-keyboard;1;confirm\x07\x1b]20463;xiu-keyboard;1;keep\x07\x1b]20463;xiu-keyboard;1;renew\x07");
+        assert_eq!(t.keyboard_activity(3), Activity::Idle);
+        assert_eq!(t.keyboard_layout(3), Layout::System);
+        assert_eq!(t.keyboard_saved_layout(), Layout::System);
+        assert!(!t.keyboard_input(4, &key("KeyA", "a", b"a")));
+        assert_eq!(t.keyboard_pending(4), Some(question));
+        t.keyboard_answer(5, question, false);
+        t.keyboard_answer(6, question, true);
+        assert_eq!(t.keyboard_activity(6), Activity::Idle);
+        assert_eq!(t.keyboard_layout(6), Layout::System);
+        assert_eq!(t.keyboard_pending(6), None);
+    }
+}
+
+#[test]
+fn output_cannot_confirm_even_an_approved_layout_test() {
+    let mut t = owner();
+    t.advance_at(1, b"\x1b]20463;xiu-keyboard;1;test;german\x07");
+    let test = t.keyboard_pending(2).unwrap();
+    t.keyboard_answer(3, test, true);
+    assert_eq!(t.keyboard_layout(4), Layout::German);
+    t.advance_at(5, b"\x1b]20463;xiu-keyboard;1;confirm\x07");
+    assert_eq!(t.keyboard_saved_layout(), Layout::System);
+    assert_eq!(t.keyboard_activity(6), Activity::Idle);
+    let confirm = t.keyboard_pending(6).unwrap();
+    assert_eq!(confirm.request, Request::Confirm(Layout::German));
+    t.keyboard_answer(7, confirm, true);
+    assert_eq!(t.keyboard_saved_layout(), Layout::German);
+}
+
+#[test]
+fn approval_is_single_use_and_bound_to_the_live_request() {
+    let mut t = owner();
+    let scan = b"\x1b]20463;xiu-keyboard;1;scan\x07";
+    t.advance_at(1, scan);
+    let stale = t.keyboard_pending(1).unwrap();
+    let mut other = owner();
+    other.advance_at(1, scan);
+    other.keyboard_answer(2, stale, true);
+    assert_eq!(other.keyboard_activity(2), Activity::Idle);
+    t.advance_at(2, scan);
+    t.keyboard_answer(3, stale, true);
+    assert_eq!(t.keyboard_activity(3), Activity::Idle);
+    let current = t.keyboard_pending(3).unwrap();
+    t.keyboard_answer(4, current, true);
+    assert_eq!(t.keyboard_deadline(), Some(4 + SCAN_MS));
+    t.keyboard_answer(5, current, true);
+    assert_eq!(t.keyboard_deadline(), Some(4 + SCAN_MS));
+    for cancel in ["owner", "job", "off", "reset", "focus", "timeout"] {
+        t.advance_at(6, scan);
+        let ticket = t.keyboard_pending(7).unwrap();
+        match cancel {
+            "owner" => {
+                t.keyboard_owner(false);
+                t.keyboard_owner(true);
+            }
+            "job" => t.keyboard_foreground(2),
+            "off" => t.advance_at(8, b"\x1b]20463;xiu-keyboard;1;off\x07"),
+            "reset" => t.advance_at(8, b"\x1bc"),
+            "focus" => t.keyboard_release(),
+            _ => {}
+        }
+        let now = if cancel == "timeout" {
+            6 + APPROVAL_MS
+        } else {
+            9
+        };
+        t.keyboard_answer(now, ticket, true);
+        assert_eq!(t.keyboard_activity(now), Activity::Idle, "{cancel}");
+        assert_eq!(t.keyboard_pending(now), None);
+    }
 }
 
 #[test]

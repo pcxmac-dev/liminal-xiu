@@ -61,6 +61,25 @@ pub fn oversize(bytes: usize) -> Menu {
     ))
 }
 
+/// A separate identity keeps the paste shortcut and preview handling out of
+/// a keyboard consent request. Escape and the initial Enter both decline.
+pub fn keyboard(words: &str) -> Menu {
+    Menu::new(
+        Identity::Reserved(Reserved::Keyboard),
+        vec![visible(words)],
+        vec![
+            choice(
+                "xiu.q.keyboard.allow",
+                "Allow",
+                Action::AllowKeyboard,
+                Some(Capability::SendInput),
+            ),
+            choice("xiu.q.keyboard.cancel", "Cancel", Action::Cancel, None),
+        ],
+        1,
+    )
+}
+
 pub fn close(words: impl Into<String>, choices: &[Action], default: Action) -> Menu {
     let items: Vec<_> = choices
         .iter()

@@ -139,6 +139,18 @@ pub(super) struct WidgetPointer {
 }
 
 impl WidgetPointer {
+    /// Keyboard and pointer approvals both require an actual presented frame
+    /// for this generation, with the whole operation and both choices visible.
+    pub(super) fn shows_keyboard(&self, surfaces: &Surfaces) -> bool {
+        let (Some(menu), Some(layout)) = (surfaces.widget(), &self.layout) else {
+            return false;
+        };
+        menu.identity == Identity::Reserved(Reserved::Keyboard)
+            && self.drawn == surfaces.widget_ticket()
+            && layout.title_text.concat() == menu.title_lines.concat()
+            && layout.rows.len() == menu.items.len()
+    }
+
     pub(super) fn presented(&mut self, surfaces: &Surfaces, layout: Option<menu::Layout>) {
         self.layout = layout;
         self.drawn = surfaces.widget_ticket();

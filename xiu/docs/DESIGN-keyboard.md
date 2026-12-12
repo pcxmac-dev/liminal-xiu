@@ -21,7 +21,18 @@ the literal namespace `xiu-keyboard`, and a version. The request is
 `ESC ] 20463;xiu-keyboard;1;<request> ST` (BEL also terminates it). Use
 `list`, `get`, `set;<slug>`, `test;<slug>`, `confirm`, `scan` or `off`.
 Unknown selectors are consumed through their terminator on an OSC-aware VT.
-The supplied zeta client waits two seconds for an acknowledgement.
+The supplied zeta client normally waits two seconds for an acknowledgement.
+In Xiu it allows 31 seconds for requests that need a human answer.
+
+The PTY can only request a scan, test, layout change or confirmation. The
+native window asks in its own reserved chrome, initially focused on Cancel.
+It accepts Allow only after presenting the whole question for this request.
+No key is reported and no layout changes while the question is pending.
+Each answer applies once. A replacement request, a reset, loss of keyboard
+ownership or focus, a foreground job change, or 30 seconds without an answer
+invalidates it. A program cannot confirm a trial by printing another OSC.
+That requests a new question. The local root editor calls the typed operation
+directly for its own commands. It cannot approve a PTY request.
 
 Replies are ASCII lines, `#xiu-keyboard-v1 KIND KEYHEX MESSAGEHEX CR`; a
 hyphen denotes empty key bytes. The normal terminal line discipline can

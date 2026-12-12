@@ -391,7 +391,7 @@ fn start_or_worker_failure_keeps_root_and_does_not_retry() {
 }
 
 #[test]
-fn first_output_can_start_a_scan_even_when_the_window_has_been_hidden_for_a_minute() {
+fn first_output_can_only_request_a_scan_after_a_hidden_minute() {
     let (starter, ports) = stand_in(Kind::Linux, stdio::sink());
     ports
         .output
@@ -411,13 +411,18 @@ fn first_output_can_start_a_scan_even_when_the_window_has_been_hidden_for_a_minu
     received(&events);
     assert_eq!(
         tab.state.with(|s| s.term.keyboard_activity(60_000)),
-        xiu_term::keyboard::Activity::Scan
+        xiu_term::keyboard::Activity::Idle
+    );
+    assert!(
+        tab.state
+            .with(|s| s.term.keyboard_pending(60_000).is_some())
     );
 }
 
 #[test]
 fn title_bell_folder_and_clipboard_events_are_drained_only_by_the_ui() {
     let mut h = Harness::new(Kind::Linux);
+    h.tab.viewer = viewer::Sink::new(xiu_core::Deployment::Desktop, None, false);
     h.fed(b"\x1b]2;day\x07\x07\x1b]7;file:///a/b\x07\x1b]52;c;WWVz\x07");
     assert!(h.tab.title.is_empty());
     assert!(h.wake().bell);
@@ -425,13 +430,34 @@ fn title_bell_folder_and_clipboard_events_are_drained_only_by_the_ui() {
         xiu_core::title::tab_window_title(Some(&h.tab.title), &h.tab.profile),
         "Liminal 修 · day"
     );
-    assert_eq!(h.tab.folder.as_deref(), Some("file:///a/b"));
-    assert_eq!(h.tab.state.with(|s| s.clipboard_discarded), 1);
+    assert_eq!(h.tab.viewer.desktop_folder.as_deref(), Some("file:///a/b"));
+    assert_eq!(h.tab.viewer.discarded, 1);
     h.fed(b"\x1b]2;\x07");
     assert!(!h.wake().bell);
     assert_eq!(
         xiu_core::title::tab_window_title(Some(&h.tab.title), &h.tab.profile),
         "Liminal 修 · test shell"
+    );
+}
+
+#[test]
+fn hosted_output_cannot_bypass_the_tab_viewer() {
+    let mut h = Harness::new(Kind::Linux);
+    h.tab.viewer = viewer::Sink::new(xiu_core::Deployment::Hosted, None, false);
+    h.fed(b"\x1b]7;file:///a/b\x07\x1b]52;c;WWVz\x07\x1b]8;;file:///local\x07x\x1b]8;;\x07");
+    h.tab.state.with(|s| s.term.request_open_link(0, 0));
+    assert!(h.wake().viewer.is_empty());
+    assert_eq!(h.tab.viewer.discarded, 1);
+    assert!(h.tab.viewer.desktop_folder.is_none());
+    h.tab.viewer = viewer::Sink::new(xiu_core::Deployment::Hosted, None, true);
+    h.fed(b"\x1b]52;c;WWVz\x07\x1b]8;;https://example.test\x07x\x1b]8;;\x07");
+    h.tab.state.with(|s| s.term.request_open_link(0, 1));
+    assert_eq!(
+        h.wake().viewer,
+        [
+            xiu_term::ViewerAction::Clipboard("Yes".into()),
+            xiu_term::ViewerAction::Open("https://example.test".into()),
+        ]
     );
 }
 
@@ -533,6 +559,9 @@ fn hangup_or_exit_releases_the_tabs_keyboard_lease() {
         let mut h = Harness::new(Kind::Linux);
         h.fed(b"\x1b]20463;xiu-keyboard;1;scan\x07");
         h.wake();
+        h.tab.poll_io(0, true);
+        h.tab
+            .answer_widget(0, xiu_core::menu::Action::AllowKeyboard);
         assert_eq!(
             h.tab.state.with(|s| s.term.keyboard_activity(0)),
             xiu_term::keyboard::Activity::Scan
@@ -659,7 +688,7 @@ fn stand_in_session_records_no_program_or_input_content() {
     h.fed(&b"scroll\r\n".repeat(50));
     h.tab.scroll(super::scroll::Motion::PageUp);
     assert!(h.tab.state.with(|s| s.scroll.anchor.is_some()));
-    assert_eq!(h.tab.state.with(|s| s.clipboard_discarded), 1);
+    assert_eq!(h.tab.viewer.discarded, 1);
     h.tab.paste(0, "private-paste-marker\nsecond-line");
     h.tab.answer_widget(0, xiu_core::menu::Action::Paste);
     assert_eq!(received(&h.writes), b"private-paste-marker\rsecond-line");

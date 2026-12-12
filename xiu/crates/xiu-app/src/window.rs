@@ -1259,6 +1259,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn answer_widget(&mut self, now: u64, outcome: MenuOutcome) {
         match (self.surfaces.owner(), outcome) {
             (Some(Owner::Window | Owner::Tab), MenuOutcome::Activate(action)) => {
+                if action == menu::Action::AllowKeyboard
+                    && !(self.focused
+                        && self.tab_visible()
+                        && self.widget_pointer.shows_keyboard(&self.surfaces))
+                {
+                    return;
+                }
                 if let Some(tab) = &mut self.surfaces.tab {
                     tab.answer_widget(now, action);
                 }
@@ -2231,6 +2238,94 @@ pub(crate) mod tests {
         x.surfaces.tab = None;
         x.surfaces.menu = Some(plain());
         assert_eq!(x.route_stroke(&switch, false, false), TabKey::Widget);
+    }
+
+    #[test]
+    fn a_keyboard_grant_needs_the_current_question_drawn_in_full() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        let request = |x: &mut Xiu<()>, op: &str| {
+            h.output
+                .send(format!("\x1b]20463;xiu-keyboard;1;{op}\x07").into_bytes())
+                .unwrap();
+            recv(&h.wakes);
+            x.tab_wake(1);
+            let menu = x.surfaces.widget().unwrap();
+            assert_eq!(
+                menu.identity,
+                menu::Identity::Reserved(menu::Reserved::Keyboard)
+            );
+            assert_eq!(menu.items[menu.focus].action, menu::Action::Cancel);
+        };
+        let draw = |x: &mut Xiu<()>, viewport| {
+            let layout = menu::layout(
+                x.surfaces.widget().unwrap(),
+                viewport,
+                xiu_core::grid::CellSize {
+                    width: 8,
+                    height: 16,
+                },
+                1.0,
+                menu::Anchor::Center,
+                |_| 1,
+            );
+            x.widget_pointer.presented(&x.surfaces, Some(layout));
+        };
+        let allow = MenuOutcome::Activate(menu::Action::AllowKeyboard);
+        request(&mut x, "scan");
+        x.answer_widget(1, allow);
+        assert!(x.surfaces.widget().is_some());
+        draw(&mut x, (80, 40));
+        x.answer_widget(2, allow);
+        assert!(x.surfaces.widget().is_some());
+        draw(&mut x, (480, 240));
+        // A replacement with the same words needs its own presented frame.
+        let up = stroke("ArrowUp", "ArrowUp");
+        assert_eq!(x.route_stroke(&up, false, false), TabKey::Widget);
+        assert_eq!(x.surfaces.widget_key(&up), MenuOutcome::Stay);
+        request(&mut x, "scan");
+        let repeated = Stroke { repeat: true, ..up };
+        assert_eq!(x.route_stroke(&repeated, false, false), TabKey::Consumed);
+        let released = Stroke {
+            repeat: false,
+            pressed: false,
+            ..repeated
+        };
+        assert_eq!(x.route_stroke(&released, false, false), TabKey::Consumed);
+        x.answer_widget(3, allow);
+        assert!(x.surfaces.widget().is_some());
+        draw(&mut x, (480, 240));
+        request(&mut x, "set;german");
+        x.answer_widget(3, allow);
+        assert_eq!(x.key_state(3).0, KeyLayout::System);
+        assert!(h.writes.try_recv().is_err());
+        draw(&mut x, (480, 240));
+        let enter = stroke("Enter", "Enter");
+        let decline = x.surfaces.widget_key(&enter);
+        assert_eq!(decline, MenuOutcome::Activate(menu::Action::Cancel));
+        x.answer_widget(4, decline);
+        assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 error "));
+        assert_eq!(x.key_state(4).0, KeyLayout::System);
+
+        request(&mut x, "scan");
+        assert!(!x.key_state(5).1);
+        draw(&mut x, (480, 240));
+        assert_eq!(
+            x.surfaces.widget_key(&stroke("ArrowUp", "ArrowUp")),
+            MenuOutcome::Stay
+        );
+        assert_eq!(x.route_stroke(&enter, false, false), TabKey::Widget);
+        let selected = x.surfaces.widget_key(&enter);
+        assert_eq!(selected, allow);
+        x.answer_widget(5, selected);
+        assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 scan "));
+        assert!(x.key_state(6).1);
+        let release = Stroke {
+            pressed: false,
+            ..enter
+        };
+        assert_eq!(x.route_stroke(&release, true, false), TabKey::Consumed);
+        assert!(h.writes.try_recv().is_err());
     }
 
     #[test]

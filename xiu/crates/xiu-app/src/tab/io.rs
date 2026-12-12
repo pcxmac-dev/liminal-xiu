@@ -1,13 +1,14 @@
 //! UI-side admission and deadlines for one native tab. Times are milliseconds on the window's clock.
 
 use xiu_core::grid::{CellSize, Margins};
+use xiu_core::menu::{Identity, Reserved};
 use xiu_core::question;
 use xiu_pty::Size;
-use xiu_pty::lifecycle::Kind;
+use xiu_pty::lifecycle::{Kind, Phase};
 use xiu_pty::rules::Admit;
 use xiu_term::input::{InputModes, PASTE_MAX, clean_paste, encode_focus, encode_paste, paste_asks};
 use xiu_term::key_event::RawKey;
-use xiu_term::keyboard::Activity;
+use xiu_term::keyboard::{Activity, Approval, Request};
 
 use super::Tab;
 use crate::os::{ForegroundProbe, SystemForeground};
@@ -130,6 +131,7 @@ pub(crate) struct TabIo {
     generation: u64,
     sample_after: u64,
     closing_key: Option<String>,
+    keyboard_question: Option<Approval>,
 }
 
 impl TabIo {
@@ -151,6 +153,7 @@ impl TabIo {
             generation: 1,
             sample_after: 0,
             closing_key: None,
+            keyboard_question: None,
         }
     }
 }
@@ -196,7 +199,10 @@ impl Tab {
             return;
         }
         if (conpty || before_key)
-            && self.state.with(|s| s.term.keyboard_activity(now)) == Activity::Idle
+            && self.state.with(|s| {
+                s.term.keyboard_activity(now) == Activity::Idle
+                    && s.term.keyboard_pending(now).is_none()
+            })
         {
             return;
         }
@@ -217,6 +223,69 @@ impl Tab {
             });
         }
         self.io.foreground = Some(ids);
+    }
+
+    /// Synchronize the window's question with the reader's one pending request.
+    /// A fresh request gets a fresh widget generation, even for the same layout.
+    fn poll_keyboard(&mut self, now: u64) -> bool {
+        let pending = self.state.with(|s| s.term.keyboard_pending(now));
+        if pending == self.io.keyboard_question {
+            return false;
+        }
+        if self.io.keyboard_question.take().is_some() && self.asking_keyboard() {
+            self.clear_widget();
+        }
+        if let Some(ticket) = pending {
+            if self.widget.is_some()
+                || self.life.phase() != Phase::Running
+                || self.failed
+                || self.close.is_some()
+                || self.io.pending_paste.is_some()
+            {
+                // Don't queue a surprise prompt behind a paste or close.
+                self.resolve_keyboard(now, ticket, false);
+                return false;
+            }
+            let words = match ticket.request {
+                Request::Scan => "Allow key capture for this tab?".into(),
+                Request::Test(layout) => format!(
+                    "Test {} and report the next key? Enter saves the layout.",
+                    layout.name()
+                ),
+                Request::Set(layout) | Request::Confirm(layout) => {
+                    format!("Set layout to {}?", layout.name())
+                }
+            };
+            self.io.keyboard_question = Some(ticket);
+            self.show_widget(question::keyboard(&words));
+        }
+        true
+    }
+
+    pub(super) fn asking_keyboard(&self) -> bool {
+        self.widget
+            .as_ref()
+            .is_some_and(|w| w.identity == Identity::Reserved(Reserved::Keyboard))
+    }
+
+    pub(super) fn answer_keyboard(&mut self, now: u64, allow: bool) {
+        let Some(ticket) = self.io.keyboard_question.take() else {
+            return;
+        };
+        self.clear_widget();
+        let allow =
+            allow && self.life.phase() == Phase::Running && !self.failed && self.close.is_none();
+        self.resolve_keyboard(now, ticket, allow);
+    }
+
+    fn resolve_keyboard(&self, now: u64, ticket: Approval, allow: bool) {
+        let reply = self.state.with(|s| {
+            s.term.keyboard_answer(now, ticket, allow);
+            s.term.take_replies()
+        });
+        if !reply.is_empty() {
+            self.session.reply(reply);
+        }
     }
 
     /// A key record during a keyboard scan is a reply, even when the key has no program bytes.
@@ -331,7 +400,11 @@ impl Tab {
     }
 
     pub(crate) fn paste(&mut self, now: u64, text: &str) {
-        if self.close.is_some() || self.poll_left_at.is_some() || !self.accepts_input() {
+        if self.close.is_some()
+            || self.poll_left_at.is_some()
+            || !self.accepts_input()
+            || self.asking_keyboard()
+        {
             return;
         }
         self.discard_paste();
@@ -429,6 +502,9 @@ impl Tab {
                 self.admit_paste(now, waiting);
             }
             changed |= self.io.pending_paste.is_none();
+        }
+        if output_wake || self.io.keyboard_question.is_some() {
+            changed |= self.poll_keyboard(now);
         }
         self.chrome_dirty |= changed;
         changed

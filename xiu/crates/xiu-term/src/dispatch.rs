@@ -6,6 +6,7 @@
 
 use vte::{Params, Perform};
 
+use crate::ViewerAction;
 use crate::cell::{Color, flags};
 use crate::osc::OscSink;
 use crate::tables::Link;
@@ -936,7 +937,7 @@ impl Core {
             7 => {
                 let f = String::from_utf8_lossy(rest).into_owned();
                 self.folder = Some(f.clone());
-                self.event(Event::Folder(f));
+                self.event(Event::Viewer(ViewerAction::Folder(f)));
             }
             8 => self.osc_link(rest),
             52 => self.osc_clipboard(rest),
@@ -1065,7 +1066,7 @@ impl Core {
             let text = String::from_utf8_lossy(&bytes);
             let (text, removed) = clipboard_clean(&text);
             self.counts.clipboard_controls_removed += removed as u64;
-            self.event(Event::Clipboard(text));
+            self.event(Event::Viewer(ViewerAction::Clipboard(text)));
         }
     }
 }

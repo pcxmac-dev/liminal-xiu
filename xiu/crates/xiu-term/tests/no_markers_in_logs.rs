@@ -1,7 +1,7 @@
 //! §15 marker streams. The app's term_logs integration test supplies the trace logger: it already
 //! links both log and xiu-term. The terminal package also checks the stream's effects on its own.
 
-use xiu_term::{Config, Event, Term, input::encode_paste, key_event::RawKey};
+use xiu_term::{Config, Event, Term, ViewerAction, input::encode_paste, key_event::RawKey};
 
 // The common prefix catches all plain and decoded markers. Also check the wire spelling of the
 // clipboard bytes and the two punctuation bytes that can travel as CSI intermediates.
@@ -52,7 +52,7 @@ pub fn marker_streams_reach_the_encoders_and_parser() {
         t.take_events(),
         [
             Event::Title("R1PrivateTitle2".into()),
-            Event::Clipboard("R1PrivateClipboard".into()),
+            Event::Viewer(ViewerAction::Clipboard("R1PrivateClipboard".into())),
         ]
     );
     assert_eq!(t.take_replies(), b"\x1bP0$r\x1b\\");

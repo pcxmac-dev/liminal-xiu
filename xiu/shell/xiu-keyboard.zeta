@@ -25,7 +25,11 @@ _xiu_keyboard_exchange() {
     local request=$1 map=${KEYMAP:-main}
     local tag kind key encoded REPLY line mapping
     integer timeout=2 scanning=0 active=0
-    if [[ $request == scan || $request == test\;* ]]; then active=1; fi
+    if [[ $request == scan || $request == test\;* || $request == set\;* ]]; then
+        active=1
+        # Xiu gives the user 30 seconds to answer its keyboard question.
+        if [[ ${TERM_PROGRAM:-} == liminal-xiu ]]; then timeout=31; fi
+    fi
     {
         _xiu_keyboard_send "$request"
         while true; do

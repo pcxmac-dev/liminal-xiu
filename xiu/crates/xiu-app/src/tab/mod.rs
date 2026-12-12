@@ -6,6 +6,7 @@ pub(crate) mod shutdown;
 mod start;
 #[cfg(test)]
 pub(super) mod tests;
+mod viewer;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,6 @@ pub(crate) struct TabState {
     pub(crate) scroll: scroll::Scroll,
     pub(crate) history_epoch: u64,
     epoch: Instant,
-    clipboard_discarded: u64,
 }
 
 impl Feed for TabState {
@@ -87,6 +87,8 @@ fn notify<P: Send + Sync + 'static>(
 
 #[derive(Default)]
 pub(crate) struct Update {
+    /// Accepted viewer data. No host actions are performed by this window.
+    pub viewer: Vec<xiu_term::ViewerAction>,
     pub notices: Vec<String>,
     pub bell: bool,
     pub close_ack: bool,
@@ -110,7 +112,7 @@ pub(crate) struct Tab {
     pub(crate) io: io::TabIo,
     events: Events,
     pub failed: bool,
-    folder: Option<String>,
+    viewer: viewer::Sink,
     poll_left_at: Option<u64>,
 }
 
@@ -141,7 +143,6 @@ impl Tab {
         let state = Arc::new(FairLock::new(TabState {
             term,
             epoch,
-            clipboard_discarded: 0,
             scroll: scroll::Scroll::default(),
             history_epoch: 0,
         }));
@@ -176,7 +177,7 @@ impl Tab {
             io: io::TabIo::new(size),
             events,
             failed: false,
-            folder: None,
+            viewer: viewer::Sink::local(),
             poll_left_at: None,
         })
     }
@@ -191,13 +192,13 @@ impl Tab {
 
     pub(crate) fn take_wake(&mut self, now: u64) -> Update {
         let mut update = Update::default();
+        let mut requests = Vec::new();
         let session_events = self.state.with(|s| {
             for event in s.term.take_events() {
                 match event {
                     xiu_term::Event::Title(value) => self.title = value,
                     xiu_term::Event::Bell => update.bell = true,
-                    xiu_term::Event::Clipboard(_) => s.clipboard_discarded += 1,
-                    xiu_term::Event::Folder(value) => self.folder = Some(value),
+                    xiu_term::Event::Viewer(action) => requests.push(action),
                 }
             }
             // RIS can clear the title after the last OSC title event, even in the same read.
@@ -209,6 +210,11 @@ impl Tab {
             self.session.frame_taken();
             queued
         });
+        // Never perform a filesystem check while holding the reader's lock.
+        update.viewer = requests
+            .into_iter()
+            .filter_map(|a| self.viewer.route(a))
+            .collect();
         for event in session_events {
             match event {
                 Event::Exited(how) => {
@@ -364,7 +370,6 @@ impl Tab {
                 ..Default::default()
             }),
             epoch: self.state.with(|s| s.epoch),
-            clipboard_discarded: 0,
             scroll: scroll::Scroll::default(),
             history_epoch: 0,
         }));
@@ -395,7 +400,7 @@ impl Tab {
         self.events = events;
         self.kind = kind;
         self.profile = profile;
-        self.folder = None;
+        self.viewer = viewer::Sink::local();
         self.title.clear();
         self.io = io::TabIo::new(size);
         self.failed = false;

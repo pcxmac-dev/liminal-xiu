@@ -47,6 +47,13 @@ fn owner(h: &mut Harness) {
     h.tab.state.with(|s| s.term.keyboard_owner(true));
 }
 
+fn approve_keyboard(h: &mut Harness) {
+    assert!(h.tab.poll_io(0, true));
+    assert!(h.tab.asking_keyboard());
+    assert!(h.writes.try_recv().is_err());
+    h.tab.answer_widget(0, Action::AllowKeyboard);
+}
+
 /// Log the first write before blocking it. The test can then fill the queue,
 /// interrupt, and release that exact write without sleeps or scheduling guesses.
 struct GatedWriter {
@@ -373,6 +380,7 @@ fn the_keyboard_protocol_uses_the_tabs_layout_and_replies_for_scans() {
     h.tab.program_key(4, &altgr);
     assert_eq!(recv(&h.writes), b"@");
     feed(&mut h, b"\x1b]20463;xiu-keyboard;1;scan\x1b\\");
+    approve_keyboard(&mut h);
     assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 scan "));
     h.tab.program_key(5, &key("KeyA", "a"));
     assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 event 61 "));
@@ -439,6 +447,44 @@ fn escape_cancel_interrupt_and_exit_each_discard_the_held_paste() {
 }
 
 #[test]
+fn keyboard_approval_cannot_replace_a_paste_or_outlive_its_tab_request() {
+    let mut h = Harness::new(Kind::Linux);
+    let set = b"\x1b]20463;xiu-keyboard;1;set;german\x07";
+    h.tab.paste(0, "one\ntwo");
+    let paste = h.tab.widget.clone();
+    feed(&mut h, set);
+    h.tab.poll_io(1, true);
+    assert_eq!(h.tab.widget, paste);
+    assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 error "));
+    h.tab.answer_widget(2, Action::Cancel);
+    feed(&mut h, set);
+    h.tab.poll_io(3, true);
+    assert!(h.tab.asking_keyboard());
+    h.tab.paste(4, "private");
+    assert!(h.tab.asking_keyboard());
+    // A second OSC arrives before the UI has handled its wake.
+    feed(&mut h, b"\x1b]20463;xiu-keyboard;1;scan\x07");
+    h.tab.answer_widget(5, Action::AllowKeyboard);
+    assert_eq!(
+        h.tab.state.with(|s| s.term.keyboard_activity(6)),
+        Activity::Idle
+    );
+    assert!(h.writes.try_recv().is_err());
+    h.tab.poll_io(7, true);
+    assert!(h.tab.asking_keyboard());
+    h.tab.state.with(|s| s.term.keyboard_release());
+    h.tab.poll_io(8, false);
+    assert!(h.tab.widget.is_none());
+    feed(&mut h, set);
+    approve_keyboard(&mut h);
+    assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 ok "));
+    assert_eq!(
+        h.tab.state.with(|s| s.term.keyboard_saved_layout()),
+        xiu_term::layout::Layout::German
+    );
+}
+
+#[test]
 fn the_key_that_ends_a_capture_owns_its_repeats_through_keyup() {
     for (request, press, expected) in [
         ("test;german", key("Enter", "Enter"), b"\r".as_slice()),
@@ -450,6 +496,7 @@ fn the_key_that_ends_a_capture_owns_its_repeats_through_keyup() {
             &mut h,
             format!("\x1b]20463;xiu-keyboard;1;{request}\x1b\\").as_bytes(),
         );
+        approve_keyboard(&mut h);
         let _opened = recv(&h.writes);
         h.tab.program_key(1, &press);
         assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 done "));
@@ -475,6 +522,7 @@ fn the_key_that_ends_a_capture_owns_its_repeats_through_keyup() {
     let mut h = Harness::new(Kind::Linux);
     owner(&mut h);
     feed(&mut h, b"\x1b]20463;xiu-keyboard;1;test;german\x1b\\");
+    approve_keyboard(&mut h);
     let _opened = recv(&h.writes);
     let chord = RawKey {
         mods: Mods {
@@ -634,6 +682,7 @@ fn a_changed_foreground_cancels_keep_and_renew_but_an_unchanged_job_keeps_its_sc
         h.tab.probe_foreground(0, false, &fg);
         assert_eq!(fg.calls.get(), u32::from(kind == Kind::Linux));
         feed(&mut h, b"\x1b]20463;xiu-keyboard;1;scan\x1b\\");
+        approve_keyboard(&mut h);
         assert!(recv(&h.writes).starts_with(b"#xiu-keyboard-v1 scan "));
         h.tab.probe_foreground(2, true, &fg);
         let count = fg.calls.get();

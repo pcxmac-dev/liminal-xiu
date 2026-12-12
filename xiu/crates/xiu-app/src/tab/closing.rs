@@ -136,6 +136,9 @@ impl Tab {
     }
 
     fn begin_close(&mut self, now: u64, target: CloseTarget, runs: &Runs, keep_ended_tab: bool) {
+        if self.asking_keyboard() {
+            self.answer_keyboard(now, false);
+        }
         let prompt = self
             .state
             .with(|s| matches!(s.term.prompt_mark(), Some('A' | 'B')));
@@ -191,6 +194,9 @@ impl Tab {
         }
         match answer {
             Action::Paste => self.answer_paste(now),
+            Action::AllowKeyboard | Action::Cancel if self.asking_keyboard() => {
+                self.answer_keyboard(now, answer == Action::AllowKeyboard);
+            }
             Action::CloseThem => {
                 let runs = self.runs();
                 self.begin_close(now, CloseTarget::Tab, &runs, true);

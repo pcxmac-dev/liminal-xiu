@@ -6,6 +6,7 @@ pub enum Reserved {
     Root,
     End,
     Trust,
+    Keyboard,
     Notice,
 }
 
@@ -31,6 +32,7 @@ pub enum Capability {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Paste,
+    AllowKeyboard,
     Cancel,
     Ok,
     InterruptAndClose,

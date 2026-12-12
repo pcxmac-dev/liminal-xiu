@@ -11,7 +11,7 @@ use crate::input::{Key, KeyInput, Mods, Named, encode_key};
 use crate::select::{NoSubst, Point, RunSubst, SelKind};
 use crate::tables::{LINK_BYTES_MAX, Link, Links, RowExtra};
 use crate::testing::Rng;
-use crate::{Config, Event, MouseMode, TabKind, Term};
+use crate::{Config, Event, MouseMode, TabKind, Term, ViewerAction};
 
 fn term(cols: usize, rows: usize) -> Term {
     of(TabKind::Program, cols, rows)
@@ -445,7 +445,7 @@ fn m8_one_clipboard_write_and_one_title_wait() {
     let ev = t.take_events();
     let clip = ev
         .iter()
-        .filter(|e| matches!(e, Event::Clipboard(_)))
+        .filter(|e| matches!(e, Event::Viewer(ViewerAction::Clipboard(_))))
         .count();
     let titles: Vec<&Event> = ev.iter().filter(|e| matches!(e, Event::Title(_))).collect();
     assert_eq!(clip, 1);
@@ -462,7 +462,7 @@ fn m8_one_clipboard_write_and_one_title_wait() {
     let ev = t.take_events();
     let bytes: usize = ev.iter().map(Event::bytes).sum();
     assert!(bytes <= crate::EVENTS_BYTES_MAX, "{bytes} bytes waiting");
-    assert!(matches!(ev[0], Event::Clipboard(_)));
+    assert!(matches!(ev[0], Event::Viewer(ViewerAction::Clipboard(_))));
     assert_eq!(ev.len() as u64 - 1 + t.counts().events_dropped, 100);
     assert!(t.counts().events_dropped > 0);
 }
@@ -600,7 +600,9 @@ fn m14_clipboard_text_loses_its_controls() {
     feed(&mut t, &format!("\x1b]52;c;{b64}\x07"));
     assert_eq!(
         t.take_events(),
-        vec![Event::Clipboard("ls\nrm -rf x[201~\tend\nnext".into())]
+        vec![Event::Viewer(ViewerAction::Clipboard(
+            "ls\nrm -rf x[201~\tend\nnext".into()
+        ))]
     );
     assert_eq!(t.counts().clipboard_controls_removed, 3);
 }

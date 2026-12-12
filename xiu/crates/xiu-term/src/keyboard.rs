@@ -2,6 +2,7 @@
 //! shell function can read them in the tty's ordinary mode. See DESIGN-keyboard.md.
 
 use std::fmt::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Term, layout::Layout, term::Core};
 
@@ -9,6 +10,24 @@ const WIRE: &str = "xiu-keyboard;1;";
 const REPLY: &str = "#xiu-keyboard-v1";
 pub const SCAN_MS: u64 = 30_000;
 pub const TEST_MS: u64 = 10_000;
+pub const APPROVAL_MS: u64 = 30_000;
+
+/// Only these parsed operations can appear in trusted chrome. No raw OSC text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Scan,
+    Test(Layout),
+    Set(Layout),
+    Confirm(Layout),
+}
+
+/// One outstanding question per Term. A replacement, even for an identical
+/// operation, needs a fresh answer from that tab's host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Approval {
+    serial: u64,
+    pub request: Request,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanEvent {
@@ -109,6 +128,7 @@ pub(crate) struct Session {
     /// The marked generation when the current scan started. `keep` and `renew`
     /// extend the lease only while `foreground` is still this value.
     scan_generation: Option<u64>,
+    pending: Option<Approval>,
 }
 
 impl Default for Session {
@@ -123,18 +143,68 @@ impl Default for Session {
             first_q: false,
             foreground: None,
             scan_generation: None,
+            pending: None,
         }
     }
 }
 
 impl Session {
     pub(crate) fn release(&mut self) {
+        self.pending = None;
         self.keys = Default::default();
         self.trial = None;
         self.scanning = false;
         self.first_q = false;
         self.deadline = None;
         self.scan_generation = None;
+    }
+
+    fn ask(&mut self, request: Request, now: u64) {
+        // Tickets are local to the UI process. An answer for the same request
+        // in another Term must not match, even on its first request.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.release();
+        self.pending = Some(Approval {
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+            request,
+        });
+        self.deadline = Some(now.saturating_add(APPROVAL_MS));
+    }
+
+    fn apply(&mut self, request: Request, now: u64) -> (&'static str, String) {
+        self.release();
+        match request {
+            Request::Scan => {
+                self.scanning = true;
+                self.scan_generation = self.foreground;
+                self.deadline = Some(now.saturating_add(SCAN_MS));
+                (
+                    "scan",
+                    "Scanning. Press q twice or Ctrl-C to finish.".into(),
+                )
+            }
+            Request::Set(layout) | Request::Confirm(layout) => {
+                self.saved = layout;
+                let kind = if matches!(request, Request::Confirm(_)) {
+                    "done"
+                } else {
+                    "ok"
+                };
+                (kind, layout.name().into())
+            }
+            Request::Test(layout) => {
+                self.trial = Some(layout);
+                self.deadline = Some(now.saturating_add(TEST_MS));
+                (
+                    "test",
+                    format!(
+                        "Trying {}. Enter saves it. Another key or 10 seconds restores {}.",
+                        layout.name(),
+                        self.saved.name()
+                    ),
+                )
+            }
+        }
     }
 
     fn expire(&mut self, now: u64) -> bool {
@@ -168,6 +238,14 @@ fn same_foreground(kb: &Session) -> bool {
         (kb.scanning, kb.foreground, kb.scan_generation),
         (true, Some(now), Some(started)) if now == started
     )
+}
+
+fn layout_names() -> String {
+    Layout::ALL
+        .iter()
+        .map(|l| l.name())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // No terminal or shell metacharacters from an event enter the input stream. A
@@ -212,14 +290,7 @@ impl Core {
         let kb = &mut self.keyboard;
         kb.expire(self.now);
         let (kind, text) = match request {
-            "list" => (
-                "ok",
-                Layout::ALL
-                    .iter()
-                    .map(|l| l.name())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            ),
+            "list" => ("ok", layout_names()),
             "get" => ("ok", kb.layout().name().into()),
             "keep" => {
                 if same_foreground(kb) {
@@ -232,25 +303,14 @@ impl Core {
                 ("alive", "Scanning.".into())
             }
             "renew" => ("done", "Scan ended.".into()),
-            "scan" => {
-                kb.release();
-                kb.scanning = true;
-                kb.scan_generation = kb.foreground;
-                kb.deadline = Some(self.now.saturating_add(SCAN_MS));
-                (
-                    "scan",
-                    "Scanning. Press q twice or Ctrl-C to finish.".into(),
-                )
-            }
+            "scan" => return kb.ask(Request::Scan, self.now),
             "off" => {
                 kb.release();
                 // Cleanup is one-way: a departing script leaves no reply in its shell's stdin.
                 return;
             }
             "confirm" if kb.trial.is_some() => {
-                kb.saved = kb.layout();
-                kb.release();
-                ("done", kb.saved.name().into())
+                return kb.ask(Request::Confirm(kb.layout()), self.now);
             }
             _ => {
                 let Some((verb @ ("set" | "test"), name)) = request.split_once(';') else {
@@ -260,22 +320,12 @@ impl Core {
                     self.reply(record("error", &[], "Unknown layout. Run keymap list.").as_bytes());
                     return;
                 };
-                kb.release();
-                if verb == "set" {
-                    kb.saved = layout;
-                    ("ok", layout.name().into())
+                let request = if verb == "set" {
+                    Request::Set(layout)
                 } else {
-                    kb.trial = Some(layout);
-                    kb.deadline = Some(self.now.saturating_add(TEST_MS));
-                    (
-                        "test",
-                        format!(
-                            "Trying {}. Enter saves it. Another key or 10 seconds restores {}.",
-                            layout.name(),
-                            kb.saved.name()
-                        ),
-                    )
-                }
+                    Request::Test(layout)
+                };
+                return kb.ask(request, self.now);
             }
         };
         self.reply(record(kind, &[], &text).as_bytes());
@@ -283,6 +333,30 @@ impl Core {
 }
 
 impl Term {
+    /// The host presents this exact question. Reading it grants no access.
+    pub fn keyboard_pending(&mut self, now_ms: u64) -> Option<Approval> {
+        if self.core.keyboard.pending.is_some() {
+            self.core.keyboard.expire(now_ms);
+        }
+        self.core.keyboard.pending
+    }
+
+    /// Only for an answer from the tab's own trusted chrome. A stale answer
+    /// cannot authorize a newer request that arrived on the reader thread.
+    pub fn keyboard_answer(&mut self, now_ms: u64, question: Approval, allow: bool) {
+        if !self.core.keyboard.owner || self.keyboard_pending(now_ms) != Some(question) {
+            return;
+        }
+        let kb = &mut self.core.keyboard;
+        let (kind, text) = if allow {
+            kb.apply(question.request, now_ms)
+        } else {
+            kb.release();
+            ("error", "Keyboard request declined.".into())
+        };
+        self.core.reply(record(kind, &[], &text).as_bytes());
+    }
+
     /// The host grants this to the single foreground input owner. Revocation
     /// cancels all temporary state. A newly attached owner starts without a lease.
     pub fn keyboard_owner(&mut self, enabled: bool) {
@@ -317,6 +391,10 @@ impl Term {
     /// The native tab sets the first generation at startup. Its foreground probe
     /// advances the generation and calls [`Self::keyboard_release`] when the job changes.
     pub fn keyboard_foreground(&mut self, generation: u64) {
+        if self.core.keyboard.pending.is_some() && self.core.keyboard.foreground != Some(generation)
+        {
+            self.keyboard_release();
+        }
         self.core.keyboard.foreground = Some(generation);
     }
 
@@ -343,18 +421,28 @@ impl Term {
         self.core.keyboard.layout()
     }
 
-    /// Built-in commands use the same byte protocol as a program in a PTY.
+    /// Trusted root editor commands come from the local UI. Apply their typed
+    /// operation directly so they can never answer a pending OSC request.
     pub fn keyboard_command(&mut self, now_ms: u64, line: &str) -> Option<String> {
         let words: Vec<_> = line.split_whitespace().collect();
+        let kb = &mut self.core.keyboard;
+        kb.expire(now_ms);
         let request = match words.as_slice() {
-            ["keyscan"] => "scan".into(),
-            ["keymap"] => "get".into(),
-            ["keymap", "list"] => "list".into(),
+            ["keyscan"] => Request::Scan,
+            ["keymap"] | ["keymap", "list"] if !kb.owner => {
+                return Some("Keyboard input is unavailable.".into());
+            }
+            ["keymap"] => return Some(kb.layout().name().into()),
+            ["keymap", "list"] => return Some(layout_names()),
             ["keymap", verb @ ("set" | "test"), name] => {
                 let Some(layout) = Layout::parse(name) else {
                     return Some("Unknown layout. Run keymap list.".into());
                 };
-                format!("{verb};{}", layout.name())
+                if *verb == "set" {
+                    Request::Set(layout)
+                } else {
+                    Request::Test(layout)
+                }
             }
             ["keymap", ..] => {
                 return Some("Usage: keymap [list | set <name> | test <name>]".into());
@@ -362,15 +450,10 @@ impl Term {
             ["keyscan", ..] => return Some("Usage: keyscan".into()),
             _ => return None,
         };
-        let mark = self.core.replies.len();
-        self.advance_at(
-            now_ms,
-            format!("\x1b]20463;{WIRE}{request}\x1b\\").as_bytes(),
-        );
-        Some(
-            message(&self.core.replies.split_off(mark))
-                .unwrap_or_else(|| "Keyboard input is unavailable.".into()),
-        )
+        if !kb.owner {
+            return Some("Keyboard input is unavailable.".into());
+        }
+        Some(kb.apply(request, now_ms).1)
     }
 
     /// For a PTY, enqueue one framed record in place of the usual shell input.

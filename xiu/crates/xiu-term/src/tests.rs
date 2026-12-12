@@ -8,7 +8,7 @@ use crate::scrollback::Budget;
 use crate::select::{NoSubst, Point, SelKind};
 use crate::tables::RowExtra;
 use crate::testing::{Rng, random_bytes, structured};
-use crate::{Config, Event, TabKind, Term};
+use crate::{Config, Event, TabKind, Term, ViewerAction};
 
 fn term(cols: usize, rows: usize) -> Term {
     Term::new(Config {
@@ -840,13 +840,25 @@ fn links_clipboard_folder_and_marks() {
     let e = t.core.extras.get(c.extra);
     assert_eq!(&*t.core.links.get(e.link).unwrap().uri, "https://h/a;b");
     assert_eq!(t.row_cells(0)[5].extra, 0);
+    t.request_open_link(0, 5);
+    assert!(
+        t.take_events().is_empty(),
+        "printing a link must not open it"
+    );
+    t.request_open_link(0, 1);
     feed(
         &mut t,
         "\x1b]52;c;aGVsbG8=\x07\x1b]7;file://host/tmp\x07\x1b]133;A\x07",
     );
     let ev = t.take_events();
-    assert!(ev.contains(&Event::Clipboard("hello".into())));
-    assert!(ev.contains(&Event::Folder("file://host/tmp".into())));
+    assert_eq!(
+        ev,
+        [
+            Event::Viewer(ViewerAction::Open("https://h/a;b".into())),
+            Event::Viewer(ViewerAction::Clipboard("hello".into())),
+            Event::Viewer(ViewerAction::Folder("file://host/tmp".into())),
+        ]
+    );
     assert_eq!(t.folder(), Some("file://host/tmp"));
     assert_eq!(t.prompt_mark(), Some('A'));
     // the bell

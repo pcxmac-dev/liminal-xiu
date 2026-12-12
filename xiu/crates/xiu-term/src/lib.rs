@@ -43,7 +43,7 @@ pub use dispatch::{
 pub use term::{
     Charset, Config, Counts, Cursor, CursorShape, EVENTS_BYTES_MAX, EVENTS_MAX, Event, MAX_COLS,
     MAX_ROWS, MIN_COLS, MIN_ROWS, Modes, MouseMode, REP_CELLS_PER_BYTE, REPLIES_MAX, Saved, Shape,
-    TabKind, Term, Theme, palette,
+    TabKind, Term, Theme, ViewerAction, palette,
 };
 
 impl Term {
