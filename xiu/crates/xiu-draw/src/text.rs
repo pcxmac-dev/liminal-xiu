@@ -734,10 +734,10 @@ mod tests {
         for n in [1, 3] {
             text.upload_rows(device, queue, &cache, size, 3, [(1, make_row(n, 1, 1.))]);
             let actual = read_buffer(&text);
-            for i in 0..3 {
+            for (i, slot) in text.slots.iter().enumerate().take(3) {
                 let (count, value) = if i == 1 { (n, 1.) } else { (1, 0.) };
                 let expected = terminal_batches(size, make_row(count, i, value)).0;
-                let offset = text.slots[i].start as usize;
+                let offset = slot.start as usize;
                 assert_eq!(
                     &actual[offset..offset + expected.len()],
                     expected,
