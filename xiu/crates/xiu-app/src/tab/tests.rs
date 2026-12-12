@@ -310,6 +310,43 @@ fn show_once_opens_the_first_child_and_ignores_other_ids() {
 }
 
 struct FailSession(OnceStarter);
+
+#[test]
+fn removal_and_successful_restart_release_the_registry_session() {
+    let (first, ports) = stand_in(Kind::Linux, stdio::sink());
+    let (wakes, events) = wake_channel();
+    let mut surfaces = Surfaces::default();
+    let mut keyboard = crate::keyboard::Keyboard::default();
+    surfaces
+        .show(
+            true,
+            SIZE,
+            &first,
+            wakes.clone(),
+            Instant::now(),
+            &mut keyboard,
+        )
+        .unwrap();
+    let session = surfaces.tab.as_ref().unwrap().session.clone();
+    assert_eq!(Arc::strong_count(&session), 3, "tab, registry and test");
+    ports.output.send(Vec::new()).unwrap();
+    ports.exit.send(Ended::Exit(0)).unwrap();
+    while !surfaces.tab.as_ref().unwrap().ended() {
+        received(&events);
+        surfaces.tab.as_mut().unwrap().take_wake(0);
+    }
+    let (replacement, new_ports) = stand_in(Kind::Linux, stdio::sink());
+    surfaces.restart(SIZE, &replacement, wakes).unwrap();
+    assert_eq!(Arc::strong_count(&session), 1);
+    drop(session);
+    received(&ports.closed);
+    let session = surfaces.tab.as_ref().unwrap().session.clone();
+    assert_eq!(Arc::strong_count(&session), 3);
+    surfaces.remove_tab();
+    assert_eq!(Arc::strong_count(&session), 1);
+    drop(session);
+    received(&new_ports.closed);
+}
 impl Starter for FailSession {
     fn start(&self, size: Size) -> Result<Started, StartError> {
         self.0.start(size)

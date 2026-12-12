@@ -16,6 +16,8 @@
 //! the triangle showed or hid Windows 11-style caption buttons Xiu drew in the top-right corner;
 //! they are gone.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,7 @@ use crate::input::{
     show_cursor,
 };
 use crate::keyboard::{Keyboard, Route, Stroke, consume_closing_edge};
+use crate::tab::shutdown::{Budget, Sessions, Shutdown};
 use crate::tab::{
     StartError, Starter, SystemStarter, Tab,
     io::{self, CloseAction, CloseTarget},
@@ -82,6 +85,7 @@ pub(crate) struct Surfaces {
     pub(crate) tab: Option<Tab>,
     pub(crate) front: Front,
     attempted: bool,
+    sessions: Sessions,
     menu: Option<Menu>,
 }
 
@@ -97,10 +101,31 @@ impl Surfaces {
     ) -> Result<(), StartError> {
         if shown && !self.attempted {
             self.attempted = true;
-            self.tab = Some(Tab::start(1, size, starter, wakes, epoch, keyboard)?);
+            let tab = Tab::start(1, size, starter, wakes, epoch, keyboard)?;
+            self.sessions.register(tab.id, &tab.session);
+            self.tab = Some(tab);
             self.front = Front::Tab;
         }
         Ok(())
+    }
+
+    pub(crate) fn restart<P: Send + Sync + 'static>(
+        &mut self,
+        size: Size,
+        starter: &dyn Starter,
+        wakes: WakeSender<P>,
+    ) -> Result<(), StartError> {
+        if let Some(tab) = &mut self.tab {
+            tab.restart(size, starter, wakes)?;
+            self.sessions.register(tab.id, &tab.session);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_tab(&mut self) {
+        if let Some(tab) = self.tab.take() {
+            self.sessions.remove(tab.id);
+        }
     }
 
     pub(crate) fn get_mut(&mut self, id: u64) -> Option<&mut Tab> {
@@ -190,12 +215,18 @@ fn change_title(last: &mut String, title: String, set: impl FnOnce(&str)) {
 struct Xiu<P = EventLoopProxy<UserEvent>> {
     /// Workers clone this handle when their tab or command queue is attached.
     events: WakeSender<P>,
-    store: Box<dyn PlaceStore>,
+    store: Rc<dyn PlaceStore>,
+    #[cfg(windows)]
+    end_subclass: Option<os::EndSubclass>,
+    #[cfg(windows)]
+    end_complete: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    shutdown: Option<Shutdown>,
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     /// The place to keep, followed as the window moves, resizes, maximises and minimises.
-    tracker: PlaceTracker,
+    tracker: Rc<Cell<PlaceTracker>>,
     /// How the window comes on the screen.
     plan: RevealPlan,
     /// Whether the window is cloaked now (Windows).
@@ -246,11 +277,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     ) -> Self {
         Xiu {
             events,
-            store,
+            store: Rc::from(store),
+            #[cfg(windows)]
+            end_subclass: None,
+            #[cfg(windows)]
+            end_complete: Arc::default(),
+            #[cfg(unix)]
+            shutdown: None,
             order,
             window: None,
             renderer: None,
-            tracker: PlaceTracker::default(),
+            tracker: Rc::default(),
             plan: RevealPlan::new(false, false),
             cloaked: false,
             revealed: false,
@@ -311,6 +348,8 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn fail(&mut self, event_loop: &ActiveEventLoop, code: i32, diagnostic: &str) {
         log::error!("{}", diagnostic.replace('\n', " "));
+        #[cfg(windows)]
+        self.end_subclass.take();
         self.renderer = None;
         self.window = None;
         notice::error(APP_TITLE, diagnostic);
@@ -385,7 +424,33 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if let Ok(at) = window.outer_position() {
             let _ = self.pointer.window_at(f64::from(at.x), f64::from(at.y));
         }
-        self.tracker = PlaceTracker::new(place);
+        self.tracker.set(PlaceTracker::new(place));
+        #[cfg(windows)]
+        {
+            let sessions = self.surfaces.sessions.clone();
+            let store = self.store.clone();
+            let tracker = self.tracker.clone();
+            let wakes = self.events.clone();
+            let complete = self.end_complete.clone();
+            let started = Cell::new(false);
+            match os::EndSubclass::install(&window, move || {
+                if started.replace(true) {
+                    return;
+                }
+                let clock = Instant::now();
+                let mut plan = Shutdown::start(&sessions, Budget::Windows, Duration::ZERO, || {
+                    save_placement(&*store, tracker.get());
+                });
+                while let Some(at) = plan.tick(clock.elapsed()) {
+                    std::thread::sleep(at.saturating_sub(clock.elapsed()));
+                }
+                complete.store(true, std::sync::atomic::Ordering::Release);
+                wakes.send(UserEvent::EndSession);
+            }) {
+                Ok(hook) => self.end_subclass = Some(hook),
+                Err(_) => log::warn!("end-session: window hook unavailable"),
+            }
+        }
         self.plan = RevealPlan::new(place.is_some_and(|p| p.maximised), self.cloaked);
         if self.plan.show_cloaked_before_first_frame {
             window.set_visible(true);
@@ -875,13 +940,15 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         };
         let size = window.inner_size();
-        self.tracker.observe(Observed {
+        let mut tracker = self.tracker.get();
+        tracker.observe(Observed {
             position: (pos.x, pos.y),
             size: (size.width, size.height),
             minimised: window.is_minimized().unwrap_or(false),
             maximised: os::is_maximised(window),
             scale: window.scale_factor(),
         });
+        self.tracker.set(tracker);
     }
 
     fn close(&mut self, event_loop: &ActiveEventLoop) {
@@ -918,7 +985,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn finish_close(&mut self, event_loop: &ActiveEventLoop, target: CloseTarget) {
         self.surfaces.front = Front::Root;
         self.transfer_owner();
-        self.surfaces.tab = None;
+        self.surfaces.remove_tab();
         if target == CloseTarget::Tab {
             if let Some(shell) = &mut self.shell {
                 shell.set_overlay(true);
@@ -926,12 +993,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             self.after(event_loop, Effect::Redraw);
             return;
         }
-        if let Some(place) = self.tracker.to_keep() {
-            match self.store.save(&place) {
-                Ok(()) => log::info!("kept the window place {place:?}"),
-                Err(e) => log::warn!("the window place could not be kept: {e}"),
-            }
-        }
+        save_placement(&*self.store, self.tracker.get());
+        #[cfg(windows)]
+        self.end_subclass.take();
         self.renderer = None;
         self.window = None;
         event_loop.exit();
@@ -1178,9 +1242,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             }
             TabKey::Program => {
                 if self.program_stroke(now, &stroke)
-                    && let (Some(size), Some(tab)) = (self.size(), &mut self.surfaces.tab)
+                    && let Some(size) = self.size()
                 {
-                    if let Err(e) = tab.restart(size, &SystemStarter, self.events.clone()) {
+                    if let Err(e) = self
+                        .surfaces
+                        .restart(size, &SystemStarter, self.events.clone())
+                    {
                         self.tell_in_root(&[e.notice()]);
                     }
                     self.after(event_loop, Effect::Redraw);
@@ -1207,9 +1274,37 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 }
 
+fn save_placement(store: &dyn PlaceStore, tracker: PlaceTracker) {
+    if let Some(place) = tracker.to_keep() {
+        match store.save(&place) {
+            Ok(()) => log::info!("kept the window place {place:?}"),
+            Err(e) => log::warn!("the window place could not be kept: {e}"),
+        }
+    }
+}
+
 impl ApplicationHandler<UserEvent> for Xiu {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        #[cfg(unix)]
+        if self.shutdown.is_some() {
+            return;
+        }
         match event {
+            UserEvent::EndSession => {
+                #[cfg(windows)]
+                if self.end_complete.load(std::sync::atomic::Ordering::Acquire) {
+                    event_loop.exit();
+                }
+                #[cfg(unix)]
+                {
+                    self.shutdown = Some(Shutdown::start(
+                        &self.surfaces.sessions,
+                        Budget::Sigterm,
+                        self.started.elapsed(),
+                        || save_placement(&*self.store, self.tracker.get()),
+                    ));
+                }
+            }
             UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => {
                 if let Some(target) = self.tab_wake(tab) {
                     self.finish_close(event_loop, target);
@@ -1231,6 +1326,14 @@ impl ApplicationHandler<UserEvent> for Xiu {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(unix)]
+        if let Some(plan) = &mut self.shutdown {
+            match plan.tick(self.started.elapsed()) {
+                Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(self.started + at)),
+                None => event_loop.exit(),
+            }
+            return;
+        }
         if self.window.is_some()
             && !self.revealed
             && self.exit_code == 0
@@ -1278,6 +1381,10 @@ impl ApplicationHandler<UserEvent> for Xiu {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        #[cfg(unix)]
+        if self.shutdown.is_some() {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => {
                 log::debug!("close requested");
@@ -1483,6 +1590,10 @@ pub fn run(animation: bool) -> i32 {
     let events = WakeSender::new(event_loop.create_proxy(), |p, event| {
         p.send_event(event).is_ok()
     });
+    #[cfg(unix)]
+    let _sigterm = os::sigterm::install(events.clone()).map_err(|_| {
+        log::warn!("end-session: signal bridge unavailable");
+    });
     let mut xiu = Xiu::new(events, store, order, animation);
     if let Err(e) = event_loop.run_app(&mut xiu) {
         log::error!("the event loop ended with an error: {e}");
@@ -1530,6 +1641,7 @@ mod tests {
             front: Front::Tab,
             tab: Some(tab),
             menu: None,
+            sessions: Sessions::default(),
         };
         x.transfer_owner();
         x

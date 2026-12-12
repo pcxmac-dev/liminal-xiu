@@ -639,7 +639,12 @@ fn idle_closes_at_once_and_busy_unknown_or_opaque_wait_for_an_answer() {
         let window = h.tab.widget.as_ref().unwrap();
         assert_eq!(window.title_lines[0], "Tab 1");
         assert!(window.title_lines[1].contains(expected));
-        assert!(window.items.iter().all(|i| i.scope == xiu_core::menu::Scope::Window));
+        assert!(
+            window
+                .items
+                .iter()
+                .all(|i| i.scope == xiu_core::menu::Scope::Window)
+        );
         h.tab.widget.as_mut().unwrap().focus = 2;
         h.tab.request_close(7, CloseTarget::Tab);
         h.tab.request_close(10007, CloseTarget::Window);
@@ -691,6 +696,35 @@ fn busy(h: &Harness) {
         pid: 72,
         name: "editor".into(),
     }]);
+}
+
+#[test]
+fn an_unscheduled_close_leaves_a_retryable_notice_in_the_tabs_chrome() {
+    use crate::tab::closing::Hangup;
+    use xiu_core::menu::{Identity, Reserved};
+    for (from, words) in [
+        (Hangup::Requested, "could not begin its close"),
+        (Hangup::AfterExit, "could not close"),
+    ] {
+        let mut h = Harness::new(Kind::Linux);
+        busy(&h);
+        h.tab.request_close(0, CloseTarget::Window);
+        h.tab
+            .hangup_result(from, Err(std::io::ErrorKind::WouldBlock.into()));
+        assert_eq!(h.tab.close_target(), None);
+        let notice = h.tab.widget.as_ref().unwrap();
+        assert_eq!(notice.identity, Identity::Reserved(Reserved::Notice));
+        assert!(notice.title_lines[0].contains(words));
+        assert_eq!(notice.items[0].action, Action::Ok);
+        assert_eq!(notice.items[0].scope, xiu_core::menu::Scope::Tab);
+        h.tab.answer_widget(1, Action::Ok);
+        assert!(h.tab.widget.is_none());
+        h.tab.request_close(2, CloseTarget::Tab);
+        assert_eq!(
+            h.tab.widget.as_ref().unwrap().identity,
+            Identity::Reserved(Reserved::End)
+        );
+    }
 }
 
 #[test]

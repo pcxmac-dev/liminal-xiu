@@ -41,6 +41,9 @@ png.workspace = true
 # pasting text natively (Ctrl+V, Shift+Insert): the clipboard's text only, no images (0.22.1)
 arboard = { version = "3", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -52,6 +55,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

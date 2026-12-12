@@ -38,7 +38,33 @@ fn action(choice: Choice) -> Action {
     }
 }
 
+pub(super) enum Hangup {
+    Requested,
+    AfterExit,
+}
+
 impl Tab {
+    /// Session::close may fail to schedule its closer. Leave the tab in place
+    /// and discard the failed request so a subsequent close can retry.
+    pub(super) fn hangup_result(&mut self, from: Hangup, result: std::io::Result<()>) {
+        match result {
+            Err(e) => {
+                self.close = None;
+                self.show_widget(question::notice(match from {
+                    Hangup::Requested => {
+                        "The tab could not begin its close. Close again to retry.".into()
+                    }
+                    Hangup::AfterExit => format!("The tab could not close ({}).", e.kind()),
+                }));
+            }
+            Ok(()) if matches!(from, Hangup::Requested) => {
+                self.life.close_asked();
+                self.poll_left_at = None;
+            }
+            Ok(()) => {}
+        }
+    }
+
     fn runs(&self) -> Runs {
         let besides = besides_shell(self.session.running().as_deref(), self.session.pid());
         let opaque = is_opaque(&self.profile).then_some(self.profile.as_str());
@@ -175,15 +201,7 @@ impl Tab {
                 if c.answer == "close-now" {
                     c.how = "close-event";
                 }
-                if self.session.close().is_err() {
-                    self.close = None;
-                    self.show_widget(question::notice(
-                        "The tab could not begin its close. Close again to retry.",
-                    ));
-                } else {
-                    self.life.close_asked();
-                    self.poll_left_at = None;
-                }
+                self.hangup_result(Hangup::Requested, self.session.close());
             }
             Act::EndForcibly => {
                 c.how = "forced-at-your-order";

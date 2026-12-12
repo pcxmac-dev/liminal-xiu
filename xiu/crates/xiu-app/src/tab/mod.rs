@@ -2,6 +2,7 @@
 mod closing;
 pub(crate) mod io;
 pub(crate) mod scroll;
+pub(crate) mod shutdown;
 mod start;
 #[cfg(test)]
 pub(super) mod tests;
@@ -258,14 +259,7 @@ impl Tab {
 
     fn act(&mut self, action: Do, now: u64) {
         match action {
-            Do::ClosePty => {
-                if let Err(e) = self.session.close() {
-                    self.show_widget(question::notice(format!(
-                        "The tab could not close ({}).",
-                        e.kind()
-                    )));
-                }
-            }
+            Do::ClosePty => self.hangup_result(closing::Hangup::AfterExit, self.session.close()),
             Do::AskLeftBehind(names) => {
                 self.poll_left_at = Some(now.saturating_add(500));
                 if self.close.is_none() {

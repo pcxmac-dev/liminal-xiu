@@ -11,6 +11,8 @@ pub enum UserEvent {
     PtyOutput { tab: u64 },
     /// R4: the waiter has the child's raw platform status.
     ChildExited { tab: u64, status: i32 },
+    /// The operating system is ending the session.
+    EndSession,
     /// Request a redraw.
     Wake,
 }
@@ -22,6 +24,7 @@ impl UserEvent {
             Self::Command { .. } => "Command",
             Self::PtyOutput { .. } => "PtyOutput",
             Self::ChildExited { .. } => "ChildExited",
+            Self::EndSession => "EndSession",
             Self::Wake => "Wake",
         }
     }
@@ -75,6 +78,7 @@ mod tests {
                 },
                 "ChildExited",
             ),
+            (UserEvent::EndSession, "EndSession"),
             (UserEvent::Wake, "Wake"),
         ] {
             sendable(event);

@@ -188,6 +188,49 @@ mod controls_source {
     const WINDOW: &str = include_str!("window.rs");
     const WEB: &str = include_str!("web.rs");
 
+    #[test]
+    fn session_end_hooks_use_the_bounded_planner_and_restore_the_window_procedure() {
+        let window = flat(&code(WINDOW)).replace(' ', "");
+        let os = flat(&code(include_str!("os.rs"))).replace(' ', "");
+        let open = window
+            .split_once("fnopen(")
+            .unwrap()
+            .1
+            .split_once("self.window=Some(window)")
+            .unwrap()
+            .0;
+        for pin in [
+            "os::EndSubclass::install(",
+            "Shutdown::start(",
+            "Budget::Windows",
+            "complete.store(true,",
+            "wakes.send(UserEvent::EndSession)",
+        ] {
+            assert!(open.contains(pin), "missing {pin}");
+        }
+        let close = window.split_once("fnfinish_close(").unwrap().1;
+        assert!(
+            close.find("self.end_subclass.take()").unwrap()
+                < close.find("self.window=None").unwrap()
+        );
+        assert!(window.contains("UserEvent::EndSession=>{"));
+        assert!(window.contains("os::sigterm::install(events.clone())"));
+        assert!(os.contains("SetWindowSubclass(handle,Some(procedure),1,0)"));
+        assert!(os.contains("EndMsg::Forward=>unsafe{DefSubclassProc(window,msg,wparam,lparam)}"));
+        assert!(os.contains("implDropforEndSubclass{fndrop(&mutself){ifletSome(window)=hwnd(&self.0){unsafe{RemoveWindowSubclass(window,Some(procedure),1)};"));
+        let handler = os
+            .split_once("fnon_term(_:libc::c_int){")
+            .unwrap()
+            .1
+            .split_once("fnpipe()")
+            .unwrap()
+            .0;
+        assert_eq!(
+            handler,
+            "RECEIVED.store(true,Ordering::Release);unsafe{libc::write(WRITE.load(Ordering::Relaxed),[1_u8].as_ptr().cast(),1)};}"
+        );
+    }
+
     /// The source with its line breaks and indentation folded to single spaces.
     fn flat(source: &str) -> String {
         source.split_whitespace().collect::<Vec<_>>().join(" ")

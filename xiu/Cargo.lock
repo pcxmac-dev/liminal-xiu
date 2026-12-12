@@ -3387,6 +3387,7 @@ dependencies = [
  "lhtml-image",
  "lhtml-resource",
  "lhtml-text",
+ "libc",
  "log",
  "png",
  "read-fonts 0.37.0",
