@@ -198,6 +198,7 @@ impl RowCache {
                 sb.get((abs - sb.first_abs()) as usize).unwrap(),
                 term.widths(),
                 &mut Tables {
+                    widths: term.widths(),
                     clusters: &mut self.tables.clusters,
                     extras: &mut self.tables.extras,
                     links: &mut self.tables.links,
