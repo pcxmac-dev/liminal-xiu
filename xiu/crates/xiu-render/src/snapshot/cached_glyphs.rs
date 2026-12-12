@@ -358,7 +358,7 @@ fn prompt_reuses_preloaded_cells_across_page_churn_and_scale_changes() {
     let target_view = target.create_view(&Default::default());
     let view = View {
         rows: vec![ViewRow {
-            text: "$\u{e0b0}".into(),
+            text: "$x\u{e0b0}".into(),
             kind: LineKind::Input,
         }],
         cursor: None,

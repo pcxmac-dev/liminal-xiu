@@ -27,6 +27,7 @@ use xiu_core::grid::{CellSize, Margins, fit_surface};
 use xiu_core::shell::View;
 
 pub mod backdrop;
+mod builtin;
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 mod cells;

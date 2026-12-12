@@ -17,7 +17,7 @@ use xiu_term::Term;
 
 use crate::backdrop::Backdrop;
 use crate::cells::{CellLayers, CellLook, prepare_cells};
-use crate::glyphs::{Face, GlyphSource, bitmap_for, strike, terminal_key};
+use crate::glyphs::{Face, GlyphSource, bitmap_for, key_for, strike};
 use crate::toggle;
 use crate::view_term::ViewTerm;
 
@@ -493,9 +493,7 @@ impl Painter {
                         glyph.width,
                         glyph.face,
                         || {
-                            let source = glyphs.source_for(grapheme, glyph.face);
-                            let mut key = terminal_key(strike, grapheme, cell_px, source);
-                            key.kind = glyphs.kind(grapheme);
+                            let key = key_for(glyphs, strike, grapheme, cell_px, glyph.face);
                             #[cfg(all(test, not(target_arch = "wasm32")))]
                             {
                                 self.cache_lookups += 1;

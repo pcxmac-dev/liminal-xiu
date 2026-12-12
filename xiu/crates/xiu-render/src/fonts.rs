@@ -533,30 +533,13 @@ impl FontGlyphs {
         if right == 0 {
             return None;
         }
-        if ch >= '\u{e0b0}' {
-            // Fit the separator's ink to all four cell edges, including thin tips
-            // when reducing a larger source. Ignore its bearings and line gap.
-            let (iw, ih) = (right - left, bottom - top);
-            for y in 0..h {
-                for x in 0..w {
-                    let mut peak = 0;
-                    for sy in top + y * ih / h..top + ((y + 1) * ih).div_ceil(h) {
-                        for sx in left + x * iw / w..left + ((x + 1) * iw).div_ceil(w) {
-                            peak = peak.max(coverage(image, sy * sw + sx));
-                        }
-                    }
-                    out[y * w + x] = peak;
-                }
-            }
-        } else {
-            let x0 = (w as i32 - sw as i32) / 2;
-            let y0 = self.baseline - p.top;
-            for y in top..bottom {
-                for x in left..right {
-                    let (tx, ty) = (x0 + x as i32, y0 + y as i32);
-                    if (0..w as i32).contains(&tx) && (0..h as i32).contains(&ty) {
-                        out[ty as usize * w + tx as usize] = coverage(image, y * sw + x);
-                    }
+        let x0 = (w as i32 - sw as i32) / 2;
+        let y0 = self.baseline - p.top;
+        for y in top..bottom {
+            for x in left..right {
+                let (tx, ty) = (x0 + x as i32, y0 + y as i32);
+                if (0..w as i32).contains(&tx) && (0..h as i32).contains(&ty) {
+                    out[ty as usize * w + tx as usize] = coverage(image, y * sw + x);
                 }
             }
         }
@@ -1727,52 +1710,30 @@ mod tests {
     }
 
     #[test]
-    fn powerline_uses_grid_then_covering_mono_then_procedure_and_fills_the_cell() {
+    fn powerline_pictograms_use_the_grid_then_a_covering_mono_then_the_procedure() {
         use crate::glyphs::{GlyphSource, powerline};
         let mut db = fontdb::Database::new();
         for (name, codepoint, right) in [
-            ("Symbols Nerd Font", '\u{e0b0}', false),
-            ("JetBrainsMono Nerd Font", '\u{e0b3}', true),
-            ("JetBrainsMono Nerd Font Propo", '\u{e0b2}', false),
-            ("A Mono PL", '\u{e0b0}', false),
-            ("B Mono NF", '\u{e0b1}', false),
-            ("Grid", '\u{e0b0}', true),
+            ("Symbols Nerd Font", '\u{e0a0}', false),
+            ("JetBrainsMono Nerd Font Propo", '\u{e0a2}', false),
+            ("A Mono PL", '\u{e0a0}', false),
+            ("B Mono NF", '\u{e0a1}', false),
+            ("Grid", '\u{e0a0}', true),
         ] {
             db.load_font_data(test_font(name, codepoint, false, Some(right)));
         }
         let fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
-        let font = FontGlyphs::new(fonts, Some("Grid".into()), 1., "fixtures");
+        let mut font = FontGlyphs::new(fonts, Some("Grid".into()), 1., "fixtures");
+        for (ch, family) in [('\u{e0a0}', "Grid"), ('\u{e0a1}', "B Mono NF")] {
+            let (id, _, _) = font.powerline_glyph(ch, Face::Regular).unwrap();
+            assert_eq!(font.fonts.db().face(id).unwrap().families[0].0, family);
+        }
+        assert!(font.powerline_glyph('\u{e0a2}', Face::Regular).is_none());
         let mut source = Layered::new(Some(font), MissingBoxes::new(1.));
         for (w, h) in [(19, 27), (3, 3)] {
-            let right = source.rasterize("\u{e0b0}", w, h);
-            let left = source.rasterize("\u{e0b1}", w, h);
-            let width = usize::from(w);
-            for mask in [&right, &left] {
-                assert!(mask[..width].iter().any(|&p| p > 0));
-                assert!(mask[mask.len() - width..].iter().any(|&p| p > 0));
-                assert!(mask.chunks(width).any(|row| row[0] > 0));
-                assert!(mask.chunks(width).any(|row| row[width - 1] > 0));
-            }
-            let edge_ink = |mask: &[u8], col| {
-                mask.chunks(width)
-                    .map(|row| u32::from(row[col]))
-                    .sum::<u32>()
-            };
-            assert!(
-                edge_ink(&right, 0) > edge_ink(&right, width - 1),
-                "grid face"
-            );
-            assert!(
-                edge_ink(&left, 0) < edge_ink(&left, width - 1),
-                "covering Mono NF"
-            );
             assert_eq!(
-                source.rasterize("\u{e0b2}", w, h),
-                powerline("\u{e0b2}", w, h).unwrap()
-            );
-            assert_eq!(
-                source.rasterize("\u{e0b3}", w, h),
-                powerline("\u{e0b3}", w, h).unwrap()
+                source.rasterize("\u{e0a2}", w, h),
+                powerline("\u{e0a2}", w, h).unwrap()
             );
         }
     }
@@ -1784,7 +1745,7 @@ mod tests {
             let mut db = fontdb::Database::new();
             db.load_font_data(test_font("Grid", '0', false, Some(true)));
             if let Some(right) = symbol {
-                db.load_font_data(test_font("Installed NF", '\u{e0b1}', false, Some(right)));
+                db.load_font_data(test_font("Installed NF", '\u{e0a1}', false, Some(right)));
             }
             Layered::new(
                 Some(FontGlyphs::new(
@@ -1801,8 +1762,8 @@ mod tests {
         let mut replaced = system(Some(false));
         assert_eq!(absent.grid_face(), installed.grid_face());
         assert_eq!(absent.source("0"), installed.source("0"));
-        assert_ne!(absent.source("\u{e0b1}"), installed.source("\u{e0b1}"));
-        assert_ne!(installed.source("\u{e0b1}"), replaced.source("\u{e0b1}"));
+        assert_ne!(absent.source("\u{e0a1}"), installed.source("\u{e0a1}"));
+        assert_ne!(installed.source("\u{e0a1}"), replaced.source("\u{e0a1}"));
     }
 
     /// Fonts with a COLR table to draw emoji with: the files XIU_TEST_FONTS names (paths as the

@@ -13,6 +13,7 @@
 
 use xiu_glyphs::{Bitmap, Glyph, GlyphKey, Kind, RasterVersion, Strike, face_hash};
 
+use crate::builtin;
 use xiu_core::grid::CellSize;
 
 /// Version of terminal bitmaps in the shared glyph cache. Bump for changes to
@@ -64,8 +65,8 @@ pub trait GlyphSource {
         (face_hash(std::any::type_name::<Self>().as_bytes()), 0)
     }
     /// Identity of the sources selected for this grapheme at the current scale.
-    fn source(&mut self, _grapheme: &str) -> [u8; 32] {
-        self.grid_face().0
+    fn source(&mut self, grapheme: &str) -> [u8; 32] {
+        builtin_digest(grapheme).unwrap_or_else(|| self.grid_face().0)
     }
     fn source_for(&mut self, grapheme: &str, _face: Face) -> [u8; 32] {
         self.source(grapheme)
@@ -214,7 +215,8 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
             .map_or_else(|| self.fallback.grid_face(), FontSource::grid_face)
     }
     fn source(&mut self, grapheme: &str) -> [u8; 32] {
-        self.source_for(grapheme, Face::Regular)
+        // Native warm-pack validation asks for the regular source before the painter exists.
+        builtin_digest(grapheme).unwrap_or_else(|| self.source_for(grapheme, Face::Regular))
     }
     fn source_for(&mut self, grapheme: &str, face: Face) -> [u8; 32] {
         self.resolved.resolve(grapheme, face, || {
@@ -390,6 +392,27 @@ pub(crate) fn terminal_key(
     }
 }
 
+fn builtin_digest(grapheme: &str) -> Option<[u8; 32]> {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    builtin::character(grapheme).map(|_| *DIGEST.get_or_init(|| face_hash(b"xiu-builtin-v1")))
+}
+
+/// Select the atlas kind and bitmap identity before consulting any font or canvas.
+pub(crate) fn key_for(
+    source: &mut dyn GlyphSource,
+    strike: Strike,
+    grapheme: &str,
+    cell: [u16; 2],
+    face: Face,
+) -> GlyphKey {
+    if let Some(digest) = builtin_digest(grapheme) {
+        return terminal_key(strike, grapheme, cell, digest);
+    }
+    let mut key = terminal_key(strike, grapheme, cell, source.source_for(grapheme, face));
+    key.kind = source.kind(grapheme);
+    key
+}
+
 #[cfg(all(test, feature = "page", not(target_arch = "wasm32")))]
 pub(crate) fn bitmap(
     source: &mut dyn GlyphSource,
@@ -413,6 +436,14 @@ pub(crate) fn bitmap_for(
         return None;
     };
     let (width, height) = (*width, *height);
+    if let Some(ch) = builtin::character(grapheme) {
+        let scale = f64::from_bits(key.strike.scale_bits);
+        return Some(mask_bitmap(
+            builtin::coverage(ch, width, height, scale)?,
+            width,
+            height,
+        ));
+    }
     Some(source.draw_bitmap_for(grapheme, width, height, face))
 }
 
@@ -432,52 +463,24 @@ pub fn solid(width: u16, height: u16) -> Vec<u8> {
 }
 
 pub(crate) fn is_powerline(text: &str) -> bool {
-    matches!(
-        text,
-        "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0b0}" | "\u{e0b1}" | "\u{e0b2}" | "\u{e0b3}"
-    )
+    matches!(text, "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}")
 }
 
-/// Branch, line number and lock pictograms, and separators spanning the physical cell.
+/// Branch, line number and lock pictograms.
 /// Called only after the available fonts have missed the grapheme.
 pub fn powerline(grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
     // Each byte describes one row of an original eight-pixel pictogram.
-    let rows: Option<[u8; 8]> = match grapheme {
-        "\u{e0a0}" => Some([0x60, 0x60, 0x26, 0x26, 0x2c, 0x38, 0x60, 0x60]),
-        "\u{e0a1}" => Some([0, 0x88, 0x88, 0x8e, 0x8a, 0xea, 0, 0]),
-        "\u{e0a2}" => Some([0x18, 0x24, 0x24, 0x7e, 0x7e, 0x66, 0x7e, 0]),
-        _ => None,
-    };
-    if let Some(rows) = rows {
-        let (w, h) = (usize::from(width), usize::from(height));
-        let mut pixels = vec![0; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                if rows[y * 8 / h] & (0x80 >> (x * 8 / w)) != 0 {
-                    pixels[y * w + x] = 255;
-                }
-            }
-        }
-        return Some(pixels);
-    }
-    let (left, outline) = match grapheme {
-        "\u{e0b0}" => (false, false),
-        "\u{e0b1}" => (false, true),
-        "\u{e0b2}" => (true, false),
-        "\u{e0b3}" => (true, true),
+    let rows: [u8; 8] = match grapheme {
+        "\u{e0a0}" => [0x60, 0x60, 0x26, 0x26, 0x2c, 0x38, 0x60, 0x60],
+        "\u{e0a1}" => [0, 0x88, 0x88, 0x8e, 0x8a, 0xea, 0, 0],
+        "\u{e0a2}" => [0x18, 0x24, 0x24, 0x7e, 0x7e, 0x66, 0x7e, 0],
         _ => return None,
     };
     let (w, h) = (usize::from(width), usize::from(height));
     let mut pixels = vec![0; w * h];
-    let half = h.saturating_sub(1) / 2;
-    let stroke = w.div_ceil(half.max(1)).max(w.div_ceil(10));
     for y in 0..h {
-        let edge = (w.saturating_sub(1) * y.min(h - 1 - y) + half / 2)
-            .checked_div(half)
-            .unwrap_or(w.saturating_sub(1));
         for x in 0..w {
-            let u = if left { w - 1 - x } else { x };
-            if u <= edge && (!outline || edge - u < stroke) {
+            if rows[y * 8 / h] & (0x80 >> (x * 8 / w)) != 0 {
                 pixels[y * w + x] = 255;
             }
         }
@@ -533,7 +536,9 @@ mod tests {
             ("a", [8, 16]),
             ("a\u{301}", [8, 16]),
             ("修", [16, 16]),
-            ("\u{e0b0}", [8, 16]),
+            ("\u{e0a0}", [8, 16]),
+            ("\u{e0a1}", [8, 16]),
+            ("\u{e0a2}", [8, 16]),
             (&long, [8, 16]),
         ] {
             let base_source = [0u8; 32]; // StubFont::source, before terminal faces.
@@ -559,15 +564,8 @@ mod tests {
                 synthetic_bold: false,
                 oblique_degrees_bits: 0,
             };
-            assert_eq!(
-                terminal_key(
-                    strike(&source, 1.),
-                    g,
-                    cell,
-                    source.source_for(g, Face::Regular)
-                ),
-                old
-            );
+            let strike = strike(&source, 1.);
+            assert_eq!(key_for(&mut source, strike, g, cell, Face::Regular), old);
         }
     }
 
@@ -628,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn powerline_fallback_spans_the_cell_and_defers_to_an_installed_glyph() {
+    fn powerline_pictograms_defer_to_an_installed_glyph() {
         let icons = ["\u{e0a0}", "\u{e0a1}", "\u{e0a2}"].map(|s| powerline(s, 8, 8).unwrap());
         assert_eq!(
             icons.iter().collect::<std::collections::HashSet<_>>().len(),
@@ -641,28 +639,54 @@ mod tests {
         );
         let mut source = Layered::new(
             Some(StubFont {
-                has: &["\u{e0b0}"],
+                has: &["\u{e0a0}"],
                 scale: 1.0,
                 ..Default::default()
             }),
             MissingBoxes::new(1.0),
         );
-        assert_eq!(source.rasterize("\u{e0b0}", 5, 5), vec![0xee; 25]);
-        for (right, left, outline) in [
-            ("\u{e0b0}", "\u{e0b2}", false),
-            ("\u{e0b1}", "\u{e0b3}", true),
-        ] {
-            let a = powerline(right, 5, 5).unwrap();
-            let b = source.rasterize(left, 5, 5);
-            for y in 0..5 {
-                for x in 0..5 {
-                    assert_eq!(a[5 * y + x], b[5 * y + 4 - x]);
+        assert_eq!(source.rasterize("\u{e0a0}", 5, 5), vec![0xee; 25]);
+        for (g, icon) in [("\u{e0a1}", &icons[1]), ("\u{e0a2}", &icons[2])] {
+            assert_eq!(&source.rasterize(g, 8, 8), icon);
+        }
+    }
+
+    #[test]
+    fn builtin_key_and_bitmap_bypass_fonts_and_canvas() {
+        let mut native = Layered::new(Some(StubFont::default()), MissingBoxes::new(1.));
+        let mut canvas = StubCanvas::default();
+        for source in [&mut native as &mut dyn GlyphSource, &mut canvas] {
+            let strike = strike(source, 1.5);
+            for (start, end) in [(0x2500, 0x259f), (0x2800, 0x28ff), (0xe0b0, 0xe0bf)] {
+                for code in start..=end {
+                    let ch = char::from_u32(code).unwrap();
+                    let g = ch.to_string();
+                    let key = key_for(source, strike, &g, [11, 19], Face::Bold);
+                    assert_eq!(
+                        key,
+                        terminal_key(strike, &g, [11, 19], face_hash(b"xiu-builtin-v1"))
+                    );
+                    assert_eq!(
+                        bitmap_for(source, &g, &key, Face::Bold)
+                            .unwrap()
+                            .pixels
+                            .as_ref(),
+                        &builtin::coverage(ch, 11, 19, 1.5).unwrap()[..]
+                    );
+                    // The native warm validator must recognize exactly this source on restart.
+                    assert_eq!(source.source(&g), face_hash(b"xiu-builtin-v1"));
                 }
             }
-            assert_eq!((a[0], a[4], a[14], a[20]), (255, 0, 255, 255));
-            assert_eq!(a[10], if outline { 0 } else { 255 });
-            assert!(powerline(right, 0, 0).unwrap().is_empty());
         }
+        assert_eq!(native.font().unwrap().shapes, 0);
+        assert!(canvas.drew.is_empty());
+        assert_eq!(canvas.kinds.get(), 0);
+        let strike = strike(&native, 1.);
+        for g in ["\u{e0a0}", "\u{e0a1}", "\u{e0a2}", "─\u{301}"] {
+            let key = key_for(&mut native, strike, g, [11, 19], Face::Regular);
+            assert_eq!(key, terminal_key(strike, g, [11, 19], [0; 32]));
+        }
+        assert_eq!(native.font().unwrap().shapes, 4);
     }
 
     /// A font with the graphemes `has`, each drawn as its first byte everywhere; its baseline 20.
@@ -779,9 +803,14 @@ mod tests {
     struct StubCanvas {
         baseline: Option<Option<i32>>,
         drew: Vec<String>,
+        kinds: std::cell::Cell<usize>,
     }
 
     impl GlyphSource for StubCanvas {
+        fn kind(&self, _: &str) -> Kind {
+            self.kinds.set(self.kinds.get() + 1);
+            Kind::Mask
+        }
         fn cell(&self) -> CellSize {
             CellSize {
                 width: 11,
