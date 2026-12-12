@@ -572,26 +572,36 @@ mod tests {
 
     #[test]
     fn prepare_cells_reuses_memo_backing_allocation() {
-        let mut glyphs = Layered::new(Some(StubFont::default()), MissingBoxes::new(1.0));
-        let chars: Vec<String> = (b'!'..=b'~')
-            .map(|b| char::from(b).to_string())
-            .collect();
+        // The memo itself: the stub font's grid covers ASCII, so `Layered::source`
+        // would never reach it.
+        let mut memo = SourceMemo::default();
+        let chars: Vec<String> = (b'!'..=b'~').map(|b| char::from(b).to_string()).collect();
+        let mut shapes = 0;
         for _ in 0..2 {
-            glyphs.prepare_cells(chars.len());
+            memo.prepare_cells(chars.len());
             for g in &chars {
-                glyphs.source(g);
+                memo.resolve(g, || {
+                    shapes += 1;
+                    [0; 32]
+                });
             }
         }
-        let cap_before = glyphs.resolved.previous.capacity();
-        assert!(cap_before >= chars.len());
-        glyphs.prepare_cells(chars.len());
-        assert_eq!(glyphs.resolved.recent.capacity(), cap_before);
-        assert!(glyphs.resolved.recent.is_empty());
-        assert_eq!(glyphs.resolved.previous.len(), chars.len());
-        for g in &chars {
-            glyphs.source(g);
-        }
-        assert_eq!(glyphs.font().unwrap().shapes, chars.len());
+        assert_eq!(
+            shapes,
+            chars.len(),
+            "the second walk is served from the memo"
+        );
+        // After two walks, `previous` held the first walk's entries and was emptied
+        // by the second; its allocation must come back as the new `recent` (with
+        // `std::mem::take` the new `recent` starts at capacity 0).
+        let recent_cap = memo.recent.capacity();
+        memo.prepare_cells(chars.len());
+        assert!(memo.recent.is_empty());
+        // Removals leave tombstones that `capacity()` counts against, so only
+        // "kept an allocation" is asserted: `take` would leave capacity 0.
+        assert!(memo.recent.capacity() > 0);
+        assert_eq!(memo.previous.capacity(), recent_cap);
+        assert_eq!(memo.previous.len(), chars.len());
     }
 
     /// The browser's canvas as the selection sees it: 7 everywhere, and the baseline it was given.

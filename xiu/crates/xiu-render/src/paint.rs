@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(actual.len(), 12_000);
         let project = |q: &CellQuad| {
             (
-                q.grapheme.as_deref(),
+                q.grapheme.as_deref().map(str::to_owned),
                 q.left,
                 q.top,
                 q.width,
