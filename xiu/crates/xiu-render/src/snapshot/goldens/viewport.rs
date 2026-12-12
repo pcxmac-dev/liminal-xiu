@@ -19,17 +19,37 @@ fn absolute_history_preserves_its_colours_as_output_arrives() {
     };
     picture.probe(0, 0, 5, 5, [11, 99, 133, 255]);
     let baseline = picture.pixels;
+    let grid_before = scene.pixels(&gpu, true);
+    let top = scene.painter.margins().top;
+    let x = scene.size.0 - 1;
+    let at = |pixels: &[u8], width, y| super::pixel(pixels, width, x, y);
+    assert_eq!(at(&baseline, scene.size.0, top + 10), [164, 169, 177, 255]);
     for _ in 0..50 {
         t.advance(b"more\r\n");
     }
     scene.viewport_frame(&gpu, &t, &extras, Default::default());
     assert_eq!(scene.painter.recorded.draws, 0);
-    assert_eq!(scene.pixels(&gpu, false), baseline);
+    assert_eq!(scene.pixels(&gpu, true), grid_before);
+    let resized_thumb = scene.pixels(&gpu, false);
+    assert_eq!(
+        at(&resized_thumb, scene.size.0, top + 1),
+        [164, 169, 177, 255]
+    );
+    assert_eq!(at(&resized_thumb, scene.size.0, top + 10), [0, 0, 0, 255]);
     extras.new_output = true;
     scene.viewport_frame(&gpu, &t, &extras, Default::default());
     let with_mark = scene.pixels(&gpu, false);
-    assert_ne!(with_mark, baseline);
+    assert_ne!(with_mark, resized_thumb);
     pending_reference(&gpu, "scrollback-view", scene.size, &with_mark);
+    extras.scroll_top = Some(t.scrollback().first_abs() + t.scrollback().len() as u64 - 1);
+    scene.viewport_frame(&gpu, &t, &extras, Default::default());
+    let near_bottom = scene.pixels(&gpu, false);
+    let height = (t.rows() as u32) * scene.painter.cell().height;
+    assert_eq!(at(&near_bottom, scene.size.0, top + 1), [0, 0, 0, 255]);
+    assert_eq!(
+        at(&near_bottom, scene.size.0, top + height - 3),
+        [164, 169, 177, 255]
+    );
 }
 
 #[test]

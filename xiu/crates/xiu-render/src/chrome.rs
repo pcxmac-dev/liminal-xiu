@@ -154,7 +154,11 @@ impl Painter {
         size: (u32, u32),
         widgets: Widgets<'_>,
     ) {
-        if widgets.menu.is_none() && widgets.status.is_none() && !widgets.flash {
+        if widgets.menu.is_none()
+            && widgets.status.is_none()
+            && !widgets.flash
+            && self.scrollbar.is_none()
+        {
             return;
         }
         let cell = self.cell();
@@ -177,6 +181,9 @@ impl Painter {
         let layers = self.widget_layers.get_or_insert_with(|| {
             std::array::from_fn(|_| Text::new(device, labels.cache, self.format))
         });
+        if let Some(thumb) = self.scrollbar {
+            labels.fill(thumb, DIM, 1.);
+        }
         if widgets.flash {
             labels.fill(area, [255, 224, 153], 0.24);
         }

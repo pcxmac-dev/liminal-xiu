@@ -1,6 +1,8 @@
 //! Map a row on the panel to immutable history or the live screen.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use xiu_core::grid::{CellSize, Margins};
+use xiu_core::menu::Rect;
 use xiu_term::Term;
 use xiu_term::cell::{CLUSTER_BIT, Cell, Color};
 use xiu_term::scrollback::{Tables, expand};
@@ -61,6 +63,35 @@ impl<'a> Viewport<'a> {
     pub fn cursor_row(self, term: &Term) -> Option<usize> {
         let row = self.history_rows + term.cursor().row;
         (row < term.rows()).then_some(row)
+    }
+
+    pub fn scrollbar(
+        self,
+        term: &Term,
+        size: (u32, u32),
+        cell: CellSize,
+        margins: Margins,
+        scale: f64,
+    ) -> Option<Rect> {
+        let abs = self.top?;
+        let history = term.scrollback();
+        let rows = term.rows() as u64;
+        let lines = history.len() as u64;
+        let track =
+            (rows * u64::from(cell.height)).min(u64::from(size.1.saturating_sub(margins.top)));
+        let width = ((2. * scale).round() as u32).max(1).min(size.0);
+        if width == 0 || track == 0 {
+            return None;
+        }
+        let min_height = (6. * scale).round() as u64;
+        let height = (track * rows / (rows + lines)).clamp(min_height.max(1).min(track), track);
+        let offset = (track - height) * (abs - history.first_abs()) / lines;
+        Some(Rect {
+            x: size.0 - width,
+            y: margins.top + offset as u32,
+            width,
+            height: height as u32,
+        })
     }
 }
 

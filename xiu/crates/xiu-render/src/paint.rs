@@ -420,6 +420,7 @@ pub struct Painter {
     panel: PanelPass,
     layers: CellLayers,
     history: RowCache,
+    scrollbar: Option<xiu_core::menu::Rect>,
     /// Taken temporarily when lending its Term to paint_term.
     view_term: Option<Box<ViewTerm>>,
     view_generation: Option<(u64, (usize, usize))>,
@@ -465,6 +466,7 @@ impl Painter {
             panel: PanelPass::new(device, format),
             layers: CellLayers::default(),
             history: RowCache::default(),
+            scrollbar: None,
             view_term: Some(Box::default()),
             view_generation: None,
             format,
@@ -939,6 +941,7 @@ impl Painter {
             self.recorded = RecordedFrame::default();
         }
         let view = Viewport::new(term, *extras);
+        self.scrollbar = view.scrollbar(term, size, self.cell(), self.margins(), self.scale);
         let repaint = view_damage(
             self.painted.as_ref(),
             term,
