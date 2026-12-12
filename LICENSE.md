@@ -52,9 +52,12 @@ of its own beyond log and wgpu, already listed.
 
 | T32D1a package | Role | Licence |
 | --- | --- | --- |
-| xiu-draw | Xiu's shared quad pipeline and offscreen GPU device setup | 0BSD |
+| xiu-draw | Xiu's shared quad pipeline, offscreen GPU device setup and display-list drawer | 0BSD |
 
-The new workspace crate uses xiu-core, xiu-glyphs, wgpu and native pollster, all previously locked.
+The optional display-list renderer reads Liminal's **lhtml-display-list** 0.3.0 (format 0.2,
+plugin-xiu-html at 1a9fe04, 0BSD). Its binary decoder adds **postcard** 1.2.0, **cobs** 0.3.0
+and **embedded-io** 0.4.0 and 0.6.1. Each offers MIT OR Apache-2.0, with MIT selected.
+The shared pipeline uses xiu-core, xiu-glyphs, wgpu and native pollster, all previously locked.
 
 Since 0.23.0 (the ConPTY spike, O7·T10 design §19 step 0) **xiu-pty** and **xiu-pty-host** name two crates directly that
 were already in the lock: **parking_lot** 0.12.5 (MIT OR Apache-2.0; the tab's lock let go fairly) and **windows-sys**

@@ -1,0 +1,446 @@
+use super::*;
+use crate::{
+    geometry::{Affine, CHUNK_BYTES, COMMAND_BYTES, Shape},
+    page_text::{self, GlyphStats, PinnedRun},
+    text::Quad,
+};
+use lhtml_display_list::{DisplayItem, Rect};
+use std::collections::VecDeque;
+
+pub(super) fn pin(
+    device: &wgpu::Device,
+    cache: &mut GlyphCache,
+    list: &DisplayList,
+    rasterizer: &mut dyn PageRasterizer,
+    root: Affine,
+    scale: f32,
+) -> Result<VecDeque<PinnedRun>, DrawError> {
+    let mut runs = VecDeque::new();
+    let mut transforms = vec![root];
+    let mut glyphs = 0usize;
+    for item in &list.items {
+        // A newer format may append items that do not participate in text pinning.
+        #[allow(unreachable_patterns)]
+        match item {
+            DisplayItem::PushTransform { matrix } => {
+                transforms.push(transforms.last().unwrap().then(*matrix))
+            }
+            DisplayItem::PopTransform => {
+                transforms.pop();
+            }
+            DisplayItem::Text(run) => {
+                glyphs += run.glyphs.len();
+                if Text::page_bytes(glyphs) > INSTANCE_BYTES {
+                    return Err(DrawError::Budget("glyph instances"));
+                }
+                runs.push_back(page_text::pin_run(
+                    cache,
+                    device,
+                    rasterizer,
+                    &list.fonts[run.font.0 as usize],
+                    run,
+                    transforms.last().unwrap().0,
+                    scale,
+                )?);
+            }
+            _ => {}
+        }
+    }
+    Ok(runs)
+}
+
+/// A tight integer scissor plus a persistent chain of analytic clips in device space.
+/// Transform pops never change the shapes already stored in this chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Clip {
+    pub scissor: Bounds,
+    pub mask: Option<usize>,
+}
+pub(super) struct Mask {
+    pub shape: Shape,
+    pub parent: Option<usize>,
+}
+
+/// Two scratch textures hold the last two intersections. On a push (and often
+/// on a pop) continue from a resident ancestor. Replay from the root only when
+/// both scratch textures have been reused. Budgeting follows the same schedule.
+#[derive(Default)]
+pub(super) struct MaskCache {
+    slots: [Option<usize>; 2],
+    chain: Vec<usize>,
+}
+
+impl MaskCache {
+    pub fn visit(
+        &mut self,
+        nodes: &[Mask],
+        id: usize,
+        mut draw: impl FnMut(usize, usize, Option<usize>),
+    ) -> usize {
+        self.chain.clear();
+        let mut node = Some(id);
+        let mut input = None;
+        while let Some(i) = node {
+            if let Some(slot) = self.slots.iter().position(|&v| v == Some(i)) {
+                input = Some(slot);
+                break;
+            }
+            self.chain.push(i);
+            node = nodes[i].parent;
+        }
+        for &i in self.chain.iter().rev() {
+            let output = input.map_or(0, |slot| 1 - slot);
+            draw(i, output, input);
+            self.slots[output] = Some(i);
+            input = Some(output);
+        }
+        input.unwrap()
+    }
+}
+pub(super) enum Primitive {
+    Shape(Box<Shape>, Option<ImageIndex>),
+    Glyphs(Vec<Quad>),
+}
+impl Primitive {
+    fn shape(shape: Shape, image: Option<ImageIndex>, clip: Clip) -> (Self, Bounds) {
+        let bounds = shape.bounds(clip.scissor);
+        (Self::Shape(Box::new(shape), image), bounds)
+    }
+}
+pub(super) enum Op {
+    Paint(Clip, Primitive),
+    Begin {
+        bounds: Bounds,
+        opacity: f32,
+        end: usize,
+        slot: usize,
+    },
+    End(usize),
+}
+
+pub(super) struct Frame {
+    pub ops: Vec<Op>,
+    pub masks: Vec<Mask>,
+    pub images: HashMap<ImageIndex, Image>,
+    pub layer_sizes: Vec<[u32; 2]>,
+    pub report: DrawReport,
+}
+pub(super) enum Image {
+    Ready(wgpu::TextureView),
+    Missing,
+    Limited,
+}
+
+impl Frame {
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        drawer: &Drawer,
+        list: &DisplayList,
+        cache: &mut GlyphCache,
+        rasterizer: &mut dyn PageRasterizer,
+        source: &mut dyn ImageSource,
+        viewport: Bounds,
+        root: Affine,
+        mut pinned: VecDeque<PinnedRun>,
+    ) -> Result<Self, DrawError> {
+        let mut frame = Self {
+            ops: Vec::new(),
+            masks: Vec::new(),
+            images: HashMap::new(),
+            layer_sizes: Vec::new(),
+            report: DrawReport::default(),
+        };
+        let mut transforms = vec![root];
+        let mut clips = vec![Clip {
+            scissor: viewport,
+            mask: None,
+        }];
+        let mut layers: Vec<usize> = Vec::new();
+        let mut contexts = Vec::new();
+        let mut image_bytes = 0;
+        let mut glyph_stats = GlyphStats::default();
+        if list.background.a > 0 {
+            let rect = Rect::new(0., 0., viewport.w as f32, viewport.h as f32);
+            let shape = Shape::rect(Affine::root(1., [0.; 2]), rect, list.background, None);
+            frame
+                .ops
+                .push(Op::Paint(clips[0], Primitive::Shape(Box::new(shape), None)));
+        }
+        for item in &list.items {
+            let t = *transforms.last().unwrap();
+            let clip = *clips.last().unwrap();
+            // New display-list variants must compile under the engine's Cargo patch.
+            #[allow(unreachable_patterns)]
+            let (primitive, bounds) = match item {
+                DisplayItem::Rect { rect, color, radii } => {
+                    let shape = Shape::rect(t, *rect, *color, *radii);
+                    Primitive::shape(shape, None, clip)
+                }
+                DisplayItem::Border {
+                    rect,
+                    widths,
+                    styles,
+                    colors,
+                    radii,
+                } => {
+                    let (shape, count) = Shape::border(t, *rect, *widths, *styles, *colors, *radii);
+                    frame.report.skipped.border_style_solid += count;
+                    Primitive::shape(shape, None, clip)
+                }
+                DisplayItem::Image {
+                    image,
+                    rect,
+                    rendering,
+                } => {
+                    let img = frame.images.entry(*image).or_insert_with(|| {
+                        upload_image(drawer, source.image(*image), &mut image_bytes)
+                    });
+                    match img {
+                        Image::Ready(_) => {
+                            Primitive::shape(Shape::image(t, *rect, *rendering), Some(*image), clip)
+                        }
+                        Image::Missing => {
+                            frame.report.skipped.missing_image += 1;
+                            continue;
+                        }
+                        Image::Limited => {
+                            frame.report.skipped.image_limit += 1;
+                            continue;
+                        }
+                    }
+                }
+                DisplayItem::Text(run) => {
+                    let quads = page_text::prepare_run(
+                        pinned.pop_front().unwrap(),
+                        cache,
+                        &drawer.device,
+                        rasterizer,
+                        &list.fonts[run.font.0 as usize],
+                        &mut glyph_stats,
+                    )?;
+                    let bounds = quads.iter().fold(Bounds::default(), |b, q| {
+                        b.union(Bounds::quad(q.rect, clip.scissor))
+                    });
+                    (Primitive::Glyphs(quads), bounds)
+                }
+                DisplayItem::PushClip { rect, radii } => {
+                    let shape = Shape::clip(t, *rect, *radii);
+                    let scissor = shape.bounds(clip.scissor);
+                    let mask = if scissor.is_empty() || shape.scissor_clip() {
+                        clip.mask
+                    } else {
+                        let id = frame.masks.len();
+                        frame.masks.push(Mask {
+                            shape,
+                            parent: clip.mask,
+                        });
+                        Some(id)
+                    };
+                    clips.push(Clip { scissor, mask });
+                    continue;
+                }
+                DisplayItem::PopClip => {
+                    clips.pop();
+                    continue;
+                }
+                DisplayItem::PushTransform { matrix } => {
+                    transforms.push(t.then(*matrix));
+                    continue;
+                }
+                DisplayItem::PopTransform => {
+                    transforms.pop();
+                    continue;
+                }
+                DisplayItem::PushStackingContext { opacity, .. } => {
+                    contexts.push(*opacity < 1.);
+                    if *opacity < 1. {
+                        layers.push(frame.ops.len());
+                        frame.ops.push(Op::Begin {
+                            bounds: Bounds::default(),
+                            opacity: *opacity,
+                            end: 0,
+                            slot: 0,
+                        });
+                    }
+                    continue;
+                }
+                DisplayItem::PopStackingContext => {
+                    if contexts.pop().unwrap() {
+                        let begin = layers.pop().unwrap();
+                        let end_index = frame.ops.len();
+                        let Op::Begin { end, bounds, .. } = &mut frame.ops[begin] else {
+                            unreachable!()
+                        };
+                        *end = end_index;
+                        let bounds = *bounds;
+                        frame.extend_layer(layers.last(), bounds);
+                        frame.ops.push(Op::End(begin));
+                    }
+                    continue;
+                }
+                _ => {
+                    frame.report.skipped.unknown_item += 1;
+                    continue;
+                }
+            };
+            if bounds.is_empty() {
+                continue;
+            }
+            frame.extend_layer(layers.last(), bounds);
+            match (frame.ops.last_mut(), primitive) {
+                (
+                    Some(Op::Paint(previous_clip, Primitive::Glyphs(previous))),
+                    Primitive::Glyphs(mut quads),
+                ) if *previous_clip == clip => previous.append(&mut quads),
+                (_, primitive) => frame.ops.push(Op::Paint(clip, primitive)),
+            }
+        }
+        frame.report.atlas_misses = glyph_stats.atlas_misses;
+        frame.report.skipped.missing_face = glyph_stats.missing_face;
+        frame.report.skipped.atlas_full = glyph_stats.atlas_full;
+        frame.report.skipped.glyph_too_large = glyph_stats.glyph_too_large;
+        frame.budget()?;
+        Ok(frame)
+    }
+
+    fn extend_layer(&mut self, layer: Option<&usize>, child: Bounds) {
+        if let Some(&i) = layer {
+            let Op::Begin { bounds, .. } = &mut self.ops[i] else {
+                unreachable!()
+            };
+            *bounds = bounds.union(child);
+        }
+    }
+
+    /// Assign exact-size pool slots by their command-stream lifetimes. All reservation
+    /// and limit checks finish before we record the first pass into the caller's encoder.
+    fn budget(&mut self) -> Result<(), DrawError> {
+        let mut free: HashMap<[u32; 2], Vec<usize>> = HashMap::new();
+        let mut layer_bytes = 0u64;
+        let mut command_bytes = 0usize;
+        let mut glyph_bytes = 0usize;
+        let mut cached = MaskCache::default();
+        for i in 0..self.ops.len() {
+            match &mut self.ops[i] {
+                Op::Paint(clip, primitive) => {
+                    if let Some(id) = clip.mask {
+                        cached.visit(&self.masks, id, |_, _, _| command_bytes += COMMAND_BYTES);
+                    }
+                    match primitive {
+                        Primitive::Shape(..) => command_bytes += COMMAND_BYTES,
+                        Primitive::Glyphs(q) => glyph_bytes += Text::page_bytes(q.len()),
+                    }
+                }
+                Op::Begin { bounds, slot, .. } if !bounds.is_empty() => {
+                    let size = [bounds.w, bounds.h];
+                    *slot = if let Some(index) = free.get_mut(&size).and_then(Vec::pop) {
+                        index
+                    } else {
+                        layer_bytes += 4 * u64::from(size[0]) * u64::from(size[1]);
+                        if layer_bytes > LAYER_BYTES {
+                            return Err(DrawError::Budget("opacity textures"));
+                        }
+                        self.layer_sizes.push(size);
+                        self.layer_sizes.len() - 1
+                    };
+                    command_bytes += COMMAND_BYTES;
+                }
+                Op::End(begin) => {
+                    let begin = *begin;
+                    let Op::Begin { bounds, slot, .. } = self.ops[begin] else {
+                        unreachable!()
+                    };
+                    if !bounds.is_empty() {
+                        free.entry([bounds.w, bounds.h]).or_default().push(slot);
+                    }
+                }
+                _ => {}
+            }
+            if command_bytes.next_multiple_of(CHUNK_BYTES) + glyph_bytes > INSTANCE_BYTES {
+                return Err(DrawError::Budget("draw data"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn upload_image(drawer: &Drawer, data: Option<Rgba8Image>, used: &mut u64) -> Image {
+    let Some(Rgba8Image {
+        width,
+        height,
+        mut pixels,
+    }) = data
+    else {
+        return Image::Missing;
+    };
+    let max = drawer.device.limits().max_texture_dimension_2d;
+    if width == 0 || height == 0 || width.max(height) > max {
+        return Image::Limited;
+    }
+    let bytes = u64::from(width) * u64::from(height) * 4;
+    if bytes > IMAGE_BYTES - *used || bytes != pixels.len() as u64 {
+        return Image::Limited;
+    }
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        for c in &mut pixel[..3] {
+            *c = ((u16::from(*c) * alpha + 127) / 255) as u8
+        }
+    }
+    let tex = texture(
+        &drawer.device,
+        "decoded page image",
+        [width, height],
+        PAGE_FORMAT,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    );
+    drawer.queue.write_texture(
+        tex.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        tex.size(),
+    );
+    *used += bytes;
+    Image::Ready(tex.create_view(&Default::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_reservations_reuse_siblings_and_bound_nested_surfaces() {
+        let begin = || Op::Begin {
+            bounds: Bounds::full([8192, 4096]),
+            opacity: 0.5,
+            end: 0,
+            slot: 0,
+        };
+        let mut frame = Frame {
+            ops: vec![begin(), Op::End(0), begin(), Op::End(2)],
+            masks: vec![],
+            images: HashMap::new(),
+            layer_sizes: vec![],
+            report: DrawReport::default(),
+        };
+        frame.budget().unwrap();
+        assert_eq!(frame.layer_sizes, [[8192, 4096]]);
+        frame.layer_sizes.clear();
+        frame.ops = vec![
+            begin(),
+            begin(),
+            begin(),
+            Op::End(2),
+            Op::End(1),
+            Op::End(0),
+        ];
+        assert!(matches!(
+            frame.budget(),
+            Err(DrawError::Budget("opacity textures"))
+        ));
+    }
+}

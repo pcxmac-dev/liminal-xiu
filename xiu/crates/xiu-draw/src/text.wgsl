@@ -14,17 +14,5 @@ struct Vertex {
 
 @group(0) @binding(0) var mask: texture_2d<f32>;
 @group(0) @binding(1) var colour: texture_2d<f32>;
-override srgb_target: bool = false;
 
-@fragment fn fs(v: Vertex) -> @location(0) vec4f {
-    if v.kind == 0u { return v.tint; }
-    if v.kind == 1u {
-        return vec4f(v.tint.rgb, textureLoad(mask, vec2i(v.texel), 0).r * v.tint.a);
-    }
-    let c = textureLoad(colour, vec2i(v.texel), 0);
-    if srgb_target {
-        let rgb = select(pow((c.rgb + 0.055) / 1.055, vec3f(2.4)), c.rgb / 12.92, c.rgb <= vec3f(0.04045));
-        return vec4f(rgb, c.a);
-    }
-    return c;
-}
+override srgb_target: bool = false;

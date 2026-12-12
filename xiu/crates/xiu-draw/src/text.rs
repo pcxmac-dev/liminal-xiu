@@ -83,7 +83,28 @@ pub struct Text {
 impl Text {
     /// Builds the pipeline for this cache's device and the render target's format.
     pub fn new(device: &wgpu::Device, cache: &GlyphCache, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("text.wgsl"));
+        Self::with_shader(
+            device,
+            cache,
+            format,
+            concat!(
+                include_str!("text.wgsl"),
+                "@fragment fn fs(v: Vertex) -> @location(0) vec4f ",
+                include_str!("text_colour.wgsl"),
+            ),
+        )
+    }
+
+    fn with_shader(
+        device: &wgpu::Device,
+        cache: &GlyphCache,
+        format: wgpu::TextureFormat,
+        source: &'static str,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("text.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Xiu grid text"),
             layout: None,
@@ -192,11 +213,144 @@ impl Text {
         }
         pass.set_pipeline(&self.pipeline);
         let buffer = self.buffer.as_ref().unwrap();
-        for (binding, range) in &self.batches {
+        self.draw_batches(pass, buffer, &self.batches);
+    }
+
+    fn draw_batches(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        buffer: &wgpu::Buffer,
+        batches: &[Batch],
+    ) {
+        for (binding, range) in batches {
             pass.set_bind_group(0, &self.bindings[binding], &[]);
             let offset = u64::from(range.start) * INSTANCE_BYTES as u64;
             pass.set_vertex_buffer(0, buffer.slice(offset..));
             pass.draw(0..4, 0..range.end - range.start);
+        }
+    }
+}
+
+#[cfg(feature = "display-list")]
+mod page {
+    use super::*;
+
+    /// One immutable allocation. Recording another upload or draw in the same submit
+    /// cannot replace the instance bytes or mask origin referenced by an earlier pass.
+    pub(crate) struct PageUpload {
+        buffer: wgpu::Buffer,
+        clip: wgpu::BindGroup,
+        batches: Vec<Batch>,
+    }
+
+    impl PageUpload {
+        pub(crate) fn batches(&self) -> usize {
+            self.batches.len()
+        }
+    }
+
+    impl Text {
+        pub(crate) fn new_page(
+            device: &wgpu::Device,
+            cache: &GlyphCache,
+            format: wgpu::TextureFormat,
+        ) -> Self {
+            Self::with_shader(
+                device,
+                cache,
+                format,
+                concat!(
+                    include_str!("text.wgsl"),
+                    "fn glyph_colour(v: Vertex) -> vec4f ",
+                    include_str!("text_colour.wgsl"),
+                    include_str!("page_clip.wgsl"),
+                ),
+            )
+        }
+
+        /// Bytes in this allocation, including its immutable clip uniform.
+        pub(crate) fn page_bytes(count: usize) -> usize {
+            count.saturating_mul(INSTANCE_BYTES).saturating_add(16)
+        }
+
+        pub(crate) fn upload_page(
+            &mut self,
+            device: &wgpu::Device,
+            cache: &GlyphCache,
+            size: (u32, u32),
+            quads: &[Quad],
+            target_origin: [u32; 2],
+            mask: Option<(&wgpu::TextureView, [u32; 2])>,
+        ) -> PageUpload {
+            let mut bytes = Vec::with_capacity(quads.len() * INSTANCE_BYTES);
+            let mut batches: Vec<Batch> = Vec::new();
+            for (i, quad) in quads.iter().enumerate() {
+                let binding = quad.placement.map_or((Kind::Mask, 0), |p| (p.kind, p.page));
+                if let Some((last, range)) = batches.last_mut()
+                    && *last == binding
+                {
+                    range.end += 1;
+                } else {
+                    self.bindings.entry(binding).or_insert_with(|| {
+                        Self::bind(device, cache, &self.pipeline, binding.0, binding.1)
+                    });
+                    batches.push((binding, i as u32..i as u32 + 1));
+                }
+                quad.write_instance(&mut bytes, size);
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Xiu page text instances"),
+                contents: &bytes,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let (view, offset) = if let Some((view, origin)) = mask {
+                (
+                    view,
+                    [
+                        target_origin[0] as i32 - origin[0] as i32,
+                        target_origin[1] as i32 - origin[1] as i32,
+                        1,
+                        0,
+                    ],
+                )
+            } else {
+                (
+                    cache
+                        .view(device, Kind::Mask)
+                        .expect("same renderer device"),
+                    [0; 4],
+                )
+            };
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Xiu glyph mask origin"),
+                contents: &offset.map(i32::to_le_bytes).concat(),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let clip = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Xiu glyph coverage clip"),
+                layout: &self.pipeline.get_bind_group_layout(1),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            PageUpload {
+                buffer,
+                clip,
+                batches,
+            }
+        }
+
+        pub(crate) fn draw_page(&self, pass: &mut wgpu::RenderPass<'_>, upload: &PageUpload) {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(1, &upload.clip, &[]);
+            self.draw_batches(pass, &upload.buffer, &upload.batches);
         }
     }
 }

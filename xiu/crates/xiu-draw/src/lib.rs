@@ -3,6 +3,20 @@
 mod device;
 pub mod text;
 
+#[cfg(feature = "display-list")]
+mod drawer;
+#[cfg(feature = "display-list")]
+mod geometry;
+#[cfg(feature = "display-list")]
+mod page_text;
+#[cfg(feature = "display-list")]
+pub use drawer::{DrawError, DrawReport, Drawer, ImageSource, Rgba8Image, Skipped, Target};
+#[cfg(feature = "display-list")]
+pub use page_text::{PageGlyph, PageRasterizer};
+/// Atlas types for callers using the headless drawer as their only Xiu dependency.
+#[cfg(feature = "display-list")]
+pub use xiu_glyphs::{Bitmap, GlyphCache, GlyphKey, Kind, SharedDevice};
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use device::{HeadlessDevice, HeadlessError, headless_device};
 pub use device::{device_descriptor, gpu_required, wgpu_backends};

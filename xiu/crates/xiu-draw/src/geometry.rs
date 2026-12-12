@@ -1,0 +1,637 @@
+//! Page geometry is in global device pixels until the vertex shader maps it into an
+//! attachment. A cropped layer or coverage mask therefore uses the same paint commands.
+use lhtml_display_list::{BorderStyle, Color, ImageRendering, Radii, Rect, Sides, Size};
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Affine(pub [f32; 6]);
+
+impl Affine {
+    pub fn root(scale: f32, origin: [f32; 2]) -> Self {
+        Self([scale, 0., 0., scale, -origin[0] * scale, -origin[1] * scale])
+    }
+
+    pub fn then(self, matrix: [f32; 6]) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [g, h, i, j, k, l] = matrix;
+        Self([
+            a * g + c * h,
+            b * g + d * h,
+            a * i + c * j,
+            b * i + d * j,
+            a * k + c * l + e,
+            b * k + d * l + f,
+        ])
+    }
+
+    pub fn point(self, x: f32, y: f32) -> [f32; 2] {
+        let [a, b, c, d, e, f] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+}
+
+/// Half-open device pixels, already intersected with the viewport.
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub(crate) struct Bounds {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Bounds {
+    pub fn full([w, h]: [u32; 2]) -> Self {
+        Self { x: 0, y: 0, w, h }
+    }
+
+    fn edges(x: u32, y: u32, right: u32, bottom: u32) -> Self {
+        Self {
+            x,
+            y,
+            w: right.saturating_sub(x),
+            h: bottom.saturating_sub(y),
+        }
+    }
+
+    /// A device-space atlas quad, with hard edges and no transform.
+    pub fn quad([x, y, w, h]: [f32; 4], viewport: Bounds) -> Self {
+        if w <= 0. || h <= 0. {
+            return Self::default();
+        }
+        Self::visible(x, y, x + w, y + h, viewport)
+    }
+
+    fn visible(left: f32, top: f32, right: f32, bottom: f32, viewport: Bounds) -> Self {
+        // Float-to-u32 saturation keeps huge or negative coordinates in range.
+        Self::edges(
+            left.floor() as u32,
+            top.floor() as u32,
+            right.ceil() as u32,
+            bottom.ceil() as u32,
+        )
+        .intersection(viewport)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    pub fn intersection(self, other: Self) -> Self {
+        Self::edges(
+            self.x.max(other.x),
+            self.y.max(other.y),
+            (self.x + self.w).min(other.x + other.w),
+            (self.y + self.h).min(other.y + other.h),
+        )
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Self::edges(
+            self.x.min(other.x),
+            self.y.min(other.y),
+            (self.x + self.w).max(other.x + other.w),
+            (self.y + self.h).max(other.y + other.h),
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Mode {
+    Solid,
+    Rounded,
+    Ring,
+    Sides,
+    Image,
+    Clip,
+}
+
+#[derive(Clone)]
+pub(crate) struct Shape {
+    transform: Affine,
+    rect: Rect,
+    mode: Mode,
+    corners: [Size; 4],
+    widths: [f32; 4],
+    colors: [Color; 4],
+    opacity: f32,
+    nearest: bool,
+}
+
+/// CSS Backgrounds 3 §5.5 scales every corner by the same factor.
+fn corners(rect: Rect, radii: Radii) -> [Size; 4] {
+    let [tl, tr, br, bl] = [
+        radii.top_left,
+        radii.top_right,
+        radii.bottom_right,
+        radii.bottom_left,
+    ]
+    .map(|r| {
+        if r.width > 0. && r.height > 0. {
+            r
+        } else {
+            Size::default()
+        }
+    });
+    let mut ratio: f32 = 1.;
+    for (side, total) in [
+        (rect.width, tl.width + tr.width),
+        (rect.width, bl.width + br.width),
+        (rect.height, tl.height + bl.height),
+        (rect.height, tr.height + br.height),
+    ] {
+        if total > side {
+            ratio = ratio.min(side / total);
+        }
+    }
+    [tl, tr, br, bl].map(|r| Size {
+        width: r.width * ratio,
+        height: r.height * ratio,
+    })
+}
+
+impl Shape {
+    pub fn rect(transform: Affine, rect: Rect, color: Color, radii: Option<Radii>) -> Self {
+        let radii = radii.unwrap_or_default();
+        Self {
+            transform,
+            rect,
+            mode: if radii.is_zero() {
+                Mode::Solid
+            } else {
+                Mode::Rounded
+            },
+            corners: corners(rect, radii),
+            widths: [0.; 4],
+            colors: [color; 4],
+            opacity: 1.,
+            nearest: true,
+        }
+    }
+
+    pub fn clip(transform: Affine, rect: Rect, radii: Option<Radii>) -> Self {
+        Self {
+            mode: Mode::Clip,
+            ..Self::rect(transform, rect, Color::WHITE, radii)
+        }
+    }
+
+    pub fn border(
+        transform: Affine,
+        rect: Rect,
+        widths: Sides<f32>,
+        styles: Sides<BorderStyle>,
+        colors: Sides<Color>,
+        radii: Option<Radii>,
+    ) -> (Self, usize) {
+        let widths = widths.to_array();
+        let mut colors = colors.to_array();
+        let mut fallback = 0;
+        let mut all_same = true;
+        for (i, style) in styles.to_array().into_iter().enumerate() {
+            // A future style uses the same solid fallback as today's decorative styles.
+            #[allow(unreachable_patterns)]
+            let drawn = match style {
+                BorderStyle::None | BorderStyle::Hidden => false,
+                BorderStyle::Solid => widths[i] > 0.,
+                _ => {
+                    fallback += usize::from(widths[i] > 0.);
+                    widths[i] > 0.
+                }
+            };
+            all_same &= drawn && colors[i] == colors[0];
+            if !drawn {
+                colors[i] = Color::TRANSPARENT;
+            }
+        }
+        let mut shape = Self::rect(transform, rect, colors[0], radii);
+        shape.mode = if all_same && shape.mode == Mode::Rounded {
+            Mode::Ring
+        } else {
+            Mode::Sides
+        };
+        shape.widths = widths;
+        shape.colors = colors;
+        (shape, fallback)
+    }
+
+    pub fn image(transform: Affine, rect: Rect, rendering: ImageRendering) -> Self {
+        // Appended image-rendering modes use the default bilinear filter.
+        #[allow(unreachable_patterns)]
+        let nearest = match rendering {
+            ImageRendering::Pixelated | ImageRendering::CrispEdges => true,
+            ImageRendering::Auto | ImageRendering::Smooth => false,
+            _ => false,
+        };
+        Self {
+            mode: Mode::Image,
+            nearest,
+            ..Self::rect(transform, rect, Color::WHITE, None)
+        }
+    }
+
+    pub fn composite(bounds: Bounds, opacity: f32) -> Self {
+        let rect = Rect::new(
+            bounds.x as f32,
+            bounds.y as f32,
+            bounds.w as f32,
+            bounds.h as f32,
+        );
+        Self {
+            opacity,
+            ..Self::image(Affine::root(1., [0.; 2]), rect, ImageRendering::Pixelated)
+        }
+    }
+
+    fn antialias(&self) -> bool {
+        matches!(self.mode, Mode::Rounded | Mode::Ring | Mode::Clip)
+    }
+
+    fn vertices(&self) -> [[f32; 2]; 4] {
+        let r = self.rect;
+        let [t, rt, b, l] = self.widths;
+        let (x, y, right, bottom) = if self.mode == Mode::Sides {
+            // The format also permits borders wider than their box.
+            (
+                (r.width - rt).min(0.),
+                (r.height - b).min(0.),
+                l.max(r.width),
+                t.max(r.height),
+            )
+        } else {
+            (0., 0., r.width, r.height)
+        };
+        [[x, y], [right, y], [right, bottom], [x, bottom]]
+            .map(|[x, y]| self.transform.point(r.x + x, r.y + y))
+    }
+
+    pub fn scissor_clip(&self) -> bool {
+        let [a, b, c, d, ..] = self.transform.0;
+        self.mode == Mode::Clip
+            && self.corners.iter().all(|r| r.width == 0.)
+            && ((a == 0. && d == 0.) || (b == 0. && c == 0.))
+            && self
+                .vertices()
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite() && v.fract() == 0.)
+    }
+
+    pub fn bounds(&self, viewport: Bounds) -> Bounds {
+        let [a, b, c, d, ..] = self.transform.0;
+        let det = a * d - b * c;
+        if self.rect.width <= 0. || self.rect.height <= 0. || !det.is_finite() || det == 0. {
+            return Bounds::default();
+        }
+        let vertices = self.vertices();
+        if !vertices.iter().flatten().all(|v| v.is_finite()) {
+            return Bounds::default();
+        }
+        let [mut left, mut top] = vertices[0];
+        let [mut right, mut bottom] = vertices[0];
+        for [x, y] in vertices {
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
+        }
+        let pad = if self.antialias() && !self.scissor_clip() {
+            0.5
+        } else {
+            0.
+        };
+        Bounds::visible(left - pad, top - pad, right + pad, bottom + pad, viewport)
+    }
+}
+
+// The fixed 256-byte slot meets the device descriptor's uniform-offset alignment.
+// Each binding exposes just one slot, including on the 16 KiB WebGL2 uniform limit.
+pub(crate) const COMMAND_BYTES: usize = 256;
+pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+pub(crate) struct Commands {
+    chunk: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    offset: usize,
+    textures: HashMap<(wgpu::TextureView, wgpu::TextureView, bool), wgpu::BindGroup>,
+}
+
+pub(crate) struct Paint<'a> {
+    pub shape: &'a Shape,
+    pub target: Bounds,
+    pub image: Option<&'a wgpu::TextureView>,
+    pub mask: Option<(&'a wgpu::TextureView, Bounds)>,
+}
+
+impl Paint<'_> {
+    fn uniform(&self) -> [u8; COMMAND_BYTES] {
+        let s = self.shape;
+        let [a, b, c, d, ..] = s.transform.0;
+        let [x, y] = s.transform.point(s.rect.x, s.rect.y);
+        let target = self.target;
+        let mask = self.mask.map_or(target, |(_, bounds)| bounds);
+        let det = (a * d - b * c).abs();
+        let pad = if s.antialias() && det > 0. {
+            [(d.abs() + c.abs()) / det, (b.abs() + a.abs()) / det]
+        } else {
+            [0.; 2]
+        };
+        let mut data = [[0.; 4]; COMMAND_BYTES / 16];
+        data[0] = [
+            2. / target.w as f32,
+            -2. / target.h as f32,
+            x - target.x as f32,
+            y - target.y as f32,
+        ];
+        data[1] = [a, b, c, d];
+        data[2] = [s.rect.width, s.rect.height, pad[0], pad[1]];
+        data[3] = [
+            s.mode as u8 as f32,
+            f32::from(self.mask.is_some()),
+            target.x as f32 - mask.x as f32,
+            target.y as f32 - mask.y as f32,
+        ];
+        data[4] = s.corners.map(|r| r.width);
+        data[5] = s.corners.map(|r| r.height);
+        data[6] = s.widths;
+        for (row, color) in data[7..11].iter_mut().zip(s.colors) {
+            let a = f32::from(color.a) / 255. * s.opacity;
+            *row = [
+                f32::from(color.r) / 255. * a,
+                f32::from(color.g) / 255. * a,
+                f32::from(color.b) / 255. * a,
+                a,
+            ];
+        }
+        let mut bytes = [0; COMMAND_BYTES];
+        for (out, float) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.into_iter().flatten())
+        {
+            out.copy_from_slice(&float.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+pub(crate) struct Geometry {
+    pipeline: wgpu::RenderPipeline,
+    uniform_layout: wgpu::BindGroupLayout,
+    texture_layout: wgpu::BindGroupLayout,
+    dummy: wgpu::TextureView,
+    samplers: [wgpu::Sampler; 2],
+}
+
+impl Geometry {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Page paint geometry"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                count: None,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(COMMAND_BYTES as u64),
+                },
+            }],
+        });
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            count: None,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        };
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Page paint textures"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Page geometry"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(&texture_layout)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("geometry.wgsl"));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Page shapes, images and coverage masks"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            multisample: Default::default(),
+            depth_stencil: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        let dummy = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Unused page texture"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let samplers = [wgpu::FilterMode::Linear, wgpu::FilterMode::Nearest].map(|filter| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: filter,
+                min_filter: filter,
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                ..Default::default()
+            })
+        });
+        Self {
+            pipeline,
+            uniform_layout,
+            texture_layout,
+            dummy,
+            samplers,
+        }
+    }
+
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        commands: &mut Commands,
+        pass: &mut wgpu::RenderPass<'_>,
+        paint: Paint<'_>,
+    ) {
+        if commands.offset == CHUNK_BYTES {
+            commands.chunk = None;
+            commands.offset = 0;
+        }
+        let (buffer, uniform) = commands.chunk.get_or_insert_with(|| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Page paint commands"),
+                size: CHUNK_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Page geometry uniforms"),
+                layout: &self.uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(COMMAND_BYTES as u64),
+                    }),
+                }],
+            });
+            (buffer, group)
+        });
+        let img = paint.image.unwrap_or(&self.dummy);
+        let mask = paint.mask.map_or(&self.dummy, |(view, _)| view);
+        let textures = commands
+            .textures
+            .entry((img.clone(), mask.clone(), paint.shape.nearest))
+            .or_insert_with(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Page images and clip"),
+                    layout: &self.texture_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(img),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(mask),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(
+                                &self.samplers[usize::from(paint.shape.nearest)],
+                            ),
+                        },
+                    ],
+                })
+            });
+        queue.write_buffer(buffer, commands.offset as u64, &paint.uniform());
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &*uniform, &[commands.offset as u32]);
+        pass.set_bind_group(1, &*textures, &[]);
+        let count = if paint.shape.mode == Mode::Sides {
+            4
+        } else {
+            1
+        };
+        pass.draw(0..4, 0..count);
+        commands.offset += COMMAND_BYTES;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{Drawer, headless_device};
+    use lhtml_display_list::{DisplayItem, DisplayList};
+    use xiu_glyphs::GlyphCache;
+
+    #[test]
+    fn subpixel_clips_and_ellipses_cover_pixels_on_both_sides() {
+        let Some(gpu) = headless_device() else { return };
+        let mut list = DisplayList::new(Size {
+            width: 4.,
+            height: 8.,
+        });
+        let radius = Size {
+            width: 0.25,
+            height: 0.25,
+        };
+        list.items = vec![
+            DisplayItem::PushClip {
+                rect: Rect::new(0.75, 0., 0.5, 3.),
+                radii: None,
+            },
+            DisplayItem::Rect {
+                rect: Rect::new(0., 0., 4., 3.),
+                color: Color::BLACK,
+                radii: None,
+            },
+            DisplayItem::PopClip,
+            DisplayItem::Rect {
+                rect: Rect::new(0.75, 4.75, 0.5, 0.5),
+                color: Color::BLACK,
+                radii: Some(Radii {
+                    top_left: radius,
+                    top_right: radius,
+                    bottom_left: radius,
+                    bottom_right: radius,
+                }),
+            },
+        ];
+        let mut drawer = Drawer::new(&gpu.device, &gpu.queue);
+        let mut cache = GlyphCache::for_renderer(&gpu.device, &gpu.queue);
+        let (image, _) = drawer
+            .render_offscreen(&list, 1., &mut cache, &mut (), &mut ())
+            .unwrap();
+        // The vertical strip covers 1/4 pixel on either side. Each quarter of
+        // the circle covers pi * (1/4)^2 / 4 of its pixel (12.52 out of 255).
+        for (x, y, gray) in [
+            (0, 1, 191),
+            (1, 1, 191),
+            (2, 1, 255),
+            (0, 4, 242),
+            (1, 4, 242),
+            (0, 5, 242),
+            (1, 5, 242),
+        ] {
+            let [r, g, b, a] = image.pixels.as_chunks::<4>().0[4 * y + x];
+            assert_eq!([r, r, 255], [g, b, a]);
+            assert!(
+                r.abs_diff(gray) <= 1,
+                "pixel ({x},{y}) was {r}, expected {gray}"
+            );
+        }
+    }
+}
