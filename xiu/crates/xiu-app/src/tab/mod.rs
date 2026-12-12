@@ -1,6 +1,7 @@
 //! The window owns the tab's lifecycle; its session workers only parse, queue, and wake.
 mod closing;
 pub(crate) mod io;
+pub(crate) mod scroll;
 mod start;
 #[cfg(test)]
 pub(super) mod tests;
@@ -22,6 +23,8 @@ pub(crate) use start::{StartError, Starter, SystemStarter};
 
 pub(crate) struct TabState {
     pub term: Term,
+    pub(crate) scroll: scroll::Scroll,
+    pub(crate) history_epoch: u64,
     epoch: Instant,
     clipboard_discarded: u64,
 }
@@ -31,6 +34,10 @@ impl Feed for TabState {
         // advance_at calls advance with the window's clock, including for private OSC leases.
         self.term
             .advance_at(self.epoch.elapsed().as_millis() as u64, chunk);
+        self.scroll.clamp(&self.term);
+        if !chunk.is_empty() && !self.term.alt_screen() && self.scroll.anchor.is_some() {
+            self.scroll.new_output = true;
+        }
         let reply = self.term.take_replies();
         if !reply.is_empty() {
             replies.push(reply);
@@ -92,6 +99,7 @@ pub(crate) struct Tab {
     pub state: Arc<FairLock<TabState>>,
     pub session: Arc<Session>,
     pub widget: Option<Menu>,
+    pub(crate) preedit: Option<(String, Option<(usize, usize)>)>,
     pub(crate) widget_generation: u64,
     close: Option<closing::Close>,
     chrome_dirty: bool,
@@ -132,6 +140,8 @@ impl Tab {
             term,
             epoch,
             clipboard_discarded: 0,
+            scroll: scroll::Scroll::default(),
+            history_epoch: 0,
         }));
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(EVENT_CAP)));
         let session = starter
@@ -154,6 +164,7 @@ impl Tab {
             state,
             session: Arc::new(session),
             widget: None,
+            preedit: None,
             widget_generation: 0,
             close: None,
             chrome_dirty: false,
@@ -198,6 +209,7 @@ impl Tab {
         for event in session_events {
             match event {
                 Event::Exited(how) => {
+                    self.preedit = None;
                     self.release_keyboard();
                     self.discard_paste();
                     let action = self.life.exited(
@@ -218,6 +230,7 @@ impl Tab {
                 Event::Closed => update.close_ack = true,
                 Event::CloseIgnored => {} // Closer owns the second question and its deadline.
                 Event::FeedFailed | Event::WriteFailed if !self.failed => {
+                    self.preedit = None;
                     self.failed = true;
                     self.discard_paste();
                     self.release_keyboard();
@@ -350,6 +363,8 @@ impl Tab {
             }),
             epoch: self.state.with(|s| s.epoch),
             clipboard_discarded: 0,
+            scroll: scroll::Scroll::default(),
+            history_epoch: 0,
         }));
         let session = state.with(|s| {
             let session = starter
@@ -360,6 +375,8 @@ impl Tab {
                 )
                 .map_err(|e| StartError::io(&profile, e))?;
             self.state.with(|old| std::mem::swap(s, old));
+            s.scroll = scroll::Scroll::default();
+            s.history_epoch = s.history_epoch.wrapping_add(1);
             s.term.advance(b"\x1b[2J\x1bc");
             s.term.keyboard_foreground(1);
             s.term.resize(size.cols.into(), size.rows.into());
@@ -367,6 +384,7 @@ impl Tab {
         })?;
         self.state = state;
         self.session = Arc::new(session);
+        self.preedit = None;
         self.widget = None;
         self.close = None;
         self.poll_left_at = None;

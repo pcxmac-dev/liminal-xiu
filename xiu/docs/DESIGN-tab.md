@@ -12,6 +12,14 @@ A visible tab calls `prepare_term` under its Term lock. The renderer resolves ch
 
 Mode 2026 holds the last presented tab frame. Parsing and replies continue. Reset, a resize or a 150 ms deadline releases the hold. The animation pauses with the grid. Cell changes reflow immediately. The pty receives the latest size after 50 ms of quiet, or before the next input or focus report. Hidden tabs still resize.
 
+## The primary scrollback view
+
+Shift+PageUp and Shift+PageDown move by a page with one row of overlap. Ctrl+Shift+Up and Down move by one row. Ctrl+Shift+Home and End select the oldest row and the bottom. An absolute row number anchors history as output arrives. Each visible history piece occupies one display row, padded or clipped to the current width. Trim and reflow clamp the anchor to the nearest surviving absolute row. The alternate screen temporarily hides it and receives these key chords itself. Input admitted to the program returns the view to the bottom.
+
+The renderer expands up to 32 history rows at a time with private cluster, decoration and link tables. A grid reflow or restart changes the history generation even if the dimensions return to the same values before a frame. The renderer clears its tables when it rebuilds the cache. Live rows follow the history rows. A small mark at the bottom signals output that arrived while scrolled back.
+
+Ctrl+wheel is reserved. Mouse-reporting programs receive the terminal encoder’s report at the pointer cell. Without reporting, an alternate screen with alternate-scroll enabled receives vertical arrow keys, and a primary screen scrolls vertically by three rows per notch. A composition is underlined from the cursor and clipped at the right edge. Commit, disable, blur, a surface switch or session end clears it. An unfocused cursor has a hollow outline.
+
 ## Input and notices
 
 `tab/route.rs` lists the native key chords and the run that owns each action. Hidden text accepts the overlay shortcut. With text shown, the keyboard page or an active tab diagnostic captures its keys. The overlay and surface-switch chords precede the root editor. On the tab, the terminal's own chords precede the Term's program encoder. The scroll chords pass through on the alternate screen. Ownership transfers revoke the old Term and restore its saved layout on the new one. Focus loss clears modifiers, composition and diagnostic captures.

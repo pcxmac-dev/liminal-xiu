@@ -161,6 +161,8 @@ impl Tab {
             let sync = self.state.with(|s| {
                 if matches!(change, SizeChange::Cells) {
                     s.term.resize(size.cols.into(), size.rows.into());
+                    s.history_epoch = s.history_epoch.wrapping_add(1);
+                    s.scroll.clamp(&s.term);
                 }
                 s.term.modes().sync
             });
@@ -168,7 +170,7 @@ impl Tab {
         }
     }
 
-    fn flush_resize(&mut self) {
+    pub(super) fn flush_resize(&mut self) {
         if self.io.resize.due.take().is_some() {
             self.session.resize(self.io.resize.size);
         }
@@ -249,12 +251,15 @@ impl Tab {
         }
     }
 
-    fn write_key(&mut self, now: u64, bytes: &[u8]) {
+    pub(super) fn write_key(&mut self, now: u64, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.chrome_dirty |= self.io.stopped.take().is_some();
-        if self.session.key(bytes) == Admit::Dropped {
+        let admission = self.session.key(bytes);
+        if admission == Admit::Queued {
+            self.bottom_on_input();
+        } else if admission == Admit::Dropped {
             self.io.dropped_keys += 1;
             self.ring_bell(now, true);
         }
@@ -296,6 +301,7 @@ impl Tab {
     }
 
     pub(crate) fn interrupt(&mut self, now: u64) {
+        self.bottom_on_input();
         self.flush_resize();
         let held = self.discard_paste();
         let queued = self.session.interrupt();
@@ -381,7 +387,7 @@ impl Tab {
     fn admit_paste(&mut self, now: u64, mut waiting: WaitingPaste) {
         self.flush_resize();
         match self.session.paste(&waiting.bytes, waiting.bracketed) {
-            Admit::Queued => {}
+            Admit::Queued => self.bottom_on_input(),
             Admit::Wait => {
                 waiting.retry_at = now.saturating_add(50);
                 self.io.pending_paste = Some(waiting);

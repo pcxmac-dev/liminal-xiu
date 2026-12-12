@@ -45,7 +45,7 @@ use xiu_core::wake::{UserEvent, WakeSender};
 use xiu_core::{Frame, Observed, PlaceTracker, RenderBackend, RevealPlan};
 use xiu_pty::Size;
 use xiu_render::fonts::system_glyphs;
-use xiu_render::{CellLook, Renderer};
+use xiu_render::{CellLook, Renderer, TermExtras};
 use xiu_term::keyboard::Activity;
 
 use crate::input::{
@@ -110,9 +110,10 @@ impl Surfaces {
     fn frame<R, P, O>(
         &mut self,
         shown: bool,
+        focused: bool,
         now: u64,
         renderer: &mut R,
-        prepare: impl FnOnce(&mut R, &xiu_term::Term, CellLook) -> P,
+        prepare: impl FnOnce(&mut R, &xiu_term::Term, CellLook, &TermExtras<'_>) -> P,
         present: impl FnOnce(&mut R, P, &Self) -> O,
     ) -> FrameInput<O> {
         let Some(tab) = &mut self.tab else {
@@ -130,7 +131,14 @@ impl Surfaces {
             });
             match frame_input(shown, self.front, look) {
                 FrameInput::Tab(look) => {
-                    let prepared = prepare(renderer, &s.term, look);
+                    let extras = TermExtras {
+                        focused,
+                        scroll_top: s.scroll.anchor,
+                        history_epoch: s.history_epoch,
+                        new_output: s.scroll.new_output && !s.term.alt_screen(),
+                        preedit: tab.preedit.as_ref().map_or("", |(text, _)| text.as_str()),
+                    };
+                    let prepared = prepare(renderer, &s.term, look, &extras);
                     hold = Some(began.elapsed());
                     FrameInput::Tab(prepared)
                 }
@@ -209,6 +217,7 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     last_title: String,
     keyboard: Keyboard,
     wheel: Wheel,
+    horizontal_wheel: Wheel,
     modifiers: ModifiersState,
     exit_code: i32,
     /// Whether the animation starts on (`--no-animation`: off); the shell's `mystify` after.
@@ -257,6 +266,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             last_title: APP_TITLE.into(),
             keyboard: Keyboard::default(),
             wheel: Wheel::default(),
+            horizontal_wheel: Wheel::default(),
             modifiers: ModifiersState::empty(),
             exit_code: 0,
             animation,
@@ -568,6 +578,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn cancel_composition(&mut self) {
+        if let Some(tab) = &mut self.surfaces.tab {
+            tab.preedit = None;
+        }
         if std::mem::take(&mut self.composing) {
             self.discard_ime_commit = true;
             if let Some(shell) = &mut self.shell {
@@ -785,16 +798,17 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         let renderer = self.renderer.as_mut().unwrap();
         let frame = self.surfaces.frame(
             shown,
+            self.focused,
             now,
             renderer,
-            |renderer, term, look| {
+            |renderer, term, look, extras| {
                 let cursor = term.cursor();
                 let area = xiu_core::shell::Cursor {
                     row: cursor.row,
                     col: cursor.col,
                     width: 1,
                 };
-                (renderer.prepare_term(term, look), area)
+                (renderer.prepare_term(term, look, extras), area)
             },
             |renderer, (prepared, cursor), surfaces| {
                 let outcome = surfaces.draw_chrome(
@@ -961,12 +975,19 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             }
         }
         if self.tab_visible() {
-            if let Ime::Commit(text) = event
-                && let Some(tab) = &mut self.surfaces.tab
-            {
-                tab.ime_commit(&text);
+            if let Some(tab) = &mut self.surfaces.tab {
+                match event {
+                    Ime::Preedit(text, range) if tab.accepts_input() && !text.is_empty() => {
+                        tab.preedit = Some((text, range));
+                    }
+                    Ime::Commit(text) => {
+                        tab.preedit = None;
+                        tab.ime_commit(&text);
+                    }
+                    _ => tab.preedit = None,
+                }
             }
-            Effect::None
+            Effect::Redraw
         } else {
             self.shell
                 .as_mut()
@@ -1053,6 +1074,31 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
+    fn tab_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
+        if self.modifiers.control_key() {
+            return;
+        }
+        let (Some(r), Some(tab)) = (&self.renderer, &mut self.surfaces.tab) else {
+            return;
+        };
+        let cell = r.cell();
+        let rows = self.wheel.rows(delta, cell.height);
+        let cols = self.horizontal_wheel.columns(delta, cell.width);
+        let point = self.widget_pointer.point.unwrap_or_default();
+        let at = crate::tab::scroll::cell_at(point, cell, r.margins(), r.grid());
+        let mods = xiu_term::input::Mods {
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+            ctrl: false,
+        };
+        tab.wheel(
+            self.started.elapsed().as_millis() as u64,
+            (cols, rows),
+            at,
+            mods,
+        );
+    }
+
     fn switch_surface(&mut self) {
         self.surfaces.menu = None;
         self.surfaces.front = match self.surfaces.front {
@@ -1124,6 +1170,12 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Copy | TabKey::Consumed => {}
+            TabKey::Scroll(motion) => {
+                if let Some(tab) = &mut self.surfaces.tab {
+                    tab.scroll(motion);
+                }
+                self.after(event_loop, Effect::Redraw);
+            }
             TabKey::Program => {
                 if self.program_stroke(now, &stroke)
                     && let (Some(size), Some(tab)) = (self.size(), &mut self.surfaces.tab)
@@ -1305,6 +1357,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                 {
                     tab.focus(true);
                 }
+                self.after(event_loop, Effect::Redraw);
             }
             WindowEvent::KeyboardInput { event, .. } => self.key(event_loop, event),
             WindowEvent::ModifiersChanged(m) => {
@@ -1341,7 +1394,8 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
-                if self.keyboard.page.active()
+                if self.surfaces.owner().is_none()
+                    && self.keyboard.page.active()
                     && let Some(r) = &self.renderer
                 {
                     self.keyboard
@@ -1372,10 +1426,12 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.after(event_loop, Effect::Redraw);
                     return;
                 }
+                log::debug!("wheel {delta:?} {phase:?}");
                 if self.tab_visible() {
+                    self.tab_wheel(delta);
+                    self.after(event_loop, Effect::Redraw);
                     return;
                 }
-                log::debug!("wheel {delta:?} {phase:?}");
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
                 let rows = self.wheel.rows(delta, row);
                 if let Some(shell) = &mut self.shell {
@@ -1532,9 +1588,14 @@ mod tests {
             h.output.send(bytes.to_vec()).unwrap();
             recv(&h.wakes);
             x.tab_wake(1);
-            let frame =
-                x.surfaces
-                    .frame(x.shown(), 0, &mut (), |_, _, look| look, |_, look, _| look);
+            let frame = x.surfaces.frame(
+                x.shown(),
+                x.focused,
+                0,
+                &mut (),
+                |_, _, look, _| look,
+                |_, look, _| look,
+            );
             assert_eq!(frame, expected);
         }
     }
@@ -1565,9 +1626,10 @@ mod tests {
         let mut surface = Surface(Vec::new());
         let frame = x.surfaces.frame(
             true,
+            true,
             0,
             &mut surface,
-            |surface, term, _| {
+            |surface, term, _, _| {
                 surface.0.push("lock taken");
                 let cursor = term.cursor().col;
                 surface.0.push("prepared");
@@ -1627,12 +1689,89 @@ mod tests {
         let mut x = ui(h.tab);
         let enter = stroke("Enter", "Enter");
         x.ime_event(Ime::Preedit("word".into(), Some((4, 4))));
+        assert_eq!(
+            x.surfaces.tab.as_ref().unwrap().preedit.as_ref(),
+            Some(&("word".to_owned(), Some((4, 4))))
+        );
         x.program_stroke(0, &enter);
+        assert!(h.writes.try_recv().is_err());
         x.ime_event(Ime::Preedit(String::new(), None));
         x.ime_event(Ime::Commit("語".into()));
         assert_eq!(recv(&h.writes), "語".as_bytes());
+        assert!(x.surfaces.tab.as_ref().unwrap().preedit.is_none());
         x.program_stroke(1, &enter);
         assert_eq!(recv(&h.writes), b"\r");
+    }
+
+    #[test]
+    fn preedit_leaves_the_tab_on_disable_switch_blur_commit_and_exit() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        for edge in ["disable", "switch", "blur", "commit", "exit"] {
+            x.focused = true;
+            x.ime_event(Ime::Preedit("候".into(), Some((0, 3))));
+            let frame = x.surfaces.frame(
+                true,
+                false,
+                0,
+                &mut (),
+                |_, _, _, extras| (extras.preedit.to_owned(), extras.focused),
+                |_, view, _| view,
+            );
+            assert_eq!(frame, FrameInput::Tab(("候".into(), false)));
+            match edge {
+                "disable" => {
+                    x.ime_event(Ime::Disabled);
+                }
+                "switch" => {
+                    x.switch_surface();
+                    x.switch_surface();
+                }
+                "blur" => x.focus_lost(),
+                "commit" => {
+                    x.ime_event(Ime::Commit("定".into()));
+                    assert_eq!(recv(&h.writes), "定".as_bytes());
+                }
+                _ => {
+                    h.exit.send(xiu_pty::Ended::Exit(0)).unwrap();
+                    recv(&h.wakes);
+                    x.tab_wake(1);
+                }
+            }
+            assert!(x.surfaces.tab.as_ref().unwrap().preedit.is_none(), "{edge}");
+        }
+        assert!(h.writes.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_scroll_chord_moves_the_view_and_only_admitted_input_returns_it_to_bottom() {
+        use crate::tab::scroll::Motion;
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        h.output.send(b"history\r\n".repeat(50)).unwrap();
+        recv(&h.wakes);
+        x.tab_wake(1);
+        let mut up = stroke("ArrowUp", "ArrowUp");
+        up.mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            x.route_stroke(&up, false, false),
+            TabKey::Scroll(Motion::Lines(1))
+        );
+        let t = x.surfaces.tab.as_mut().unwrap();
+        t.scroll(Motion::Lines(1));
+        assert!(t.state.with(|s| s.scroll.anchor.is_some()));
+        let mut key = stroke("KeyA", "a");
+        key.text = Some("a".into());
+        x.program_stroke(2, &key);
+        assert_eq!(recv(&h.writes), b"a");
+        let t = x.surfaces.tab.as_mut().unwrap();
+        assert!(t.state.with(|s| s.scroll.anchor.is_none()));
+        t.scroll(Motion::Top);
+        t.paste(3, "one\ntwo");
+        assert!(t.state.with(|s| s.scroll.anchor.is_some()));
+        t.answer_widget(4, menu::Action::Paste);
+        assert!(t.state.with(|s| s.scroll.anchor.is_none()));
+        assert_eq!(recv(&h.writes), b"one\rtwo");
     }
 
     #[test]

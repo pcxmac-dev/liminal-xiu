@@ -206,6 +206,17 @@ pub struct Wheel {
 }
 
 impl Wheel {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn columns(&mut self, delta: MouseScrollDelta, width: u32) -> isize {
+        let vertical = match delta {
+            MouseScrollDelta::LineDelta(x, _) => MouseScrollDelta::LineDelta(0., x),
+            MouseScrollDelta::PixelDelta(p) => {
+                MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0., p.x))
+            }
+        };
+        self.rows(vertical, width)
+    }
+
     pub fn rows(&mut self, delta: MouseScrollDelta, row_height: u32) -> isize {
         let rows = match delta {
             MouseScrollDelta::LineDelta(_, y) => f64::from(y) * ROWS_PER_NOTCH,

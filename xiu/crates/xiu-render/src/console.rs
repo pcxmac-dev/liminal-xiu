@@ -1,6 +1,7 @@
 //! Damage is relative to the pixels in one persistent console, independent of its panel.
 
 use crate::CellLook;
+use crate::viewport::{Row, RowCache, Viewport};
 use std::ops::Range;
 use wgpu::util::DeviceExt;
 use xiu_term::{CursorShape, Term};
@@ -30,19 +31,27 @@ struct SurfaceState {
     size: (u32, u32),
     scale: f64,
     screen_damage: u32,
+    scroll_top: Option<u64>,
+    history_epoch: u64,
     palette: [[u8; 3]; 256],
     defaults: ([u8; 3], [u8; 3], [u8; 3]),
     reverse: bool,
 }
 
 impl SurfaceState {
-    fn new(term: &Term, look: CellLook, size: (u32, u32), scale: f64) -> Self {
+    fn new(term: &Term, look: CellLook, size: (u32, u32), scale: f64, view: Viewport) -> Self {
         Self {
             identity: look.identity,
             grid: (term.cols(), term.rows()),
             size,
             scale,
-            screen_damage: term.screen_damage(),
+            screen_damage: if view.top.is_none() {
+                term.screen_damage()
+            } else {
+                0
+            },
+            scroll_top: view.top,
+            history_epoch: view.extras.history_epoch,
             palette: std::array::from_fn(|i| term.palette(i as u8)),
             defaults: term.default_colors(),
             reverse: term.modes().reverse,
@@ -58,17 +67,21 @@ struct Cursor {
     visible: bool,
     look_visible: bool,
     blink_on: bool,
+    focused: bool,
+    preedit: String,
 }
 
 impl Cursor {
-    fn new(term: &Term, look: CellLook) -> Self {
+    fn new(term: &Term, look: CellLook, view: Viewport) -> Self {
         Self {
-            row: term.cursor().row,
+            row: view.cursor_row(term).unwrap_or(usize::MAX),
             col: term.cursor().col,
             style: term.cursor_style(),
             visible: term.modes().cursor_visible,
             look_visible: look.cursor_visible,
             blink_on: look.blink_on,
+            focused: view.extras.focused,
+            preedit: view.extras.preedit.to_owned(),
         }
     }
 }
@@ -78,18 +91,50 @@ pub(crate) struct Painted {
     surface: SurfaceState,
     cursor: Cursor,
     rows: Vec<u32>,
+    screen_damage: u32,
+    /// A history row is immutable. Keep a visual key only for the live suffix of
+    /// a scrolled frame, where a line can subsequently migrate into history.
+    live: Vec<u64>,
+    new_output: bool,
 }
 
 impl Painted {
+    #[cfg(test)]
     pub(crate) fn capture(term: &Term, look: CellLook, size: (u32, u32), scale: f64) -> Self {
+        Self::capture_view(
+            term,
+            look,
+            size,
+            scale,
+            Viewport::new(term, Default::default()),
+        )
+    }
+
+    pub(crate) fn capture_view(
+        term: &Term,
+        look: CellLook,
+        size: (u32, u32),
+        scale: f64,
+        view: Viewport,
+    ) -> Self {
         Self {
-            surface: SurfaceState::new(term, look, size, scale),
-            cursor: Cursor::new(term, look),
+            surface: SurfaceState::new(term, look, size, scale, view),
+            cursor: Cursor::new(term, look, view),
             rows: (0..term.rows()).map(|r| term.row(r).damage).collect(),
+            screen_damage: term.screen_damage(),
+            live: if view.top.is_some() {
+                (0..term.rows() - view.history_rows)
+                    .map(|r| Row::screen(term, r).pixels_key(term))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            new_output: view.top.is_some() && view.extras.new_output,
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn damage_plan(
     last: Option<&Painted>,
     term: &Term,
@@ -97,17 +142,58 @@ pub(crate) fn damage_plan(
     size: (u32, u32),
     scale: f64,
 ) -> Repaint {
+    view_damage(
+        last,
+        term,
+        look,
+        size,
+        scale,
+        Viewport::new(term, Default::default()),
+        &mut RowCache::default(),
+    )
+}
+
+pub(crate) fn view_damage(
+    last: Option<&Painted>,
+    term: &Term,
+    look: CellLook,
+    size: (u32, u32),
+    scale: f64,
+    view: Viewport,
+    cache: &mut RowCache,
+) -> Repaint {
     let Some(last) = last else {
         return Repaint::All;
     };
-    if last.surface != SurfaceState::new(term, look, size, scale) {
+    if last.surface != SurfaceState::new(term, look, size, scale, view) {
         return Repaint::All;
     }
-    let cursor = Cursor::new(term, look);
+    let cursor = Cursor::new(term, look, view);
     let moved = cursor != last.cursor;
+    let mark = last.new_output != (view.top.is_some() && view.extras.new_output);
+    let old_history = term.rows() - last.live.len();
     let rows: Vec<_> = (0..term.rows())
         .filter(|&r| {
-            term.row(r).damage != last.rows[r] || moved && (r == cursor.row || r == last.cursor.row)
+            if moved && (r == cursor.row || r == last.cursor.row) || mark && r + 1 == term.rows() {
+                return true;
+            }
+            if view.top.is_none() {
+                return term.row(r).damage != last.rows[r];
+            }
+            match (r.checked_sub(old_history), view.screen_row(r)) {
+                (None, None) => false,
+                (None, Some(_)) => true,
+                (Some(old), Some(live))
+                    if old == live
+                        && term.screen_damage() == last.screen_damage
+                        && term.row(live).damage == last.rows[old] =>
+                {
+                    false
+                }
+                (Some(old), _) => {
+                    cache.visible(term, look.identity, view, r).pixels_key(term) != last.live[old]
+                }
+            }
         })
         .collect();
     if rows.is_empty() {

@@ -8,6 +8,7 @@ use xiu_term::cell::{Cell, Color, Underline, flags};
 use xiu_term::{CursorShape, Term};
 
 use crate::glyphs::Face;
+use crate::viewport::{Row, Viewport};
 
 /// Presentation state owned by the tab or line shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,17 +34,28 @@ pub(crate) struct GlyphRef {
     pub col: usize,
     pub width: usize,
     pub face: Face,
+    preedit: Option<(usize, usize)>,
 }
 
 impl GlyphRef {
+    #[cfg(test)]
     pub fn text<'a>(self, term: &Term, scratch: &'a mut String) -> &'a str {
-        let cell = &term.row_cells(self.row)[self.col];
-        scratch.clear();
-        if let Some(c) = cell.char() {
-            scratch.push(c);
-        } else {
-            term.cell_text(cell, scratch);
+        self.visible_text(term, None, "", scratch)
+    }
+
+    pub fn visible_text<'a>(
+        self,
+        term: &Term,
+        source: Option<Row>,
+        preedit: &'a str,
+        scratch: &'a mut String,
+    ) -> &'a str {
+        if let Some((start, end)) = self.preedit {
+            return &preedit[start..end];
         }
+        let row = source.unwrap_or_else(|| Row::screen(term, self.row));
+        scratch.clear();
+        row.text(term, &row.cells[self.col], scratch);
         scratch
     }
 }
@@ -118,6 +130,7 @@ fn has_ink(c: char) -> bool {
 
 fn glyph(
     term: &Term,
+    source: Row,
     row: usize,
     col: usize,
     cell: &Cell,
@@ -130,7 +143,7 @@ fn glyph(
         has_ink(c)
     } else {
         cluster.clear();
-        term.cell_text(cell, cluster);
+        source.text(term, cell, cluster);
         cluster.chars().any(has_ink)
     };
     visible.then(|| GlyphRef {
@@ -138,6 +151,7 @@ fn glyph(
         col,
         width: (1 + usize::from(cell.is_wide())).min(term.cols() - col),
         face: face(cell.flags),
+        preedit: None,
     })
 }
 
@@ -242,12 +256,19 @@ impl<T: Copy + PartialEq> Run<T> {
 
 /// Append one row's background, glyph and decoration instances. The final column
 /// boundary closes any remaining runs. The cursor is appended after *all* rows.
-fn prepare_row(term: &Term, row: usize, grid: Grid, cluster: &mut String, out: &mut CellLayers) {
+fn prepare_row(
+    term: &Term,
+    source: Row,
+    row: usize,
+    grid: Grid,
+    cluster: &mut String,
+    out: &mut CellLayers,
+) {
     let mut background = Run::new();
     let mut under = Run::new();
     let mut strike = Run::new();
     let mut over = Run::new();
-    let cells = term.row_cells(row);
+    let cells = source.cells;
     for col in 0..=cells.len() {
         let mut bg = None;
         let mut ul = None;
@@ -263,7 +284,7 @@ fn prepare_row(term: &Term, row: usize, grid: Grid, cluster: &mut String, out: &
             if cell.flags & flags::INVISIBLE == 0 {
                 let style = underline(cell.flags);
                 if style != Underline::None {
-                    let colour = term.cell_extra(cell).ul;
+                    let (colour, _) = source.decoration(term, cell);
                     ul = Some((
                         style,
                         if colour == Color::DEFAULT {
@@ -275,7 +296,7 @@ fn prepare_row(term: &Term, row: usize, grid: Grid, cluster: &mut String, out: &
                 }
                 strike_colour = (cell.flags & flags::STRIKE != 0).then_some(ink.fg);
                 over_colour = (cell.flags & flags::OVERLINE != 0).then_some(ink.fg);
-                if let Some(g) = glyph(term, row, col, cell, cluster) {
+                if let Some(g) = glyph(term, source, row, col, cell, cluster) {
                     out.text.push(grid.instance(
                         grid.rect(row, col..col + g.width),
                         ink.fg,
@@ -308,10 +329,14 @@ fn prepare_row(term: &Term, row: usize, grid: Grid, cluster: &mut String, out: &
 fn prepare_cursor(
     term: &Term,
     look: CellLook,
+    view: Viewport,
     grid: Grid,
     cluster: &mut String,
     front: &mut Vec<CellInstance>,
 ) {
+    let Some(row) = view.cursor_row(term) else {
+        return;
+    };
     let (shape, blinks) = term.cursor_style();
     if !look.cursor_visible || !term.modes().cursor_visible || (blinks && !look.blink_on) {
         return;
@@ -325,7 +350,19 @@ fn prepare_cursor(
     };
     let cell = &cells[col];
     let width = (1 + usize::from(cell.is_wide())).min(cells.len() - col);
-    let [x, y, w, h] = grid.rect(cursor.row, col..col + width);
+    let [x, y, w, h] = grid.rect(row, col..col + width);
+    if !view.extras.focused {
+        let t = grid.thickness().min(w).max(1);
+        for edge in [
+            [x, y, w, t],
+            [x, y + h - t, w, t],
+            [x, y, t, h],
+            [x + w - t, y, t, h],
+        ] {
+            front.push(grid.instance(edge, term.default_colors().2, None));
+        }
+        return;
+    }
     let rect = match shape {
         CursorShape::Block => [x, y, w, h],
         CursorShape::Underline => {
@@ -336,18 +373,74 @@ fn prepare_cursor(
     };
     front.push(grid.instance(rect, term.default_colors().2, None));
     if shape == CursorShape::Block
-        && let Some(g) = glyph(term, cursor.row, col, cell, cluster)
+        && let Some(g) = glyph(term, Row::screen(term, cursor.row), row, col, cell, cluster)
     {
         front.push(grid.instance(rect, Ink::of(term, cell).bg, Some(g)));
     }
 }
 
 impl Grid {
+    fn preedit(
+        self,
+        term: &Term,
+        row: usize,
+        source: Row,
+        text: &str,
+        front: &mut Vec<CellInstance>,
+    ) {
+        let widths = term.widths();
+        let mut col = term.cursor().col;
+        if source.cells[col].is_spacer() {
+            col = col.saturating_sub(1);
+        }
+        let mut chars = text.char_indices().peekable();
+        while let Some((start, c)) = chars.next() {
+            if c.is_control() {
+                continue;
+            }
+            let width = widths.width(c).max(1);
+            if col + width > source.cells.len() {
+                break;
+            }
+            while chars
+                .peek()
+                .is_some_and(|&(_, mark)| !mark.is_control() && widths.width(mark) == 0)
+            {
+                chars.next();
+            }
+            let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+            let rect = self.rect(row, col..col + width);
+            let ink = Ink::of(term, &source.cells[col]);
+            for column in col..col + width {
+                let bg = Ink::of(term, &source.cells[column]).bg;
+                front.push(self.instance(self.rect(row, column..column + 1), bg, None));
+            }
+            if has_ink(c) {
+                front.push(self.instance(
+                    rect,
+                    ink.fg,
+                    Some(GlyphRef {
+                        row,
+                        col,
+                        width,
+                        face: Face::Regular,
+                        preedit: Some((start, end)),
+                    }),
+                ));
+            }
+            self.draw_underline(rect, Underline::Single, ink.fg, front);
+            col += width;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         self,
         term: &Term,
         row: usize,
         look: CellLook,
+        view: Viewport,
+        source: Row,
         cluster: &mut String,
         out: &mut CellLayers,
     ) {
@@ -357,9 +450,26 @@ impl Grid {
         if self.cell.width == 0 || self.cell.height == 0 {
             return;
         }
-        prepare_row(term, row, self, cluster, out);
-        if term.cursor().row == row {
-            prepare_cursor(term, look, self, cluster, &mut out.front);
+        prepare_row(term, source, row, self, cluster, out);
+        if view.cursor_row(term) == Some(row) {
+            prepare_cursor(term, look, view, self, cluster, &mut out.front);
+            self.preedit(term, row, source, view.extras.preedit, &mut out.front);
+        }
+        if row + 1 == term.rows() && view.top.is_some() && view.extras.new_output {
+            // A downward chevron at the lower right points to incoming output.
+            let [x, y, w, h] = self.rect(row, term.cols() - 1..term.cols());
+            let t = self.thickness().min(w);
+            for i in 0..3 {
+                let inset = i * t;
+                if 2 * inset >= w || (4 - i) * t > h {
+                    continue;
+                }
+                out.front.push(self.instance(
+                    [x + inset, y + h - (4 - i) * t, w - 2 * inset, t],
+                    term.default_colors().2,
+                    None,
+                ));
+            }
         }
     }
 }
@@ -387,10 +497,12 @@ pub(crate) fn prepare_cells(
         srgb,
     };
     let mut cluster = String::new();
+    let view = Viewport::new(term, Default::default());
     for row in 0..term.rows() {
         // Check every row of every layout used by the R2 corpus against its scissor.
         let mut single = CellLayers::default();
-        grid.prepare(term, row, look, &mut cluster, &mut single);
+        let source = Row::screen(term, row);
+        grid.prepare(term, row, look, view, source, &mut cluster, &mut single);
         let top = (grid.margins.top + row as u32 * cell.height) as f32;
         for instance in single.back.iter().chain(&single.text).chain(&single.front) {
             assert!(
@@ -398,9 +510,9 @@ pub(crate) fn prepare_cells(
                     && instance.rect[1] + instance.rect[3] <= top + cell.height as f32
             );
         }
-        prepare_row(term, row, grid, &mut cluster, out);
+        prepare_row(term, source, row, grid, &mut cluster, out);
     }
-    prepare_cursor(term, look, grid, &mut cluster, &mut out.front);
+    prepare_cursor(term, look, view, grid, &mut cluster, &mut out.front);
 }
 
 #[cfg(test)]

@@ -1,0 +1,316 @@
+//! Map a row on the panel to immutable history or the live screen.
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use xiu_term::Term;
+use xiu_term::cell::{CLUSTER_BIT, Cell, Color};
+use xiu_term::scrollback::{Tables, expand};
+use xiu_term::tables::{Clusters, Extras, Link, Links};
+use xiu_term::width::Widths;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TermExtras<'a> {
+    /// Absolute top history row. Rows are padded or clipped to the current width.
+    pub scroll_top: Option<u64>,
+    /// Advance on every grid reflow or session replacement. A reflow can reuse
+    /// absolute row numbers, even when two resizes restore the old dimensions.
+    pub history_epoch: u64,
+    pub new_output: bool,
+    pub focused: bool,
+    pub preedit: &'a str,
+}
+
+impl Default for TermExtras<'_> {
+    fn default() -> Self {
+        Self {
+            scroll_top: None,
+            history_epoch: 0,
+            new_output: false,
+            focused: true,
+            preedit: "",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Viewport<'a> {
+    pub extras: TermExtras<'a>,
+    pub top: Option<u64>,
+    pub history_rows: usize,
+}
+
+impl<'a> Viewport<'a> {
+    pub fn new(term: &Term, extras: TermExtras<'a>) -> Self {
+        let sb = term.scrollback();
+        let end = sb.first_abs() + sb.len() as u64;
+        let top = extras
+            .scroll_top
+            .filter(|_| !term.alt_screen() && !sb.is_empty())
+            .map(|top| top.clamp(sb.first_abs(), end - 1));
+        let history_rows = top.map_or(0, |top| (end - top).min(term.rows() as u64) as usize);
+        Self {
+            extras,
+            top,
+            history_rows,
+        }
+    }
+
+    pub fn screen_row(self, row: usize) -> Option<usize> {
+        row.checked_sub(self.history_rows)
+    }
+
+    pub fn cursor_row(self, term: &Term) -> Option<usize> {
+        let row = self.history_rows + term.cursor().row;
+        (row < term.rows()).then_some(row)
+    }
+}
+
+const CACHE_ROWS: usize = 32;
+
+#[derive(Default)]
+struct Interns {
+    clusters: Clusters,
+    extras: Extras,
+    links: Links,
+}
+
+#[derive(Default)]
+pub(crate) struct RowCache {
+    key: Option<(u64, u64, usize, usize, Widths)>,
+    rows: HashMap<u64, Vec<Cell>>,
+    tables: Interns,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Row<'a> {
+    pub cells: &'a [Cell],
+    history: Option<&'a Interns>,
+}
+
+impl<'a> Row<'a> {
+    pub fn screen(term: &'a Term, row: usize) -> Self {
+        Self {
+            cells: term.row_cells(row),
+            history: None,
+        }
+    }
+
+    pub fn text(self, term: &Term, cell: &Cell, out: &mut String) {
+        if let Some(c) = cell.char() {
+            out.push(c);
+        } else if let Some(tables) = self.history {
+            out.extend(tables.clusters.get(cell.ch & !CLUSTER_BIT));
+        } else {
+            term.cell_text(cell, out);
+        }
+    }
+
+    /// A history cell's extra and its link refer to the same expansion's tables.
+    pub fn decoration(self, term: &Term, cell: &Cell) -> (Color, Option<&'a Link>) {
+        if let Some(tables) = self.history {
+            let extra = tables.extras.get(cell.extra);
+            (extra.ul, tables.links.get(extra.link))
+        } else {
+            (term.cell_extra(cell).ul, None)
+        }
+    }
+
+    /// Compare a live row with the same absolute line after it enters history.
+    /// Table indices can change at that boundary; hash the resolved visual data.
+    pub fn pixels_key(self, term: &Term) -> u64 {
+        let mut key = DefaultHasher::new();
+        let mut cluster = String::new();
+        for cell in self.cells {
+            (cell.flags, cell.fg, cell.bg, self.decoration(term, cell).0).hash(&mut key);
+            if let Some(c) = cell.char() {
+                c.hash(&mut key);
+            } else {
+                cluster.clear();
+                self.text(term, cell, &mut cluster);
+                cluster.hash(&mut key);
+            }
+        }
+        key.finish()
+    }
+}
+
+impl RowCache {
+    pub fn visible<'a>(
+        &'a mut self,
+        term: &'a Term,
+        identity: u64,
+        view: Viewport,
+        row: usize,
+    ) -> Row<'a> {
+        if let Some(screen) = view.screen_row(row) {
+            return Row::screen(term, screen);
+        }
+        let abs = view.top.unwrap() + row as u64;
+        let key = (
+            identity,
+            view.extras.history_epoch,
+            term.cols(),
+            term.rows(),
+            term.widths(),
+        );
+        if self.key != Some(key) || (self.rows.len() == CACHE_ROWS && !self.rows.contains_key(&abs))
+        {
+            self.rows.clear();
+            self.tables.clusters.clear();
+            self.tables.extras.clear();
+            self.tables.links.clear();
+            self.key = Some(key);
+        }
+        let cells = self.rows.entry(abs).or_insert_with(|| {
+            let sb = term.scrollback();
+            let mut out = Vec::new();
+            expand(
+                sb.get((abs - sb.first_abs()) as usize).unwrap(),
+                term.widths(),
+                &mut Tables {
+                    clusters: &mut self.tables.clusters,
+                    extras: &mut self.tables.extras,
+                    links: &mut self.tables.links,
+                },
+                &mut out,
+            );
+            out.resize(term.cols(), Cell::BLANK);
+            out
+        });
+        Row {
+            cells,
+            history: Some(&self.tables),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xiu_term::{Config, cell::flags};
+
+    #[test]
+    fn a_row_pulled_back_edited_and_returned_at_the_same_absolute_index_is_rebuilt() {
+        let mut t = Term::new(Config {
+            cols: 8,
+            rows: 2,
+            ..Default::default()
+        });
+        t.advance(b"old\r\nb\r\nc");
+        let mut extras = TermExtras {
+            scroll_top: Some(0),
+            ..Default::default()
+        };
+        let mut cache = RowCache::default();
+        let view = Viewport::new(&t, extras);
+        assert_eq!(cache.visible(&t, 1, view, 0).cells[0].char(), Some('o'));
+        let look = crate::CellLook::LINE_SHELL;
+        let size = (80, 28);
+        let painted = crate::console::Painted::capture_view(&t, look, size, 1., view);
+        t.resize(8, 3);
+        t.advance(b"\x1b[1;1Hnew\x1b[3;1H");
+        t.resize(8, 2);
+        extras.history_epoch += 2;
+        let view = Viewport::new(&t, extras);
+        assert_eq!(view.top, Some(0));
+        assert_eq!(
+            crate::console::view_damage(Some(&painted), &t, look, size, 1., view, &mut cache),
+            crate::console::Repaint::All
+        );
+        assert_eq!(cache.visible(&t, 1, view, 0).cells[0].char(), Some('n'));
+    }
+
+    #[test]
+    fn damage_tracks_a_mixed_view_as_its_live_rows_move_into_history() {
+        use crate::{
+            CellLook,
+            console::{Painted, Repaint, view_damage},
+        };
+        let mut term = Term::new(Config {
+            cols: 8,
+            rows: 4,
+            ..Default::default()
+        });
+        term.advance(b"\x1b[?25lfirst\r\ntwo\r\nthree\r\nfour\r\nfive");
+        let extras = TermExtras {
+            scroll_top: Some(0),
+            ..Default::default()
+        };
+        let view = Viewport::new(&term, extras);
+        let size = (128, 100);
+        let look = CellLook::LINE_SHELL;
+        let mut cache = RowCache::default();
+        let last = Painted::capture_view(&term, look, size, 1., view);
+        assert_eq!(view.history_rows, 1);
+        term.advance(b"\r\nsix");
+        let view = Viewport::new(&term, extras);
+        assert_eq!(view.history_rows, 2);
+        assert_eq!(
+            view_damage(Some(&last), &term, look, size, 1., view, &mut cache),
+            Repaint::None
+        );
+        term.advance(b"\x1b[1;1Hnew\x1b[4;4H");
+        assert_eq!(
+            view_damage(Some(&last), &term, look, size, 1., view, &mut cache),
+            Repaint::Rows(vec![2])
+        );
+        let moved = Viewport::new(
+            &term,
+            TermExtras {
+                scroll_top: Some(1),
+                ..extras
+            },
+        );
+        assert_eq!(
+            view_damage(Some(&last), &term, look, size, 1., moved, &mut cache),
+            Repaint::All
+        );
+        term.advance(b"\x1b[?1049h");
+        assert_eq!(Viewport::new(&term, extras).top, None);
+        term.advance(b"\x1b[?1049l");
+        assert_eq!(Viewport::new(&term, extras).top, Some(0));
+    }
+
+    #[test]
+    fn expanded_rows_keep_wide_clusters_underlines_and_links_in_their_own_tables() {
+        let mut term = Term::new(Config {
+            cols: 8,
+            rows: 2,
+            ..Default::default()
+        });
+        for i in 0..128 {
+            let base = char::from(b'a' + (i % 23) as u8);
+            term.advance(format!("\x1b]8;id=r{i};https://example.org/{i}\x07\x1b[4:3;58;2;4;5;6m界{base}\u{301}\x1b[0m\x1b]8;;\x07\r\n").as_bytes());
+        }
+        let mut cache = RowCache::default();
+        for i in 0..120u64 {
+            let view = Viewport::new(
+                &term,
+                TermExtras {
+                    scroll_top: Some(i),
+                    ..Default::default()
+                },
+            );
+            let row = cache.visible(&term, 1, view, 0);
+            assert_eq!(row.cells.len(), 8);
+            assert!(row.cells[0].is_wide() && row.cells[1].is_spacer());
+            assert_eq!(row.cells[0].char(), Some('界'));
+            let mut cluster = String::new();
+            row.text(&term, &row.cells[2], &mut cluster);
+            assert_eq!(
+                cluster,
+                format!("{}\u{301}", char::from(b'a' + (i % 23) as u8))
+            );
+            assert_eq!((row.cells[2].flags & flags::UL_MASK) >> flags::UL_SHIFT, 3);
+            let (ul, link) = row.decoration(&term, &row.cells[2]);
+            assert_eq!(ul, Color::rgb(4, 5, 6));
+            assert_eq!(
+                link.unwrap().uri.as_ref(),
+                format!("https://example.org/{i}")
+            );
+            assert!(cache.rows.len() <= CACHE_ROWS);
+            assert_eq!(cache.tables.clusters.len(), cache.rows.len());
+            assert_eq!(cache.tables.extras.len(), cache.rows.len());
+            assert_eq!(cache.tables.links.len(), cache.rows.len());
+        }
+    }
+}

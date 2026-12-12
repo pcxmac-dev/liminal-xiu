@@ -206,7 +206,7 @@ impl Harness {
         }
     }
 
-    fn fed(&self, bytes: &[u8]) {
+    pub(super) fn fed(&self, bytes: &[u8]) {
         self.output.send(bytes.to_vec()).unwrap();
         // The next read starts only after the previous parse, queue, and notify have completed.
         received(&self.ready);
@@ -584,6 +584,7 @@ fn enter_archives_the_screen_and_runs_the_next_shell_with_the_same_id() {
     assert_eq!(screen(&h.tab), before);
     ports.output.send(b"next session".to_vec()).unwrap();
     h.tab.restart(SIZE, &starter, wakes).unwrap();
+    assert_eq!(h.tab.state.with(|s| s.history_epoch), 1);
     assert_eq!(starter.calls.load(Ordering::SeqCst), 1);
     assert!(h.tab.accepts_input());
     assert!(h.tab.state.with(|s| s.term.scrollback().len() >= 2));
@@ -617,6 +618,10 @@ fn stand_in_session_records_no_program_or_input_content() {
     );
     h.wake();
     assert_eq!(h.tab.title, "private-title-marker");
+    h.tab.preedit = Some(("private-compose-marker".into(), None));
+    h.fed(&b"scroll\r\n".repeat(50));
+    h.tab.scroll(super::scroll::Motion::PageUp);
+    assert!(h.tab.state.with(|s| s.scroll.anchor.is_some()));
     assert_eq!(h.tab.state.with(|s| s.clipboard_discarded), 1);
     h.tab.paste(0, "private-paste-marker\nsecond-line");
     h.tab.answer_widget(0, xiu_core::menu::Action::Paste);
@@ -653,6 +658,7 @@ fn stand_in_session_records_no_program_or_input_content() {
         "private-paste-marker",
         "private-key-marker",
         "private-program-marker",
+        "private-compose-marker",
     ] {
         assert!(!records.contains(marker));
     }

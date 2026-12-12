@@ -52,6 +52,19 @@ fn only_vulkan_lavapipe_can_bless() {
     assert!(!may_bless(true, Vulkan, "SwiftShader", "Google"));
 }
 
+/// Run exact pixel probes before this call. Claude supplies the first reference
+/// from lavapipe. Once present it always goes through the ordinary comparison.
+pub(super) fn pending_reference(gpu: &HeadlessDevice, name: &str, size: (u32, u32), pixels: &[u8]) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/goldens")
+        .join(format!("{name}.png"));
+    if path.try_exists().unwrap() || enabled("XIU_DRAW_BLESS") {
+        golden(gpu, name, size, pixels);
+    } else {
+        eprintln!("Pixel probes passed; awaiting the first lavapipe reference for {name}.png");
+    }
+}
+
 pub(super) fn golden(gpu: &HeadlessDevice, name: &str, size: (u32, u32), pixels: &[u8]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = root.join("tests/goldens").join(format!("{name}.png"));

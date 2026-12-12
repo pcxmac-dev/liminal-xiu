@@ -309,12 +309,12 @@ let b = \"//\"; "
             .1
             .split_once("}); if let Some(hold)")
             .unwrap();
-        assert!(locked.contains("let prepared = prepare(renderer, &s.term, look);"));
+        assert!(locked.contains("let prepared = prepare(renderer, &s.term, look, &extras);"));
         assert!(!locked.contains("present(renderer"));
         assert!(unlocked.contains("let outcome = present(renderer, prepared, self);"));
         let draw = w.split_once("fn draw(&mut self) {").unwrap().1;
         let after_prepare = draw
-            .split_once("renderer.prepare_term(term, look)")
+            .split_once("renderer.prepare_term(term, look, extras)")
             .unwrap()
             .1;
         assert!(after_prepare.contains("|renderer, (prepared, cursor), surfaces|"));
@@ -324,7 +324,7 @@ let b = \"//\"; "
         );
         assert!(!w.contains(".render_term("));
         let renderer = flat(&code(include_str!("../../xiu-render/src/lib.rs")));
-        assert!(renderer.contains("let prepared = self.prepare_term(term, look); self.present_prepared(prepared, animation, chrome, Widgets::default())"));
+        assert!(renderer.contains("let prepared = self.prepare_term(term, look, &TermExtras::default()); self.present_prepared(prepared, animation, chrome, Widgets::default())"));
     }
 
     #[test]
@@ -332,6 +332,11 @@ let b = \"//\"; "
         let w = flat(&code(WINDOW));
         assert!(w.contains("UserEvent::PtyOutput { tab } | UserEvent::ChildExited { tab, .. } => { if let Some(target) = self.tab_wake(tab)"));
         assert!(w.contains("WindowEvent::Focused(false) => { self.focus_lost();"));
+        let wheel = w
+            .split_once("WindowEvent::MouseWheel { delta, phase, .. } => {")
+            .unwrap()
+            .1;
+        assert!(wheel.contains("if self.tab_visible() { self.tab_wheel(delta); self.after(event_loop, Effect::Redraw); return; }"));
     }
 
     #[test]

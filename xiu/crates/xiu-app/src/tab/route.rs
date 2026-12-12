@@ -2,6 +2,7 @@
 //! edge; shortcut classification must never advance its key composer.
 
 use crate::keyboard::Stroke;
+use crate::tab::scroll::Motion;
 use winit::keyboard::ModifiersState;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum TabKey {
     Close,
     Widget,
     InterruptPaste,
+    Scroll(Motion),
     Consumed,
 }
 
@@ -106,12 +108,48 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope, &str)] = &[
         SelectionOnWindows,
         "R10",
     ),
-    (SHIFT, Logical("PageUp"), Consumed, PrimaryScreen, "R5"),
-    (SHIFT, Logical("PageDown"), Consumed, PrimaryScreen, "R5"),
-    (BOTH, Logical("ArrowUp"), Consumed, PrimaryScreen, "R5"),
-    (BOTH, Logical("ArrowDown"), Consumed, PrimaryScreen, "R5"),
-    (BOTH, Logical("Home"), Consumed, PrimaryScreen, "R5"),
-    (BOTH, Logical("End"), Consumed, PrimaryScreen, "R5"),
+    (
+        SHIFT,
+        Logical("PageUp"),
+        TabKey::Scroll(Motion::PageUp),
+        PrimaryScreen,
+        "R5",
+    ),
+    (
+        SHIFT,
+        Logical("PageDown"),
+        TabKey::Scroll(Motion::PageDown),
+        PrimaryScreen,
+        "R5",
+    ),
+    (
+        BOTH,
+        Logical("ArrowUp"),
+        TabKey::Scroll(Motion::Lines(1)),
+        PrimaryScreen,
+        "R5",
+    ),
+    (
+        BOTH,
+        Logical("ArrowDown"),
+        TabKey::Scroll(Motion::Lines(-1)),
+        PrimaryScreen,
+        "R5",
+    ),
+    (
+        BOTH,
+        Logical("Home"),
+        TabKey::Scroll(Motion::Top),
+        PrimaryScreen,
+        "R5",
+    ),
+    (
+        BOTH,
+        Logical("End"),
+        TabKey::Scroll(Motion::Bottom),
+        PrimaryScreen,
+        "R5",
+    ),
     (BOTH, Letter("f", "KeyF"), Consumed, Always, "R11"),
     (BOTH, Letter("t", "KeyT"), Consumed, Always, "R12"),
     (CTRL, Logical("="), Consumed, Always, "R13"),
@@ -232,16 +270,16 @@ mod tests {
                 route_tab_key(&key("KeyC", "с", CTRL), ctx, Some("selected")),
                 copy
             );
-            for (name, mods) in [
-                ("PageUp", SHIFT),
-                ("PageDown", SHIFT),
-                ("ArrowUp", BOTH),
-                ("ArrowDown", BOTH),
-                ("Home", BOTH),
-                ("End", BOTH),
+            for (name, mods, motion) in [
+                ("PageUp", SHIFT, Motion::PageUp),
+                ("PageDown", SHIFT, Motion::PageDown),
+                ("ArrowUp", BOTH, Motion::Lines(1)),
+                ("ArrowDown", BOTH, Motion::Lines(-1)),
+                ("Home", BOTH, Motion::Top),
+                ("End", BOTH, Motion::Bottom),
             ] {
                 let k = key(name, name, mods);
-                assert_eq!(route_tab_key(&k, ctx, None), Consumed);
+                assert_eq!(route_tab_key(&k, ctx, None), TabKey::Scroll(motion));
                 assert_eq!(
                     route_tab_key(
                         &k,

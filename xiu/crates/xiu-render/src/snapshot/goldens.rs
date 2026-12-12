@@ -1,6 +1,7 @@
 //! Each picture goes through the production terminal, console and panel pipeline.
 mod compare;
 mod questions;
+mod viewport;
 use super::console_fixture::{TestConsole, term};
 use compare::golden;
 use std::fmt::Write;

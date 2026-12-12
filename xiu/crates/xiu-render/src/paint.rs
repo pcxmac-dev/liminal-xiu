@@ -21,10 +21,11 @@ use crate::backdrop::Backdrop;
 #[cfg(test)]
 use crate::cells::prepare_cells;
 use crate::cells::{CellInstance, CellLayers, CellLook, Grid};
-use crate::console::{Console, Painted, PanelPass, Repaint, damage_plan, row_band};
+use crate::console::{Console, Painted, PanelPass, Repaint, row_band, view_damage};
 use crate::glyphs::{Face, GlyphSource, bitmap_for, key_for, strike};
 use crate::toggle;
 use crate::view_term::ViewTerm;
+use crate::viewport::{Row, RowCache, TermExtras, Viewport};
 
 #[path = "chrome.rs"]
 pub mod chrome;
@@ -330,11 +331,17 @@ struct GlyphFrame<'a> {
 }
 
 impl GlyphFrame<'_> {
-    fn resolve(&mut self, term: &Term, instances: &[CellInstance]) -> Vec<Quad> {
+    fn resolve(
+        &mut self,
+        term: &Term,
+        row: Option<Row>,
+        preedit: &str,
+        instances: &[CellInstance],
+    ) -> Vec<Quad> {
         let mut quads = Vec::with_capacity(instances.len());
         for instance in instances {
             let placement = if let Some(glyph) = instance.glyph {
-                let grapheme = glyph.text(term, &mut self.cluster);
+                let grapheme = glyph.visible_text(term, row, preedit, &mut self.cluster);
                 let cell_px = [instance.rect[2] as u16, instance.rect[3] as u16];
                 let resolved = resolve_frame_glyph(
                     &mut self.ascii,
@@ -412,6 +419,7 @@ pub struct Painter {
     console: Option<Console>,
     panel: PanelPass,
     layers: CellLayers,
+    history: RowCache,
     /// Taken temporarily when lending its Term to paint_term.
     view_term: Option<Box<ViewTerm>>,
     view_generation: Option<(u64, (usize, usize))>,
@@ -456,6 +464,7 @@ impl Painter {
             clear: RowClear::new(device, format),
             panel: PanelPass::new(device, format),
             layers: CellLayers::default(),
+            history: RowCache::default(),
             view_term: Some(Box::default()),
             view_generation: None,
             format,
@@ -543,6 +552,7 @@ impl Painter {
         term: &Term,
         look: CellLook,
         repaint: &Repaint,
+        view: Viewport,
     ) -> bool {
         let grid = Grid {
             cell: self.cell(),
@@ -585,7 +595,7 @@ impl Painter {
                     .iter_mut()
                     .zip([&self.layers.back, &self.layers.text, &self.layers.front])
             {
-                let quads = glyphs.resolve(term, instances);
+                let quads = glyphs.resolve(term, None, "", instances);
                 text.upload_terminal(device, queue, glyphs.cache, size, quads);
             }
             return glyphs.skipped == 0;
@@ -594,13 +604,25 @@ impl Painter {
         let mut updates: [Vec<_>; 3] = Default::default();
         let mut cluster = String::new();
         for row in repaint.rows(term.rows()) {
-            grid.prepare(term, row, look, &mut cluster, &mut self.layers);
+            let source = self.history.visible(term, look.identity, view, row);
+            grid.prepare(
+                term,
+                row,
+                look,
+                view,
+                source,
+                &mut cluster,
+                &mut self.layers,
+            );
             for (rows, instances) in
                 updates
                     .iter_mut()
                     .zip([&self.layers.back, &self.layers.text, &self.layers.front])
             {
-                rows.push((row, glyphs.resolve(term, instances)));
+                rows.push((
+                    row,
+                    glyphs.resolve(term, Some(source), view.extras.preedit, instances),
+                ));
             }
         }
         for (text, rows) in [&mut self.back, &mut self.text, &mut self.front]
@@ -882,6 +904,28 @@ impl Painter {
         term: &Term,
         look: CellLook,
     ) -> Prepared {
+        self.prepare_viewport(
+            device,
+            queue,
+            glyph_cache,
+            size,
+            term,
+            look,
+            &TermExtras::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_viewport(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        glyph_cache: &mut GlyphCache,
+        size: (u32, u32),
+        term: &Term,
+        look: CellLook,
+        extras: &TermExtras,
+    ) -> Prepared {
         if self
             .console
             .as_ref()
@@ -894,14 +938,23 @@ impl Painter {
         {
             self.recorded = RecordedFrame::default();
         }
-        let repaint = damage_plan(self.painted.as_ref(), term, look, size, self.scale);
+        let view = Viewport::new(term, *extras);
+        let repaint = view_damage(
+            self.painted.as_ref(),
+            term,
+            look,
+            size,
+            self.scale,
+            view,
+            &mut self.history,
+        );
         let changed = repaint != Repaint::None;
         let painted = if changed {
             // Only submit_frame can certify this damage reached the console texture.
             // If surface acquisition misses, the next prepare rebuilds the console.
             self.painted = None;
-            self.prepare(device, queue, glyph_cache, size, term, look, &repaint)
-                .then(|| Painted::capture(term, look, size, self.scale))
+            self.prepare(device, queue, glyph_cache, size, term, look, &repaint, view)
+                .then(|| Painted::capture_view(term, look, size, self.scale, view))
         } else {
             None
         };
@@ -1008,7 +1061,8 @@ mod tests {
             size: (u32, u32),
             scale: f64,
         ) -> bool {
-            let changed = damage_plan(self.0.as_ref(), term, look, size, scale) != Repaint::None;
+            let changed = crate::console::damage_plan(self.0.as_ref(), term, look, size, scale)
+                != Repaint::None;
             self.0 = Some(Painted::capture(term, look, size, scale));
             changed
         }

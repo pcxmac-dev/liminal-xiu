@@ -44,6 +44,8 @@ pub use paint::chrome::Widgets;
 pub mod snapshot;
 pub mod toggle;
 mod view_term;
+mod viewport;
+pub use viewport::TermExtras;
 
 use paint::Painter;
 
@@ -446,21 +448,27 @@ impl Renderer {
         animation: Option<f64>,
         chrome: Chrome,
     ) -> FrameOutcome {
-        let prepared = self.prepare_term(term, look);
+        let prepared = self.prepare_term(term, look, &TermExtras::default());
         self.present_prepared(prepared, animation, chrome, Widgets::default())
     }
 
     /// Record console texture updates while the caller holds the terminal lock.
-    pub fn prepare_term(&mut self, term: &xiu_term::Term, look: CellLook) -> Prepared {
+    pub fn prepare_term(
+        &mut self,
+        term: &xiu_term::Term,
+        look: CellLook,
+        extras: &TermExtras,
+    ) -> Prepared {
         let size = self.size();
         self.glyph_cache.begin_frame();
-        self.painter.prepare_term(
+        self.painter.prepare_viewport(
             &self.device,
             &self.queue,
             &mut self.glyph_cache,
             size,
             term,
             look,
+            extras,
         )
     }
 

@@ -194,14 +194,48 @@ impl TestConsole {
         grid: &Term,
         widgets: crate::Widgets<'_>,
     ) {
-        self.paint(gpu, grid);
+        self.viewport_frame(gpu, grid, &Default::default(), widgets);
+    }
+
+    pub(crate) fn viewport_frame(
+        &mut self,
+        gpu: &HeadlessDevice,
+        grid: &Term,
+        extras: &crate::TermExtras,
+        widgets: crate::Widgets<'_>,
+    ) {
+        self.cache.begin_frame();
+        let target = self.target.create_view(&Default::default());
+        let prepared = self.painter.prepare_viewport(
+            &gpu.device,
+            &gpu.queue,
+            &mut self.cache,
+            self.size,
+            grid,
+            CellLook {
+                identity: 1,
+                ..CellLook::LINE_SHELL
+            },
+            extras,
+        );
+        self.painter.paint_prepared(
+            &gpu.device,
+            &gpu.queue,
+            &target,
+            self.size,
+            prepared,
+            None,
+            Chrome::at_start(true, Host::Native),
+        );
         self.painter.paint_widgets(
             &gpu.device,
             &gpu.queue,
             &mut self.cache,
-            &self.target.create_view(&Default::default()),
+            &target,
             self.size,
             widgets,
         );
+        assert_eq!(self.painter.unresolved_glyphs(), (0, 0));
+        assert_eq!(self.boxes.get(), 0);
     }
 }

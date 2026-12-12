@@ -1,7 +1,6 @@
-use super::{TestConsole, advance_at, golden, headless_device, pixel, term};
+use super::{TestConsole, advance_at, compare::pending_reference, headless_device, pixel, term};
 use crate::Widgets;
 use crate::paint::chrome::menu_layout;
-use std::path::Path;
 use xiu_core::{menu::Action, question};
 
 #[test]
@@ -54,11 +53,5 @@ fn close_question_covers_the_grid_and_marks_the_panel_in_red_italic() {
     // StandIn encodes the italic face (2) in the second bit of row two.
     assert_eq!(probe(mark_x + 1, mark_y + 2), [28, 33, 42, 255]);
     assert_eq!(probe(mark_x + 2, mark_y + 2), [255, 95, 87, 255]);
-    let name = "question-close";
-    let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/question-close.png");
-    if reference.exists() || std::env::var("XIU_DRAW_BLESS").as_deref() == Ok("1") {
-        golden(&gpu, name, scene.size, &pixels);
-    } else {
-        eprintln!("Pixel probes passed; awaiting the first lavapipe reference for {name}.png");
-    }
+    pending_reference(&gpu, "question-close", scene.size, &pixels);
 }
