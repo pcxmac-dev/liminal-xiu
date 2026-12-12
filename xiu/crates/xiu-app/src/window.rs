@@ -17,6 +17,7 @@
 //! they are gone.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,7 +55,7 @@ use crate::input::{
     KeyContext, TabKey, Wheel, direction, ime, is_paste, pointer, route_tab_key, shell_key,
     show_cursor,
 };
-use crate::keyboard::{Keyboard, Route, Stroke, consume_closing_edge};
+use crate::keyboard::{Keyboard, Route, Stroke};
 use crate::tab::shutdown::{Budget, Sessions, Shutdown};
 use crate::tab::{
     StartError, Starter, SystemStarter, Tab,
@@ -243,8 +244,9 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     focused: bool,
     composing: bool,
     discard_ime_commit: bool,
-    /// A shortcut or an answer owns its physical key through release.
-    paste_key: Option<String>,
+    /// Physical presses captured through release. A widget ticket allows its
+    /// navigation to repeat in that widget; a one-shot shortcut has no ticket.
+    chrome_keys: HashMap<String, Option<(Owner, u64)>>,
     last_title: String,
     keyboard: Keyboard,
     wheel: Wheel,
@@ -299,7 +301,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             focused: false,
             composing: false,
             discard_ime_commit: false,
-            paste_key: None,
+            chrome_keys: HashMap::new(),
             last_title: APP_TITLE.into(),
             keyboard: Keyboard::default(),
             wheel: Wheel::default(),
@@ -1017,7 +1019,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         self.surfaces.menu = None;
         self.widget_pointer = WidgetPointer::default();
         self.cancel_composition();
-        self.paste_key = None;
+        self.chrome_keys.clear();
         self.keyboard.focus_lost(&mut self.modifiers);
         if self.surfaces.front == Front::Tab
             && let Some(tab) = &mut self.surfaces.tab
@@ -1125,12 +1127,16 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     }
 
     fn route_stroke(&mut self, stroke: &Stroke, exclusive: bool, alternate: bool) -> TabKey {
-        if consume_closing_edge(
-            &mut self.paste_key,
-            &stroke.code,
-            stroke.pressed,
-            stroke.repeat,
-        ) {
+        let widget = self.surfaces.widget_ticket();
+        if stroke.repeat {
+            if self
+                .chrome_keys
+                .get(&stroke.code)
+                .is_some_and(|owner| owner.is_none() || *owner != widget)
+            {
+                return TabKey::Consumed;
+            }
+        } else if self.chrome_keys.remove(&stroke.code).is_some() && !stroke.pressed {
             return TabKey::Consumed;
         }
         let ctx = KeyContext {
@@ -1147,8 +1153,13 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .surfaces
             .widget_route(stroke, ctx)
             .unwrap_or_else(|| route_tab_key(stroke, ctx, None));
-        if route == TabKey::Paste {
-            self.paste_key = Some(stroke.code.clone());
+        if stroke.pressed && !stroke.repeat && (widget.is_some() || route == TabKey::Paste) {
+            let repeat_in = if route == TabKey::Widget {
+                widget
+            } else {
+                None
+            };
+            self.chrome_keys.insert(stroke.code.clone(), repeat_in);
         }
         route
     }
@@ -1280,9 +1291,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             }
             TabKey::Widget => {
                 let outcome = self.surfaces.widget_key(&stroke);
-                if matches!(outcome, MenuOutcome::Back | MenuOutcome::Activate(_)) {
-                    self.paste_key = Some(stroke.code.clone());
-                }
                 self.dispatch_widget(event_loop, now, outcome);
                 self.after(event_loop, Effect::Redraw);
             }
@@ -1290,7 +1298,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 if let Some(tab) = &mut self.surfaces.tab {
                     tab.interrupt(now);
                 }
-                self.paste_key = Some(stroke.code.clone());
                 self.after(event_loop, Effect::Redraw);
             }
             TabKey::Copy | TabKey::Consumed => {}
@@ -2064,6 +2071,48 @@ pub(crate) mod tests {
             assert_eq!(x.surfaces.front, Front::Root);
             assert!(x.surfaces.owner().is_none());
         }
+    }
+
+    #[test]
+    fn a_dismissed_widget_owns_every_held_key_until_its_physical_release() {
+        let h = Harness::new(Kind::Linux);
+        let mut x = ui(h.tab);
+        for menu in [false, true] {
+            if menu {
+                x.open_menu();
+            } else {
+                x.paste_in_tab(0, "one\ntwo");
+            }
+            let mut held = vec![stroke("KeyA", "a"), stroke("ArrowDown", "ArrowDown")];
+            for key in &held {
+                assert_eq!(x.route_stroke(key, false, false), TabKey::Widget);
+                assert_eq!(x.surfaces.widget_key(key), MenuOutcome::Stay);
+            }
+            held[1].repeat = true;
+            assert_eq!(x.route_stroke(&held[1], false, false), TabKey::Widget);
+            assert_eq!(x.surfaces.widget_key(&held[1]), MenuOutcome::Stay);
+            if menu {
+                let escape = stroke("Escape", "Escape");
+                assert_eq!(x.route_stroke(&escape, false, false), TabKey::Widget);
+                let outcome = x.surfaces.widget_key(&escape);
+                x.answer_widget(1, outcome);
+                held.push(escape);
+            } else {
+                // The pointer's Cancel has no keyboard release of its own.
+                x.answer_widget(1, MenuOutcome::Activate(menu::Action::Cancel));
+            }
+            assert!(x.surfaces.owner().is_none());
+            for mut key in held {
+                key.repeat = true;
+                assert_eq!(x.route_stroke(&key, false, false), TabKey::Consumed);
+                key.repeat = false;
+                key.pressed = false;
+                assert_eq!(x.route_stroke(&key, false, false), TabKey::Consumed);
+                key.pressed = true;
+                assert_eq!(x.route_stroke(&key, false, false), TabKey::Program);
+            }
+        }
+        assert!(h.writes.try_recv().is_err());
     }
 
     #[test]

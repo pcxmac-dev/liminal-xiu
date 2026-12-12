@@ -55,7 +55,7 @@ impl Surfaces {
         }
     }
 
-    fn widget_ticket(&self) -> Option<(Owner, u64)> {
+    pub(super) fn widget_ticket(&self) -> Option<(Owner, u64)> {
         let owner = self.owner()?;
         Some((
             owner,
