@@ -1,9 +1,8 @@
 //! A primary-screen viewport. Its top is an absolute scrollback row. History
 //! rows are padded or clipped to the current grid width by the renderer.
 use super::Tab;
-use xiu_core::grid::{CellSize, Margins};
 use xiu_term::input::{
-    Mods, MouseAction, MouseButton, MouseInput, encode_mouse, encode_wheel_as_keys,
+    InputModes, Mods, MouseAction, MouseButton, MouseInput, encode_mouse, encode_wheel_as_keys,
 };
 use xiu_term::{MouseMode, Term};
 
@@ -68,22 +67,6 @@ impl Scroll {
     }
 }
 
-pub(crate) fn cell_at(
-    point: (f64, f64),
-    cell: CellSize,
-    margins: Margins,
-    grid: (usize, usize),
-) -> (usize, usize) {
-    let axis = |coordinate, margin, size: u32, count: usize| {
-        (((coordinate - f64::from(margin)) / f64::from(size.max(1))) as usize)
-            .min(count.saturating_sub(1))
-    };
-    (
-        axis(point.0, margins.left, cell.width, grid.0),
-        axis(point.1, margins.top, cell.height, grid.1),
-    )
-}
-
 impl Tab {
     pub(crate) fn scroll(&mut self, motion: Motion) {
         self.state.with(|s| s.scroll.apply(&s.term, motion));
@@ -97,28 +80,39 @@ impl Tab {
         });
     }
 
+    /// Freeze the mode once per event, before deciding who owns it. An ended
+    /// tab may still have reporting enabled but only its history is live.
+    pub(crate) fn mouse_modes(&self) -> InputModes {
+        if self.accepts_input() {
+            self.state.with(|s| s.term.input_modes())
+        } else {
+            InputModes::default()
+        }
+    }
+
+    pub(crate) fn mouse(&mut self, now: u64, event: MouseInput, modes: InputModes) -> bool {
+        let Some(bytes) = encode_mouse(&event, &modes) else {
+            return false;
+        };
+        self.flush_resize();
+        self.write_key(now, &bytes);
+        true
+    }
+
     pub(crate) fn wheel(
         &mut self,
         now: u64,
         delta: (isize, isize),
-        (col, row): (usize, usize),
+        at: Option<(usize, usize)>,
         mods: Mods,
+        modes: InputModes,
     ) {
-        if mods.ctrl || delta == (0, 0) {
+        if delta == (0, 0) {
             return;
         }
-        let accepts = self.accepts_input();
-        let (modes, reports) = self.state.with(|s| {
-            let modes = s.term.input_modes();
-            let reports = if accepts && modes.mouse != MouseMode::Off {
-                Some(s.scroll.reports(delta))
-            } else {
-                s.scroll.report_remainder = (0, 0);
-                None
-            };
-            (modes, reports)
-        });
-        if let Some((x, y)) = reports {
+        if modes.mouse != MouseMode::Off {
+            let Some((row, col)) = at else { return };
+            let (x, y) = self.state.with(|s| s.scroll.reports(delta));
             for (n, positive, negative) in [
                 (y, MouseButton::WheelUp, MouseButton::WheelDown),
                 (x, MouseButton::WheelRight, MouseButton::WheelLeft),
@@ -143,11 +137,15 @@ impl Tab {
                     self.write_key(now, &bytes.repeat(count));
                 }
             }
-        } else if delta.1 != 0 {
+        } else if !mods.ctrl {
+            self.state.with(|s| s.scroll.report_remainder = (0, 0));
             let y = delta.1;
+            if y == 0 {
+                return;
+            }
             if !modes.alt_screen {
                 self.scroll(Motion::Lines(y));
-            } else if accepts {
+            } else if self.accepts_input() {
                 // Bound the encoder's allocation to the existing input item limit.
                 let rows = y.unsigned_abs().min(xiu_term::input::PASTE_MAX / 3);
                 if let Some(bytes) = encode_wheel_as_keys(y > 0, rows, &modes) {
@@ -164,6 +162,8 @@ mod tests {
     use super::*;
     use crate::tab::tests::Harness;
     use std::time::Duration;
+    use xiu_core::grid::{CellSize, Margins};
+    use xiu_core::scene::{Camera, Grid, Pose};
     use xiu_pty::{Size, lifecycle::Kind};
     use xiu_term::Config;
 
@@ -250,7 +250,8 @@ mod tests {
         .enumerate()
         {
             let movement = (horizontal.columns(delta, 8), vertical.rows(delta, 12));
-            h.tab.wheel(i as u64, movement, (1, 1), Mods::NONE);
+            h.tab
+                .wheel(i as u64, movement, Some((1, 1)), Mods::NONE, modes);
         }
         h.tab.ime_commit("fence");
         assert_eq!(read(), bytes(MouseButton::WheelUp).repeat(3));
@@ -258,6 +259,25 @@ mod tests {
         assert_eq!(read(), bytes(MouseButton::WheelUp));
         assert_eq!(read(), bytes(MouseButton::WheelRight));
         assert_eq!(read(), b"fence");
+    }
+
+    #[test]
+    fn horizontal_scrolling_without_reporting_discards_partial_program_notches() {
+        let mut h = Harness::new(Kind::Linux);
+        h.fed(b"\x1b[?1000h");
+        h.tab
+            .wheel(1, (1, 2), Some((0, 0)), Mods::NONE, h.tab.mouse_modes());
+        h.fed(b"\x1b[?1000l");
+        h.tab
+            .wheel(2, (3, 0), None, Mods::NONE, h.tab.mouse_modes());
+        h.fed(b"\x1b[?1000h");
+        h.tab
+            .wheel(3, (2, 1), Some((0, 0)), Mods::NONE, h.tab.mouse_modes());
+        h.tab.ime_commit("fence");
+        assert_eq!(
+            h.writes.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"fence"
+        );
     }
 
     #[test]
@@ -274,7 +294,8 @@ mod tests {
         h.wakes.recv_timeout(Duration::from_secs(2)).unwrap();
         h.tab.take_wake(2);
         assert!(h.tab.ended());
-        h.tab.wheel(3, (0, 3), (0, 0), Mods::NONE);
+        h.tab
+            .wheel(3, (0, 3), None, Mods::NONE, h.tab.mouse_modes());
         h.tab.state.with(|s| {
             assert_eq!(
                 s.scroll.anchor,
@@ -292,9 +313,16 @@ mod tests {
             height: 16,
         };
         let margins = Margins::even(4);
-        assert_eq!(cell_at((-2., 90.), cell, margins, (6, 4)), (0, 3));
-        let at = cell_at((30., 25.), cell, margins, (6, 4));
-        assert_eq!(at, (3, 1));
+        let camera = Camera::new((56, 72), Pose::FLAT).unwrap();
+        let grid = Grid {
+            cell,
+            margins,
+            cols: 6,
+            rows: 4,
+        };
+        assert_eq!(camera.cell_at((-2., 90.), grid), None);
+        let at = camera.cell_at((30., 25.), grid);
+        assert_eq!(at, Some((1, 3)));
         h.fed(&b"row\r\n".repeat(50));
         h.tab.wheel(
             1,
@@ -304,16 +332,17 @@ mod tests {
                 ctrl: true,
                 ..Mods::NONE
             },
+            h.tab.mouse_modes(),
         );
         assert_eq!(h.tab.state.with(|s| s.scroll.anchor), None);
-        h.tab.wheel(2, (0, 3), at, Mods::NONE);
+        h.tab.wheel(2, (0, 3), at, Mods::NONE, h.tab.mouse_modes());
         h.tab.state.with(|s| {
             assert_eq!(
                 s.scroll.anchor,
                 Some(s.term.scrollback().first_abs() + s.term.scrollback().len() as u64 - 3)
             )
         });
-        h.tab.wheel(2, (3, 0), at, Mods::NONE);
+        h.tab.wheel(2, (3, 0), at, Mods::NONE, h.tab.mouse_modes());
         assert!(h.writes.try_recv().is_err());
         for (mode, delta, button) in [
             (b"\x1b[?1000h".as_slice(), (0, 3), MouseButton::WheelUp),
@@ -325,15 +354,15 @@ mod tests {
                     &MouseInput {
                         button,
                         action: MouseAction::Press,
-                        col: at.0,
-                        row: at.1,
+                        col: 3,
+                        row: 1,
                         mods: Mods::NONE,
                     },
                     &s.term.input_modes(),
                 )
                 .unwrap()
             });
-            h.tab.wheel(3, delta, at, Mods::NONE);
+            h.tab.wheel(3, delta, at, Mods::NONE, h.tab.mouse_modes());
             assert_eq!(
                 h.writes.recv_timeout(Duration::from_secs(2)).unwrap(),
                 expected
@@ -345,14 +374,14 @@ mod tests {
             .tab
             .state
             .with(|s| encode_wheel_as_keys(false, 3, &s.term.input_modes()).unwrap());
-        h.tab.wheel(4, (0, -3), at, Mods::NONE);
+        h.tab.wheel(4, (0, -3), at, Mods::NONE, h.tab.mouse_modes());
         assert_eq!(
             h.writes.recv_timeout(Duration::from_secs(2)).unwrap(),
             expected
         );
-        h.tab.wheel(5, (-3, 0), at, Mods::NONE);
+        h.tab.wheel(5, (-3, 0), at, Mods::NONE, h.tab.mouse_modes());
         h.fed(b"\x1b[?1007l");
-        h.tab.wheel(6, (0, 3), at, Mods::NONE);
+        h.tab.wheel(6, (0, 3), at, Mods::NONE, h.tab.mouse_modes());
         // The committed fence proves that neither of the preceding gestures wrote bytes.
         h.tab.ime_commit("fence");
         assert_eq!(

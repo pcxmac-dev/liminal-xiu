@@ -11,7 +11,12 @@ pub enum RegisterError {
 /// Only commands with the restricted Context can enter the window registry.
 /// Registration takes their metadata directly from the command.
 #[derive(Default)]
-pub struct Registry(LocalRegistry<Box<dyn Command>>);
+pub struct Registry(LocalRegistry<Registered>);
+
+struct Registered {
+    id: usize,
+    command: Box<dyn Command>,
+}
 
 /// A host can reuse lookup and help for its local editor actions without exposing
 /// those actions (e.g. closing the editor) through the command server's Context.
@@ -70,14 +75,23 @@ impl Registry {
                 usage: command.usage(),
                 rating: command.rating(),
             },
-            Box::new(command),
+            Registered {
+                id: self.0.commands.len() + 1,
+                command: Box::new(command),
+            },
         )
     }
 
     pub fn lookup<'a>(&self, args: &'a [String]) -> Option<(&dyn Command, &'a [String])> {
         self.0
             .lookup_handler(args)
-            .map(|(cmd, rest)| (cmd.as_ref(), rest))
+            .map(|(entry, rest)| (entry.command.as_ref(), rest))
+    }
+
+    /// One-based registration order, independent of alphabetical help order.
+    /// Keep old IDs stable when a new command sorts before an old one.
+    pub fn audit_id(&self, name: &'static [&'static str]) -> usize {
+        self.0.commands.get(name).map_or(0, |(_, entry)| entry.id)
     }
 
     pub fn help(&self) -> impl Iterator<Item = Help> + '_ {
@@ -91,7 +105,7 @@ impl Registry {
                 .0
                 .commands
                 .into_iter()
-                .map(|(path, (help, cmd))| (path, (help, wrap(cmd))))
+                .map(|(path, (help, entry))| (path, (help, wrap(entry.command))))
                 .collect(),
         }
     }

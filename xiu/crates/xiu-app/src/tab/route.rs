@@ -38,6 +38,7 @@ pub enum TabKey {
     Root,
     Page,
     Program,
+    ResetScene,
     Toggle,
     Switch,
     Paste,
@@ -95,6 +96,7 @@ const OWN_KEYS: &[(ModifiersState, Position, TabKey, Scope, &str)] = &[
     ),
     (CTRL, Logical("Tab"), Switch, Always, "R4"),
     (BOTH, Logical("Tab"), Switch, Always, "R4"),
+    (BOTH, Physical("Digit0"), TabKey::ResetScene, Always, "R9"),
     (BOTH, Letter("w", "KeyW"), Close, Always, "R4"),
     (BOTH, Letter("v", "KeyV"), Paste, Always, "R4"),
     (SHIFT, Logical("Insert"), Paste, Always, "R4"),
@@ -197,6 +199,9 @@ pub fn route_tab_key(key: &Stroke, ctx: KeyContext, selection: Option<&str>) -> 
     if ctx.confirm_close && !ctx.exclusive && own == Some(Close) {
         return once(Close);
     }
+    if !ctx.exclusive && own == Some(TabKey::ResetScene) {
+        return once(TabKey::ResetScene);
+    }
     if !ctx.tab_front {
         return TabKey::Root;
     }
@@ -233,6 +238,48 @@ mod tests {
             exclusive: false,
             alternate: false,
             confirm_close: false,
+        }
+    }
+
+    #[test]
+    fn scene_reset_cannot_repeat_or_steal_ctrl_zero_process_or_exclusive_keys() {
+        let tab = tab(Platform::Windows);
+        for ctx in [
+            tab,
+            KeyContext {
+                tab_front: false,
+                ..tab
+            },
+        ] {
+            let route = |k: &Stroke, context| route_tab_key(k, context, None);
+            let mut reset = key("Digit0", ")", BOTH);
+            let fallback = if ctx.tab_front {
+                TabKey::Program
+            } else {
+                TabKey::Root
+            };
+            assert_eq!(route(&reset, ctx), TabKey::ResetScene);
+            assert_eq!(
+                route(
+                    &reset,
+                    KeyContext {
+                        exclusive: true,
+                        ..ctx
+                    }
+                ),
+                fallback
+            );
+            assert_eq!(
+                route(&reset, KeyContext { page: true, ..ctx }),
+                TabKey::Page
+            );
+            assert_eq!(route(&key("Digit0", "Process", BOTH), ctx), fallback);
+            assert_ne!(route(&key("Digit0", "0", CTRL), ctx), TabKey::ResetScene);
+            reset.repeat = true;
+            assert_eq!(route(&reset, ctx), Consumed);
+            reset.repeat = false;
+            reset.pressed = false;
+            assert_eq!(route(&reset, ctx), Consumed);
         }
     }
 

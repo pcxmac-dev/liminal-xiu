@@ -2,7 +2,7 @@
 
 `xiu-command` defines the interface shared by Xiu, compiled-in plug-ins and the future CLI (terminal design §11, D23 Q20). A plug-in implements the `Command` trait so it can own state, such as a handle to a log reader. A command declares its name path, help line, usage, access rating and execution thread. The host authenticates the caller, checks the rating, and passes the arguments following the longest matching path to `run`. Help lists paths in word-by-word lexical order. A duplicate registration leaves the first command in place.
 
-`Context` covers presentation settings and window metadata. It exposes scheme information, animation and overlay state, version, backend text, command descriptions and a title setter. A command sends bytes through separate stdout and stderr methods. A closed output sink lets a streaming command stop. Window commands run on the UI thread. A long command such as `log tail --follow` declares a worker and can carry its plug-in's reader.
+`Context` covers presentation settings and window metadata. It exposes scheme information, animation and overlay state, version, backend text, command descriptions, a title setter and a scene reset. A command sends bytes through separate stdout and stderr methods. A closed output sink lets a streaming command stop. Window commands run on the UI thread. A long command such as `log tail --follow` declares a worker and can carry its plug-in's reader.
 
 | Rating | Caller requirements |
 | --- | --- |
@@ -10,7 +10,9 @@
 | Act | Query requirements and the window's OS session |
 | Log | Act requirements and the signed-in Xiu session is the admin |
 
-The window obtains these facts from the connection and its own session. Command arguments supply none of them. Tests register stand-ins for `backend`, `help`, `mystify`, `overlay`, `scheme list`, `scheme set`, `title` and `version`. In R6 the real built-ins move from the line shell to the registry. The window's server and the console program `xiu-cli` then use the same command and wire contracts.
+The window obtains these facts from the connection and its own session. Command arguments supply none of them. The line shell and authenticated command server share the built-ins. The `scene` command requires Act access. Only `scene reset` queues a fresh scene for the owning window. Invalid arguments produce a fixed usage error.
+
+CLI audit records identify commands by registration order, starting at 1. Unknown commands use 0. Append new built-ins after existing registrations to preserve older IDs. The original eight end with `version`, and `scene` has ID 9. Help remains alphabetical.
 
 ## Version 1 wire format
 

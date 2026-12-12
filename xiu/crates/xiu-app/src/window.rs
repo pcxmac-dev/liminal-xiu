@@ -41,6 +41,7 @@ use xiu_core::menu::{self, Menu, MenuOutcome};
 use xiu_core::mystify::keeps_drawing;
 use xiu_core::overlay::{self, Follow};
 use xiu_core::redact::ImeDescription;
+use xiu_core::scene::Scene;
 use xiu_core::shell::{Effect, Platform, Shell, ShellInfo};
 use xiu_core::state::{PlaceStore, open_store, state_location};
 use xiu_core::title::{APP_TITLE, no_renderer_message, tab_window_title, window_title};
@@ -66,6 +67,8 @@ use crate::{account, monitors, notice, os};
 #[path = "tab/widget_input.rs"]
 mod widget_input;
 use widget_input::{Owner, WidgetPointer};
+mod scene_input;
+use scene_input::SceneMotion;
 
 /// The exit code when neither Vulkan nor OpenGL could draw.
 pub const EXIT_NO_RENDERER: i32 = 2;
@@ -226,6 +229,10 @@ struct Xiu<P = EventLoopProxy<UserEvent>> {
     order: Vec<RenderBackend>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    scene: Scene,
+    motion: SceneMotion,
+    /// Which tab, if any, owns the renderer's last presented grid.
+    presented_tab: Option<u64>,
     /// The place to keep, followed as the window moves, resizes, maximises and minimises.
     tracker: Rc<Cell<PlaceTracker>>,
     /// How the window comes on the screen.
@@ -289,6 +296,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             order,
             window: None,
             renderer: None,
+            scene: Scene::default(),
+            motion: SceneMotion::default(),
+            presented_tab: None,
             tracker: Rc::default(),
             plan: RevealPlan::new(false, false),
             cloaked: false,
@@ -575,6 +585,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     fn follow_overlay(&mut self) {
         let now = self.started.elapsed().as_millis() as u64;
         let (layout, exclusive, _) = self.key_state(now);
+        if !self.shown() || self.surfaces.owner().is_some() || self.keyboard.page.active() {
+            self.cancel_pointer();
+        }
         let shown = self.shown()
             && self.surfaces.owner().is_none()
             && (!self.tab_visible() || self.focused)
@@ -600,7 +613,14 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn size(&self) -> Option<Size> {
         let r = self.renderer.as_ref()?;
-        let size = self.window.as_ref()?.inner_size();
+        let window = self.window.as_ref()?;
+        let size = window.inner_size();
+        if !should_draw(
+            (size.width, size.height),
+            window.is_minimized().unwrap_or(false),
+        ) {
+            return None;
+        }
         Some(io::grid_size(
             (size.width, size.height),
             r.cell(),
@@ -657,6 +677,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
                 .state
                 .with(|s| self.keyboard.transfer_owner(&mut s.term, active))
         {
+            self.cancel_pointer();
             self.cancel_composition();
         }
     }
@@ -795,16 +816,23 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// Draws the first frame while the window is off the screen; puts it on the screen once that
     /// frame was presented, else tries again shortly (or, after too many, says so and ends).
     fn try_first_frame(&mut self, event_loop: &ActiveEventLoop) {
+        if self.size().is_none() {
+            self.first_retry_at = None;
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         self.size_root();
         let Some(shell) = &self.shell else { return };
         let view = self
             .keyboard
             .view(shell, self.started.elapsed().as_millis() as u64);
         let animation = self.animation_time();
+        let pose = self.scene_pose();
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
         let overlay = self.shell.as_ref().is_none_or(Shell::overlay);
+        renderer.set_scene(pose, true);
         let outcome = renderer.render(&view, animation, self.pointer.chrome(overlay));
         match self.first.after(outcome) {
             FirstStep::Reveal => {
@@ -854,7 +882,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
     /// Draws a frame now, unless the window is minimised or has no size; asks for another when
     /// it was not presented.
     fn draw(&mut self) {
-        self.resize_tab(self.size());
         let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) else {
             return;
         };
@@ -865,6 +892,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return;
         }
         renderer.resize((size.width, size.height));
+        self.resize_tab(self.size());
         self.size_root();
         self.follow_overlay();
         let animation = self.animation_time();
@@ -873,7 +901,9 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .chrome(self.shell.as_ref().is_none_or(Shell::overlay));
         let shown = self.shown();
         let now = self.started.elapsed().as_millis() as u64;
+        let pose = self.scene_pose();
         let renderer = self.renderer.as_mut().unwrap();
+        renderer.set_scene(pose, self.motion.refresh);
         let frame = self.surfaces.frame(
             shown,
             self.focused,
@@ -924,6 +954,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         if self.refresh.after_frame() {
             self.ask_refresh();
         }
+        self.scene_frame_done(outcome);
         let Some(window) = &self.window else { return };
         match self.misses.after(outcome) {
             Next::Nothing => {
@@ -1016,6 +1047,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn focus_lost(&mut self) {
         self.focused = false;
+        self.cancel_pointer();
         self.surfaces.menu = None;
         self.widget_pointer = WidgetPointer::default();
         self.cancel_composition();
@@ -1112,6 +1144,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             return Some(target);
         }
         let redraw = tab.take_chrome_dirty() || (visible && (expired || !tab.held(now)));
+        self.check_mouse_owner();
         if self.reveal_close_notice() {
             self.transfer_owner();
         }
@@ -1153,7 +1186,10 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .surfaces
             .widget_route(stroke, ctx)
             .unwrap_or_else(|| route_tab_key(stroke, ctx, None));
-        if stroke.pressed && !stroke.repeat && (widget.is_some() || route == TabKey::Paste) {
+        if stroke.pressed
+            && !stroke.repeat
+            && (widget.is_some() || matches!(route, TabKey::Paste | TabKey::ResetScene))
+        {
             let repeat_in = if route == TabKey::Widget {
                 widget
             } else {
@@ -1170,31 +1206,6 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
         }
     }
 
-    fn tab_wheel(&mut self, delta: winit::event::MouseScrollDelta) {
-        if self.modifiers.control_key() {
-            return;
-        }
-        let (Some(r), Some(tab)) = (&self.renderer, &mut self.surfaces.tab) else {
-            return;
-        };
-        let cell = r.cell();
-        let rows = self.wheel.rows(delta, cell.height);
-        let cols = self.horizontal_wheel.columns(delta, cell.width);
-        let point = self.widget_pointer.point.unwrap_or_default();
-        let at = crate::tab::scroll::cell_at(point, cell, r.margins(), r.grid());
-        let mods = xiu_term::input::Mods {
-            shift: self.modifiers.shift_key(),
-            alt: self.modifiers.alt_key(),
-            ctrl: false,
-        };
-        tab.wheel(
-            self.started.elapsed().as_millis() as u64,
-            (cols, rows),
-            at,
-            mods,
-        );
-    }
-
     fn switch_surface(&mut self) {
         self.surfaces.menu = None;
         self.surfaces.front = match self.surfaces.front {
@@ -1207,6 +1218,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
 
     fn open_menu(&mut self) {
         if self.surfaces.owner().is_none() {
+            self.cancel_pointer();
             self.surfaces.menu = Some(menu::window_menu());
             self.widget_pointer.layout = None;
             self.cancel_composition();
@@ -1271,6 +1283,7 @@ impl<P: Clone + Send + Sync + 'static> Xiu<P> {
             .keyboard
             .stroke_for_layout(&event, self.modifiers, layout);
         match self.route_stroke(&stroke, exclusive, alternate) {
+            TabKey::ResetScene => self.reset_scene_key(),
             TabKey::Toggle => self.toggle_overlay(event_loop),
             TabKey::Switch => {
                 self.switch_surface();
@@ -1411,7 +1424,11 @@ impl ApplicationHandler<UserEvent> for Xiu {
         if self.revealed {
             let now = self.started.elapsed().as_millis() as u64;
             let mut redraw = self.keyboard.tick(now);
-            let mut deadline = self.keyboard.deadline();
+            redraw |= self.motion.tick(now);
+            let mut deadline = [self.keyboard.deadline(), self.motion.wheel_idle]
+                .into_iter()
+                .flatten()
+                .min();
             let visible = self.tab_visible();
             if let Some(tab) = &mut self.surfaces.tab {
                 if let Some(target) = tab.finish_close(now, false) {
@@ -1536,7 +1553,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
             WindowEvent::KeyboardInput { event, .. } => self.key(event_loop, event),
             WindowEvent::ModifiersChanged(m) => {
                 log::debug!("modifiers {:?}", m.state());
-                self.modifiers = m.state();
+                self.set_modifiers(m.state());
             }
             WindowEvent::Ime(event) => {
                 let now = self.started.elapsed().as_millis() as u64;
@@ -1557,6 +1574,7 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     self.widget_pointer
                         .event(&mut self.surfaces, self.pointer.layout(), &event)
                 {
+                    self.cancel_pointer();
                     self.dispatch_widget(event_loop, now as u64, outcome);
                     self.after(event_loop, Effect::Redraw);
                     return;
@@ -1571,6 +1589,11 @@ impl ApplicationHandler<UserEvent> for Xiu {
                         w.request_redraw();
                     }
                 }
+                self.scene_pointer(
+                    &event,
+                    self.renderer.as_ref().and_then(Renderer::last_presented),
+                    now as u64,
+                );
                 let Some(outcome) = pointer(&mut self.pointer, &event, now) else {
                     return;
                 };
@@ -1600,6 +1623,9 @@ impl ApplicationHandler<UserEvent> for Xiu {
                     return;
                 }
                 let row = self.renderer.as_ref().map_or(1, |r| r.cell().height);
+                if self.scene_wheel(delta, row, false, self.started.elapsed().as_millis() as u64) {
+                    return;
+                }
                 let rows = self.wheel.rows(delta, row);
                 if let Some(shell) = &mut self.shell {
                     let effect = shell.scroll_by(rows);
@@ -1675,7 +1701,7 @@ pub(crate) mod tests {
     use xiu_pty::lifecycle::Kind;
     use xiu_term::layout::Layout as KeyLayout;
 
-    fn ui(tab: Tab) -> Xiu<()> {
+    pub(super) fn ui(tab: Tab) -> Xiu<()> {
         let mut x = Xiu::new(
             WakeSender::new((), |_, _| true),
             open_store(None),
@@ -1704,7 +1730,7 @@ pub(crate) mod tests {
         x
     }
 
-    fn stroke(code: &str, logical: &str) -> Stroke {
+    pub(super) fn stroke(code: &str, logical: &str) -> Stroke {
         Stroke {
             code: code.into(),
             scan: None,
@@ -1747,7 +1773,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn recv<T>(rx: &Receiver<T>) -> T {
+    pub(super) fn recv<T>(rx: &Receiver<T>) -> T {
         rx.recv_timeout(Duration::from_secs(4))
             .expect("stand-in event")
     }

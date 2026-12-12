@@ -643,6 +643,11 @@ mod tests {
             let mut help = help_menu(platform);
             let typed = xiu_core::shell::help_lines(platform);
             assert_eq!(help.title_lines[1..], typed[..]);
+            assert!(
+                help.title_lines
+                    .iter()
+                    .any(|line| line == "scene       Return the console to its flat position.")
+            );
             assert_eq!(
                 help.title_lines.len(),
                 xiu_core::shell::commands(platform).len() + 3

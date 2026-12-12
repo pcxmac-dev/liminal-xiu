@@ -95,6 +95,14 @@ pub fn builtins() -> Registry {
         title,
     );
     add(&["version"], "Xiu's version", "version", Query, version);
+    // Append new commands to preserve the IDs in existing audit records.
+    add(
+        &["scene"],
+        "Return the console to its flat position.",
+        "scene reset",
+        Act,
+        scene,
+    );
     registry
 }
 
@@ -167,6 +175,13 @@ fn title(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result
     }
     ctx.set_title(&text);
     Ok(Status::Done)
+}
+
+fn scene(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {
+    match ctx.reset_scene(args) {
+        Ok(()) => Ok(Status::Done),
+        Err(usage) => error(out, Status::Usage, usage),
+    }
 }
 
 fn mystify(ctx: &mut dyn Context, args: &[String], out: &mut dyn Output) -> Result {

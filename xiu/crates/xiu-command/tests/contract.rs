@@ -39,12 +39,33 @@ fn builtin_names_and_ratings_are_pinned_in_help_order() {
             ("help".into(), Query),
             ("mystify".into(), Act),
             ("overlay".into(), Act),
+            ("scene".into(), Act),
             ("scheme list".into(), Query),
             ("scheme set".into(), Act),
             ("title".into(), Act),
             ("version".into(), Query),
         ]
     );
+}
+
+#[test]
+fn scene_does_not_renumber_older_commands_in_audit_records() {
+    let mut registry = xiu_command::builtins();
+    assert_eq!(registry.audit_id(&["unknown"]), 0);
+    assert_eq!(
+        registry
+            .help()
+            .map(|h| registry.audit_id(h.name))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 9, 5, 6, 7, 8]
+    );
+    assert_eq!(
+        registry.register(StandIn(&["scene"], Query)),
+        Err(RegisterError::DuplicateName)
+    );
+    registry.register(StandIn(&["a"], Query)).unwrap();
+    assert_eq!(registry.audit_id(&["a"]), 10);
+    assert_eq!(registry.audit_id(&["scene"]), 9);
 }
 
 #[test]

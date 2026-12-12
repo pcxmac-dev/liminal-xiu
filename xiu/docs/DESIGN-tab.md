@@ -18,7 +18,7 @@ Shift+PageUp and Shift+PageDown move by a page with one row of overlap. Ctrl+Shi
 
 The renderer expands up to 32 history rows at a time with private cluster, decoration and link tables. A grid reflow or restart changes the history generation even if the dimensions return to the same values before a frame. The renderer clears its tables when it rebuilds the cache. Live rows follow the history rows. A small mark at the bottom signals output that arrived while scrolled back. A thin scrollbar at the right shows the view’s position and its size relative to the retained history.
 
-Ctrl+wheel is reserved. Mouse-reporting programs receive the terminal encoder’s report at the pointer cell. Without reporting, an alternate screen with alternate-scroll enabled receives vertical arrow keys, and a primary screen scrolls vertically by three rows per notch. A composition is underlined from the cursor and clipped at the right edge. Commit, disable, blur, a surface switch or session end clears it. An unfocused cursor has a hollow outline.
+Mouse-reporting programs own Ctrl+drag and Ctrl+wheel. The terminal encoder uses the pointer cell on the last presented panel and drops misses. Otherwise the [scene](DESIGN-scene.md) owns these Ctrl gestures. Without reporting, an alternate screen with alternate-scroll enabled receives vertical arrow keys, and a primary screen scrolls vertically by three rows per notch. A composition is underlined from the cursor and clipped at the right edge. Commit, disable, blur, a surface switch or session end clears it. An unfocused cursor has a hollow outline.
 
 ## Input and notices
 

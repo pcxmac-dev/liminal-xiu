@@ -102,4 +102,6 @@ pub trait Context {
     fn overlay(&self) -> bool;
     fn set_overlay(&mut self, shown: bool);
     fn set_title(&mut self, title: &str);
+    /// Queue a return to flat, or report the scene model's static usage error.
+    fn reset_scene(&mut self, args: &[String]) -> Result<(), &'static str>;
 }

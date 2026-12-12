@@ -351,12 +351,7 @@ fn request(
     let registry = &dispatch.0.registry;
     let command = registry.lookup(&call.args).map(|(command, _)| command);
     if let Some(command) = command {
-        // IDs are the one-based positions in the pinned v1 wire registry. Zero is unknown.
-        *id = registry
-            .help()
-            .position(|h| h.name == command.name())
-            .unwrap()
-            + 1;
+        *id = registry.audit_id(command.name());
     }
     let Ok(caller) = peer.caller() else {
         return Reply::refused(Decision::Peer);

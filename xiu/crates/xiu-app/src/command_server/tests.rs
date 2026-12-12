@@ -118,6 +118,7 @@ fn only_os_facts_can_admit_a_command() {
         (Some(other), &["version"]),
         (Some(lower), &["backend"]),
         (Some(remote), &["title", "same_session=true"]),
+        (Some(remote), &["scene", "reset"]),
         (Some(remote), &["scheme", "set", "mystify"]),
     ] {
         let mut peer = Peer::new(call(args).encode().unwrap());
@@ -163,6 +164,38 @@ fn wire_can_neither_invoke_editor_actions_nor_retarget_a_stale_tab() {
             Chunk::End(Status::Failed)
         ]
     );
+}
+
+#[test]
+fn scene_only_changes_the_window_for_a_valid_reset_on_the_ui_ticket() {
+    for valid in [false, true] {
+        let ui = Dispatcher::new(move |dispatch, ticket| {
+            let mut shell = shell();
+            let changed = dispatch.execute(ticket, &mut shell, Some(17));
+            assert_eq!(changed.is_some(), valid);
+            assert_eq!(
+                shell.take_scene_reset(),
+                valid.then(xiu_core::scene::Scene::default)
+            );
+            assert_eq!(shell.take_scene_reset(), None);
+        });
+        let mut request = call(&["scene", "reset"]);
+        if !valid {
+            request.args.push("extra".into());
+        }
+        let chunks = Peer::new(request.encode().unwrap()).run(&ui);
+        if valid {
+            assert_eq!(chunks, [Chunk::End(Status::Done)]);
+        } else {
+            assert_eq!(
+                chunks,
+                [
+                    Chunk::Err(b"usage: scene reset\n".into()),
+                    Chunk::End(Status::Usage)
+                ]
+            );
+        }
+    }
 }
 
 #[test]
@@ -322,6 +355,10 @@ fn exactly_one_static_record_per_call_including_rejections() {
             "id=7 check=Allowed exit=0",
         ),
         (remote, "id=7 check=Session exit=4"),
+        (
+            Peer::new(call(&["scene", "argument-marker"]).encode().unwrap()),
+            "id=9 check=Allowed exit=2",
+        ),
         (
             Peer::new(call(&["unknown-marker"]).encode().unwrap()),
             "id=0 check=Unknown exit=2",

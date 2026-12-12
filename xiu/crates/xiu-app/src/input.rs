@@ -206,6 +206,16 @@ pub struct Wheel {
 }
 
 impl Wheel {
+    /// Ctrl+wheel uses fractional physical lines directly. Leave any partial
+    /// scrolling notch in the program's accumulator for its next event.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn scene_lines(delta: MouseScrollDelta, height: u32) -> f64 {
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+            MouseScrollDelta::PixelDelta(p) => p.y / f64::from(height.max(1)),
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn columns(&mut self, delta: MouseScrollDelta, width: u32) -> isize {
         let vertical = match delta {

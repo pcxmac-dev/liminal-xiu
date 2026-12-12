@@ -129,6 +129,11 @@ impl Shell {
         self.requested_title.take()
     }
 
+    /// Transfer the fresh scene to the owning window exactly once.
+    pub fn take_scene_reset(&mut self) -> Option<crate::scene::Scene> {
+        self.requested_scene.take()
+    }
+
     pub(super) fn run(&mut self, line: &str) -> Effect {
         self.dispatch(&editor(self.info.platform).registry, line)
     }
@@ -274,6 +279,10 @@ impl Context for Shell {
     fn set_title(&mut self, title: &str) {
         self.requested_title = Some(title.to_owned());
     }
+    fn reset_scene(&mut self, args: &[String]) -> Result<(), &'static str> {
+        self.requested_scene = Some(crate::scene::command(args)?);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +330,7 @@ mod tests {
                     ("help".into(), Query),
                     ("mystify".into(), Act),
                     ("overlay".into(), Act),
+                    ("scene".into(), Act),
                     ("scheme".into(), Query),
                     ("scheme list".into(), Query),
                     ("scheme set".into(), Act),
@@ -390,6 +400,29 @@ mod tests {
             assert_eq!(last.kind, LineKind::Error);
             assert_eq!(last.text, "help: no such command: scheme nonexistent");
         }
+    }
+
+    #[test]
+    fn scene_rejects_extra_words_without_resetting_or_echoing_them() {
+        let mut shell = shell(Platform::Native);
+        enter(&mut shell, "help scene");
+        assert_eq!(
+            shell.lines().last().unwrap().text,
+            "scene reset  Return the console to its flat position."
+        );
+        for line in ["scene", "scene turn", "scene reset extra"] {
+            enter(&mut shell, line);
+            let last = shell.lines().last().unwrap();
+            assert_eq!(last.kind, LineKind::Error);
+            assert_eq!(last.text, "usage: scene reset");
+            assert_eq!(shell.take_scene_reset(), None);
+        }
+        enter(&mut shell, "scene reset");
+        assert_eq!(
+            shell.take_scene_reset(),
+            Some(crate::scene::Scene::default())
+        );
+        assert_eq!(shell.take_scene_reset(), None);
     }
 
     #[test]

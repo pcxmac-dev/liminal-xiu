@@ -180,6 +180,7 @@ pub struct Shell {
     scheme: Option<String>,
     /// Consumed once by the window, regardless of the input path.
     requested_title: Option<String>,
+    requested_scene: Option<crate::scene::Scene>,
     rows: RefCell<Rows>,
 }
 
@@ -243,6 +244,7 @@ impl Shell {
             schemes: Vec::new(),
             scheme: None,
             requested_title: None,
+            requested_scene: None,
             rows: RefCell::new(Rows::default()),
             info,
         };
@@ -1296,7 +1298,7 @@ mod tests {
         let listed = outputs(&s);
         for name in [
             "help", "clear", "echo", "backend", "version", "whoami", "scheme", "mystify",
-            "overlay", "exit",
+            "overlay", "scene", "exit",
         ] {
             assert!(
                 listed.iter().any(|l| l.starts_with(name)),

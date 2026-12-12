@@ -151,7 +151,10 @@ pub(super) fn sync(xiu: &mut Xiu) {
     sync_request(xiu, None);
 }
 
-fn sync_request(xiu: &mut Xiu, target: Option<u64>) {
+fn sync_request<P: Clone + Send + Sync + 'static>(xiu: &mut Xiu<P>, target: Option<u64>) {
+    if let Some(scene) = xiu.shell.as_mut().and_then(Shell::take_scene_reset) {
+        xiu.reset_scene(scene);
+    }
     let Some(window) = &xiu.window else { return };
     let tab = xiu.surfaces.tab.as_ref();
     let target = match target {
@@ -185,9 +188,7 @@ mod tests {
     use super::*;
     use xiu_core::shell::{Platform, ShellInfo, help_lines};
 
-    #[test]
-    fn keyboard_registrations_use_the_real_editor_and_finish_help() {
-        let mut kb = Keyboard::default();
+    fn root_shell() -> Shell {
         let mut shell = Shell::new(ShellInfo {
             version: "1".into(),
             renderer: "gpu".into(),
@@ -196,6 +197,13 @@ mod tests {
             platform: Platform::Native,
         });
         shell.set_overlay(true);
+        shell
+    }
+
+    #[test]
+    fn keyboard_registrations_use_the_real_editor_and_finish_help() {
+        let mut kb = Keyboard::default();
+        let mut shell = root_shell();
         let keyboard_lines: Vec<_> = keyboard()
             .help()
             .map(|h| xiu_command::format_help(&h))
@@ -208,6 +216,42 @@ mod tests {
         }
         assert_eq!(kb.saved(), xiu_term::layout::Layout::German);
         assert!(kb.exclusive(2));
+    }
+
+    #[test]
+    fn typed_scene_reset_clears_a_drag_once_on_the_owning_window() {
+        use xiu_core::scene::{Chord, Input, Scene};
+        use xiu_core::state::open_store;
+        use xiu_core::wake::WakeSender;
+
+        let mut xiu = Xiu::new(
+            WakeSender::new((), |_, _| true),
+            open_store(None),
+            vec![],
+            false,
+        );
+        let mut shell = root_shell();
+        for event in [Input::LeftDown((30., 40.)), Input::Move((50., 70.))] {
+            assert!(xiu.scene.input(event, Chord::Ctrl, false));
+        }
+        assert_ne!(xiu.scene, Scene::default());
+        key(
+            &mut xiu.keyboard,
+            &mut shell,
+            Key::Text("scene reset".into()),
+            0,
+        );
+        assert_eq!(
+            key(&mut xiu.keyboard, &mut shell, Key::Enter, 1),
+            Effect::Redraw
+        );
+        xiu.shell = Some(shell);
+        sync_request(&mut xiu, None);
+        assert_eq!(xiu.scene, Scene::default());
+        assert!(xiu.motion.refresh);
+        assert!(xiu.scene.input(Input::Wheel(-1.), Chord::Ctrl, false));
+        sync_request(&mut xiu, None);
+        assert_ne!(xiu.scene, Scene::default());
     }
 
     #[test]
