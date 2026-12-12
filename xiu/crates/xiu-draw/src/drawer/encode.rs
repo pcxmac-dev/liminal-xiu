@@ -244,10 +244,6 @@ impl Drawer {
                                     Text::new_page(&self.device, cache, target.format)
                                 });
                                 let b = target.bounds;
-                                for q in quads.iter_mut() {
-                                    q.rect[0] -= b.x as f32;
-                                    q.rect[1] -= b.y as f32;
-                                }
                                 let upload = text.upload_page(
                                     &self.device,
                                     cache,

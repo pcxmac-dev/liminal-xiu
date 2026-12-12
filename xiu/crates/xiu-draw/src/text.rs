@@ -1,4 +1,4 @@
-//! Axis-aligned solid and atlas quads. Terminal cells can be grouped by atlas page.
+//! Axis-aligned terminal quads and transformed page glyphs share the atlas bindings.
 use std::{collections::HashMap, ops::Range};
 use wgpu::util::DeviceExt;
 use xiu_glyphs::{GlyphCache, Kind, Placement};
@@ -72,7 +72,7 @@ fn terminal_batches(
     (bytes, batches)
 }
 
-/// The pipeline, atlas bindings and GPU instance buffer for axis-aligned quads.
+/// A quad pipeline, atlas bindings and GPU instance buffer.
 pub struct Text {
     pipeline: wgpu::RenderPipeline,
     bindings: HashMap<Binding, wgpu::BindGroup>,
@@ -83,16 +83,12 @@ pub struct Text {
 impl Text {
     /// Builds the pipeline for this cache's device and the render target's format.
     pub fn new(device: &wgpu::Device, cache: &GlyphCache, format: wgpu::TextureFormat) -> Self {
-        Self::with_shader(
-            device,
-            cache,
-            format,
-            concat!(
-                include_str!("text.wgsl"),
-                "@fragment fn fs(v: Vertex) -> @location(0) vec4f ",
-                include_str!("text_colour.wgsl"),
-            ),
-        )
+        const SOURCE: &str = concat!(
+            include_str!("text.wgsl"),
+            "@fragment fn fs(v: Vertex) -> @location(0) vec4f ",
+            include_str!("text_colour.wgsl"),
+        );
+        Self::with_shader(device, cache, format, SOURCE, None)
     }
 
     fn with_shader(
@@ -100,6 +96,7 @@ impl Text {
         cache: &GlyphCache,
         format: wgpu::TextureFormat,
         source: &'static str,
+        layout: Option<wgpu::VertexBufferLayout<'_>>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("text.wgsl"),
@@ -112,11 +109,11 @@ impl Text {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
+                buffers: &[Some(layout.unwrap_or(wgpu::VertexBufferLayout {
                     array_stride: INSTANCE_BYTES as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Uint32],
-                })],
+                }))],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -131,7 +128,10 @@ impl Text {
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
             multisample: Default::default(),
             depth_stencil: None,
             multiview_mask: None,
@@ -213,29 +213,29 @@ impl Text {
         }
         pass.set_pipeline(&self.pipeline);
         let buffer = self.buffer.as_ref().unwrap();
-        self.draw_batches(pass, buffer, &self.batches);
+        self.draw_at_offset(
+            pass,
+            buffer,
+            &self.batches,
+            0,
+            INSTANCE_BYTES as wgpu::BufferAddress,
+        );
     }
 
-    fn draw_batches(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        buffer: &wgpu::Buffer,
-        batches: &[Batch],
-    ) {
-        self.draw_at_offset(pass, buffer, batches, 0);
-    }
-
+    /// Batches count instances. Rebind the byte slice for each run so both
+    /// layouts can draw from instance zero on WebGL 2.
     fn draw_at_offset(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         buffer: &wgpu::Buffer,
         batches: &[Batch],
         row_offset: u64,
+        stride: wgpu::BufferAddress,
     ) {
         for (binding, range) in batches {
             pass.set_bind_group(0, &self.bindings[binding], &[]);
-            let offset = row_offset + u64::from(range.start) * INSTANCE_BYTES as u64;
-            let end = row_offset + u64::from(range.end) * INSTANCE_BYTES as u64;
+            let offset = row_offset + u64::from(range.start) * stride;
+            let end = row_offset + u64::from(range.end) * stride;
             pass.set_vertex_buffer(0, buffer.slice(offset..end));
             pass.draw(0..4, 0..range.end - range.start);
         }
@@ -419,6 +419,7 @@ impl RowText {
                 self.text.buffer.as_ref().unwrap(),
                 batches,
                 self.slots[row].start,
+                INSTANCE_BYTES as wgpu::BufferAddress,
             );
         }
         batches.len()
@@ -479,8 +480,59 @@ impl RowClear {
 }
 
 #[cfg(feature = "display-list")]
+pub(crate) use page::PageQuad;
+
+#[cfg(feature = "display-list")]
 mod page {
     use super::*;
+
+    // Two origin coordinates, two edge vectors, the atlas rectangle, tint and kind.
+    const PAGE_INSTANCE_BYTES: usize = 15 * 4;
+
+    pub(crate) struct PageQuad {
+        pub origin: [f32; 2],
+        /// Column-major matrix mapping unit-square corners to device offsets.
+        pub matrix: [f32; 4],
+        pub tint: [f32; 4],
+        pub placement: Placement,
+    }
+
+    impl PageQuad {
+        pub fn bounds(&self) -> [f32; 4] {
+            let [a, b, c, d] = self.matrix;
+            [
+                self.origin[0] + a.min(0.) + c.min(0.),
+                self.origin[1] + b.min(0.) + d.min(0.),
+                a.abs() + c.abs(),
+                b.abs() + d.abs(),
+            ]
+        }
+
+        fn write_instance(&self, bytes: &mut Vec<u8>, size: (u32, u32), target: [u32; 2]) {
+            let (sx, sy) = (2. / size.0 as f32, -2. / size.1 as f32);
+            let [a, b, c, d] = self.matrix;
+            let p = self.placement;
+            for v in [
+                (self.origin[0] - target[0] as f32) * sx - 1.,
+                (self.origin[1] - target[1] as f32) * sy + 1.,
+                a * sx,
+                b * sy,
+                c * sx,
+                d * sy,
+                p.origin[0] as f32,
+                p.origin[1] as f32,
+                f32::from(p.size[0]),
+                f32::from(p.size[1]),
+            ]
+            .into_iter()
+            .chain(self.tint)
+            {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let kind = if p.kind == Kind::Mask { 1u32 } else { 2 };
+            bytes.extend_from_slice(&kind.to_le_bytes());
+        }
+    }
 
     /// One immutable allocation. Recording another upload or draw in the same submit
     /// cannot replace the instance bytes or mask origin referenced by an earlier pass.
@@ -507,17 +559,22 @@ mod page {
                 cache,
                 format,
                 concat!(
-                    include_str!("text.wgsl"),
-                    "fn glyph_colour(v: Vertex) -> vec4f ",
+                    include_str!("text_page.wgsl"),
+                    "fn sample_glyph(v: Vertex) -> vec4f ",
                     include_str!("text_colour.wgsl"),
                     include_str!("page_clip.wgsl"),
                 ),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: PAGE_INSTANCE_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x2, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4, 4=>Uint32],
+                }),
             )
         }
 
         /// Bytes in this allocation, including its immutable clip uniform.
         pub(crate) fn page_bytes(count: usize) -> usize {
-            count.saturating_mul(INSTANCE_BYTES).saturating_add(16)
+            count.saturating_mul(PAGE_INSTANCE_BYTES).saturating_add(16)
         }
 
         pub(crate) fn upload_page(
@@ -525,14 +582,14 @@ mod page {
             device: &wgpu::Device,
             cache: &GlyphCache,
             size: (u32, u32),
-            quads: &[Quad],
+            quads: &[PageQuad],
             target_origin: [u32; 2],
             mask: Option<(&wgpu::TextureView, [u32; 2])>,
         ) -> PageUpload {
-            let mut bytes = Vec::with_capacity(quads.len() * INSTANCE_BYTES);
+            let mut bytes = Vec::with_capacity(quads.len() * PAGE_INSTANCE_BYTES);
             let mut batches: Vec<Batch> = Vec::new();
             for (i, quad) in quads.iter().enumerate() {
-                let binding = quad.placement.map_or((Kind::Mask, 0), |p| (p.kind, p.page));
+                let binding = (quad.placement.kind, quad.placement.page);
                 if let Some((last, range)) = batches.last_mut()
                     && *last == binding
                 {
@@ -543,7 +600,7 @@ mod page {
                     });
                     batches.push((binding, i as u32..i as u32 + 1));
                 }
-                quad.write_instance(&mut bytes, size);
+                quad.write_instance(&mut bytes, size, target_origin);
             }
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Xiu page text instances"),
@@ -597,7 +654,13 @@ mod page {
         pub(crate) fn draw_page(&self, pass: &mut wgpu::RenderPass<'_>, upload: &PageUpload) {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(1, &upload.clip, &[]);
-            self.draw_batches(pass, &upload.buffer, &upload.batches);
+            self.draw_at_offset(
+                pass,
+                &upload.buffer,
+                &upload.batches,
+                0,
+                PAGE_INSTANCE_BYTES as wgpu::BufferAddress,
+            );
         }
     }
 }

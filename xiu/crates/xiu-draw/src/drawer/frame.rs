@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     geometry::{Affine, CHUNK_BYTES, COMMAND_BYTES, Shape},
     page_text::{self, GlyphStats, PinnedRun},
-    text::Quad,
+    text::PageQuad,
 };
 use lhtml_display_list::DisplayItem;
 use std::collections::VecDeque;
@@ -99,7 +99,7 @@ impl MaskCache {
 }
 pub(super) enum Primitive {
     Shape(Box<Shape>, Option<ImageIndex>),
-    Glyphs(Vec<Quad>),
+    Glyphs(Vec<PageQuad>),
 }
 impl Primitive {
     fn shape(shape: Shape, image: Option<ImageIndex>, clip: Clip) -> (Self, Bounds) {
@@ -225,7 +225,7 @@ impl Frame {
                         &mut glyph_stats,
                     )?;
                     let bounds = quads.iter().fold(Bounds::default(), |b, q| {
-                        b.union(Bounds::quad(q.rect, clip.scissor))
+                        b.union(Bounds::quad(q.bounds(), clip.scissor))
                     });
                     (Primitive::Glyphs(quads), bounds)
                 }
@@ -534,10 +534,18 @@ mod tests {
         let stride = Text::page_bytes(1) - Text::page_bytes(0);
         let count = ((16 << 20) - CHUNK_BYTES / 2) / stride;
         let quads = (0..count)
-            .map(|_| Quad {
-                rect: [0., 0., 1., 1.],
+            .map(|_| PageQuad {
+                origin: [0.; 2],
+                matrix: [1., 0., 0., 1.],
                 tint: [1.; 4],
-                placement: None,
+                placement: xiu_glyphs::Placement {
+                    kind: Kind::Mask,
+                    page: 0,
+                    origin: [0; 2],
+                    size: [1; 2],
+                    left: 0,
+                    top: 0,
+                },
             })
             .collect();
         let mut frame = empty_frame();

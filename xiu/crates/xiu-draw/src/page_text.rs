@@ -6,7 +6,7 @@ use xiu_glyphs::{
     RasterVersion, Strike,
 };
 
-use crate::text::Quad;
+use crate::text::PageQuad;
 
 /// A real face can exist but have no ink for a particular glyph.
 pub enum PageGlyph {
@@ -56,6 +56,7 @@ pub(crate) struct PinnedRun {
     fixed: bool,
     missing_face: bool,
     template: GlyphKey,
+    matrix: [f32; 4],
     tint: [f32; 4],
     glyphs: Vec<PinnedGlyph>,
 }
@@ -86,6 +87,25 @@ fn probe(
     Ok(None)
 }
 
+fn raster_scale([a, b, c, d, _, _]: [f32; 6]) -> f32 {
+    (a * d - b * c).abs().sqrt()
+}
+
+pub(crate) fn page_strike(
+    face: &FontDescriptor,
+    run: &TextRun,
+    transform: [f32; 6],
+    scale: f32,
+) -> Strike {
+    Strike {
+        raster_version: RasterVersion::Page(PAGE_RASTER_VERSION),
+        face_hash: face.fingerprint.0,
+        face_index: face.face_index,
+        pixel_size_bits: (run.size * raster_scale(transform)).to_bits(),
+        scale_bits: f64::from(scale).to_bits(),
+    }
+}
+
 pub(crate) fn pin_run(
     cache: &mut GlyphCache,
     device: &wgpu::Device,
@@ -107,18 +127,14 @@ pub(crate) fn pin_run(
         _ => (false, None),
     };
     let [a, b, c, d, e, f] = transform;
-    let size = run.size * (a * d - b * c).abs().sqrt();
+    let strike = page_strike(face, run, transform, scale);
+    let size = f32::from_bits(strike.pixel_size_bits);
     let mut pinned = PinnedRun {
         fixed,
         missing_face: coords.is_none(),
+        matrix: [a, b, c, d],
         template: GlyphKey {
-            strike: Strike {
-                raster_version: RasterVersion::Page(PAGE_RASTER_VERSION),
-                face_hash: face.fingerprint.0,
-                face_index: face.face_index,
-                pixel_size_bits: size.to_bits(),
-                scale_bits: f64::from(scale).to_bits(),
-            },
+            strike,
             glyph: Glyph::Font(0),
             subpixel_x: 0,
             subpixel_y: 0,
@@ -133,6 +149,11 @@ pub(crate) fn pin_run(
     if pinned.missing_face || !size.is_finite() || size <= 0. || (fixed && size.round() == 0.) {
         return Ok(pinned);
     }
+    // The strike already includes the uniform scale. Apply only the remaining
+    // linear transform to the bitmap and its bearings about the baseline.
+    let factor = raster_scale(transform);
+    pinned.matrix = pinned.matrix.map(|v| v / factor);
+    let upright = pinned.matrix == [1., 0., 0., 1.];
     for glyph in &run.glyphs {
         if fixed && !fixed_ink(glyph.id) {
             continue;
@@ -142,7 +163,9 @@ pub(crate) fn pin_run(
         if !dx.is_finite() || !dy.is_finite() {
             continue;
         }
-        let bin = if fixed {
+        // The rasterizer's X offset is along the *glyph's* horizontal axis.
+        // For transformed quads keep fractional placement in device space.
+        let bin = if fixed || !upright {
             0
         } else {
             // Very small negative positions can round their fraction up to 1.0.
@@ -153,7 +176,11 @@ pub(crate) fn pin_run(
         pinned.glyphs.push(PinnedGlyph {
             id: glyph.id,
             bin,
-            origin: [dx.floor(), dy.round()],
+            origin: if upright {
+                [dx.floor(), dy.round()]
+            } else {
+                [dx, dy]
+            },
             placement: probe(cache, device, &mut pinned.template)?,
         });
     }
@@ -171,7 +198,7 @@ pub(crate) fn prepare_run(
     rasterizer: &mut dyn PageRasterizer,
     face: &FontDescriptor,
     stats: &mut GlyphStats,
-) -> Result<Vec<Quad>, CacheError> {
+) -> Result<Vec<PageQuad>, CacheError> {
     let mut quads = Vec::new();
     let key = &mut run.template;
     let size = f32::from_bits(key.strike.pixel_size_bits);
@@ -234,15 +261,17 @@ pub(crate) fn prepare_run(
                 Err(error) => return Err(error),
             }
         };
-        quads.push(Quad {
-            rect: [
-                glyph.origin[0] + p.left as f32,
-                glyph.origin[1] - p.top as f32,
-                f32::from(p.size[0]),
-                f32::from(p.size[1]),
+        let [a, b, c, d] = run.matrix;
+        let [w, h] = p.size.map(f32::from);
+        let (left, top) = (p.left as f32, p.top as f32);
+        quads.push(PageQuad {
+            origin: [
+                glyph.origin[0] + a * left - c * top,
+                glyph.origin[1] + b * left - d * top,
             ],
+            matrix: [a * w, b * w, c * h, d * h],
             tint: run.tint,
-            placement: Some(p),
+            placement: p,
         });
     }
     stats.missing_face += usize::from(run.missing_face);
