@@ -22,7 +22,7 @@ use cosmic_text::fontdb;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent};
 use xiu_core::grid::{CellSize, LINE_HEIGHT, font_px};
 
-use crate::glyphs::FontSource;
+use crate::glyphs::{Face, FontSource};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::glyphs::{Layered, MissingBoxes};
 
@@ -108,6 +108,17 @@ pub fn served_family(faces: &[String]) -> Option<String> {
         .or_else(|| faces.first().cloned())
 }
 
+/// Only real members of the requested style qualify. Prefer the nominal weight and
+/// an italic face over an oblique face of the same weight.
+fn face_score(face: Face, weight: fontdb::Weight, style: fontdb::Style) -> Option<(u16, bool)> {
+    let bold = matches!(face, Face::Bold | Face::BoldItalic);
+    let italic = matches!(face, Face::Italic | Face::BoldItalic);
+    (bold == (weight.0 >= 600) && italic == (style != fontdb::Style::Normal)).then_some((
+        weight.0.abs_diff(if bold { 700 } else { 400 }),
+        style == fontdb::Style::Oblique,
+    ))
+}
+
 /// The grid's font drawn by cosmic-text and swash, and the grid's metrics at the current scale.
 pub struct FontGlyphs {
     fonts: FontSystem,
@@ -115,10 +126,12 @@ pub struct FontGlyphs {
     /// Reusable one-line shaping buffer, resized when `font_px` changes and shared between
     /// `source` and `draw` so a cache miss shapes only once.
     shape_buffer: Buffer,
-    /// Text currently shaped in `shape_buffer` at the current `font_px`, if any.
-    last_shaped: Option<String>,
+    /// Last text, requested face and actual face (a script fallback can use Regular).
+    last_shaped: Option<(String, Face, Face)>,
     family: Option<String>,
     grid: Option<fontdb::ID>,
+    /// Installed family members indexed by terminal face. Regular is always the metrics face.
+    grid_faces: [Option<fontdb::ID>; 4],
     grid_face: ([u8; 32], u32),
     faces: HashMap<fontdb::ID, ([u8; 32], u32)>,
     powerline_faces: Vec<fontdb::ID>,
@@ -154,6 +167,7 @@ impl FontGlyphs {
             last_shaped: None,
             family,
             grid: None,
+            grid_faces: [None; 4],
             grid_face: (xiu_glyphs::face_hash(b"no grid face"), 0),
             faces: HashMap::new(),
             powerline_faces: Vec::new(),
@@ -240,28 +254,108 @@ impl FontGlyphs {
         }
     }
 
-    /// Shapes `text` on one line into `self.shape_buffer` at the current size, in the grid's font
-    /// (and, for what it lacks, cosmic-text's fallback among the fonts it holds). When `text` is
-    /// already what `shape_buffer` holds (e.g. `source` followed immediately by `draw` on a glyph
-    /// cache miss), the previous pass is reused without re-shaping.
-    fn shape(&mut self, text: &str) {
-        if self.last_shaped.as_deref() == Some(text) {
-            return;
+    fn find_grid_faces(&self) -> [Option<fontdb::ID>; 4] {
+        let db = self.fonts.db();
+        let Some(grid) = self.grid.and_then(|id| db.face(id)) else {
+            return [None; 4];
+        };
+        let member = |face| {
+            db.faces()
+                .filter(|f| {
+                    f.families
+                        .iter()
+                        .any(|(name, _)| grid.families.iter().any(|(family, _)| family == name))
+                })
+                .filter_map(|f| Some((face_score(face, f.weight, f.style)?, f)))
+                .min_by_key(|(score, f)| (*score, f.stretch != grid.stretch))
+                .map(|(_, f)| f.id)
+                .filter(|&id| id != grid.id)
+        };
+        [
+            self.grid,
+            member(Face::Bold),
+            member(Face::Italic),
+            member(Face::BoldItalic),
+        ]
+    }
+
+    fn available_face(&self, requested: Face) -> Face {
+        if self.grid_faces[requested as usize].is_some() {
+            requested
+        } else {
+            Face::Regular
         }
-        let attrs = match &self.family {
-            Some(name) => Attrs::new().family(Family::Name(name)),
-            None => Attrs::new().family(Family::Monospace),
+    }
+
+    fn weight(&self, face: Face) -> fontdb::Weight {
+        if face != Face::Regular
+            && let Some(info) =
+                self.grid_faces[face as usize].and_then(|id| self.fonts.db().face(id))
+        {
+            return info.weight;
+        }
+        fontdb::Weight::NORMAL
+    }
+
+    /// Keep the resolved face with the shaped text so source validation and drawing share a pass.
+    fn shape(&mut self, text: &str, face: Face) -> Face {
+        if let Some((label, requested, actual)) = &self.last_shaped
+            && label == text
+            && *requested == face
+        {
+            return *actual;
+        }
+        let mut actual = self.available_face(face);
+        self.shape_with(text, actual);
+        // A script fallback may have only a regular member. Ask for its regular shape too,
+        // so cosmic-text cannot synthesize a slant and the regular atlas entry is reusable.
+        if actual != Face::Regular
+            && self
+                .shape_buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs)
+                .any(|g| {
+                    g.glyph_id == 0
+                        || self.fonts.db().face(g.font_id).is_none_or(|info| {
+                            face_score(actual, info.weight, info.style).is_none()
+                        })
+                })
+        {
+            actual = Face::Regular;
+            self.shape_with(text, actual);
+        }
+        let (label, requested, resolved) = self
+            .last_shaped
+            .get_or_insert_with(|| (String::new(), face, actual));
+        label.clear();
+        label.push_str(text);
+        *requested = face;
+        *resolved = actual;
+        actual
+    }
+
+    fn shape_with(&mut self, text: &str, face: Face) {
+        let attrs = if face == Face::Regular {
+            Attrs::new().family(
+                self.family
+                    .as_deref()
+                    .map_or(Family::Monospace, Family::Name),
+            )
+        } else {
+            let info = self
+                .fonts
+                .db()
+                .face(self.grid_faces[face as usize].expect("installed face"))
+                .expect("installed face");
+            Attrs::new()
+                .family(Family::Name(&info.families[0].0))
+                .weight(info.weight)
+                .style(info.style)
+                .stretch(info.stretch)
         };
         self.shape_buffer
             .set_text(text, &attrs, Shaping::Advanced, None);
         self.shape_buffer.shape_until_scroll(&mut self.fonts, false);
-        match &mut self.last_shaped {
-            Some(cached) => {
-                cached.clear();
-                cached.push_str(text);
-            }
-            None => self.last_shaped = Some(text.to_owned()),
-        }
         #[cfg(test)]
         {
             self.buffer_shapes += 1;
@@ -271,12 +365,12 @@ impl FontGlyphs {
     /// Fast path for a single printable ASCII character present in the grid font's charmap,
     /// returning `(grid_font_id, glyph_id, advance_px)` without invoking `cosmic_text::Buffer`
     /// or HarfBuzz shaping.
-    fn ascii_grid_glyph(&mut self, grapheme: &str) -> Option<(fontdb::ID, u16, f32)> {
+    fn ascii_grid_glyph(&mut self, grapheme: &str, face: Face) -> Option<(fontdb::ID, u16, f32)> {
         let &[b @ b' '..=b'~'] = grapheme.as_bytes() else {
             return None;
         };
-        let grid_id = self.grid?;
-        let font = self.fonts.get_font(grid_id, cosmic_text::Weight::NORMAL)?;
+        let grid_id = self.grid_faces[face as usize]?;
+        let font = self.fonts.get_font(grid_id, self.weight(face))?;
         let swash_font = font.as_swash();
         let glyph_id = swash_font.charmap().map(char::from(b));
         if glyph_id == 0 {
@@ -292,7 +386,7 @@ impl FontGlyphs {
     /// Populate face identities for the banner's fallback faces before the first frame.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prefetch_banner_faces(&mut self) {
-        self.shape(xiu_core::title::APP_TITLE);
+        self.shape(xiu_core::title::APP_TITLE, Face::Regular);
         let ids: Vec<fontdb::ID> = self
             .shape_buffer
             .layout_runs()
@@ -305,11 +399,9 @@ impl FontGlyphs {
 
     fn face(&mut self, id: fontdb::ID) -> ([u8; 32], u32) {
         *self.faces.entry(id).or_insert_with(|| {
-            let index = self.fonts.db().face(id).expect("resolved face").index;
-            let font = self
-                .fonts
-                .get_font(id, cosmic_text::Weight::NORMAL)
-                .expect("resolved face");
+            let info = self.fonts.db().face(id).expect("resolved face");
+            let index = info.index;
+            let font = self.fonts.get_font(id, info.weight).expect("resolved face");
             (face_identity(font.data(), index), index)
         })
     }
@@ -322,8 +414,15 @@ impl FontGlyphs {
         xiu_glyphs::face_hash(&signature)
     }
 
-    fn draw_shaped(&mut self, grapheme: &str, w: i32, h: i32, mut out: Vec<u8>) -> Option<Vec<u8>> {
-        self.shape(grapheme);
+    fn draw_shaped(
+        &mut self,
+        grapheme: &str,
+        w: i32,
+        h: i32,
+        mut out: Vec<u8>,
+        face: Face,
+    ) -> Option<Vec<u8>> {
+        self.shape(grapheme, face);
         // a grapheme any part of which no font here holds is handed on whole (the browser's
         // fallback on the web, Xiu's missing box natively), never drawn with a .notdef in it:
         // shaping turns a missing VS16 or ZWJ into a space and a keycap's digit is in the grid
@@ -385,22 +484,31 @@ impl FontGlyphs {
         (rendered || grapheme.trim().is_empty()).then_some(out)
     }
 
-    fn powerline_glyph(&mut self, ch: char) -> Option<(fontdb::ID, u16)> {
+    fn powerline_glyph(&mut self, ch: char, face: Face) -> Option<(fontdb::ID, u16, Face)> {
+        if face != Face::Regular
+            && let Some(id) = self.grid_faces[face as usize]
+            && let Some(font) = self.fonts.get_font(id, self.weight(face))
+        {
+            let glyph = font.as_swash().charmap().map(ch);
+            if glyph != 0 {
+                return Some((id, glyph, face));
+            }
+        }
         self.powerline_faces.iter().find_map(|&id| {
             let font = self.fonts.get_font(id, cosmic_text::Weight::NORMAL)?;
             let glyph = font.as_swash().charmap().map(ch);
-            (glyph != 0).then_some((id, glyph))
+            (glyph != 0).then_some((id, glyph, Face::Regular))
         })
     }
 
-    fn draw_powerline(&mut self, ch: char, width: u16, height: u16) -> Option<Vec<u8>> {
-        let (face, glyph) = self.powerline_glyph(ch)?;
+    fn draw_powerline(&mut self, ch: char, width: u16, height: u16, face: Face) -> Option<Vec<u8>> {
+        let (id, glyph, actual) = self.powerline_glyph(ch, face)?;
         let (key, _, _) = cosmic_text::CacheKey::new(
-            face,
+            id,
             glyph,
             self.font_px,
             (0., 0.),
-            cosmic_text::Weight::NORMAL,
+            self.weight(actual),
             cosmic_text::CacheKeyFlags::empty(),
         );
         let image = self.swash.get_image(&mut self.fonts, key).as_ref()?;
@@ -724,20 +832,8 @@ pub fn grid_metrics(font_px: f32, zero: Option<(f32, f32)>) -> (CellSize, i32) {
     (CellSize { width, height }, baseline)
 }
 
-impl FontSource for FontGlyphs {
-    fn grid_face(&self) -> ([u8; 32], u32) {
-        self.grid_face
-    }
-
-    fn source(&mut self, grapheme: &str) -> Option<[u8; 32]> {
-        if crate::glyphs::is_powerline(grapheme) {
-            let id = self.powerline_glyph(grapheme.chars().next()?)?.0;
-            return Some(self.single_face_signature(id));
-        }
-        if let Some((grid_id, _, _)) = self.ascii_grid_glyph(grapheme) {
-            return Some(self.single_face_signature(grid_id));
-        }
-        self.shape(grapheme);
+impl FontGlyphs {
+    fn shaped_signature(&mut self) -> Option<[u8; 32]> {
         let mut ids = Vec::new();
         for glyph in self.shape_buffer.layout_runs().flat_map(|run| run.glyphs) {
             if glyph.glyph_id == 0 {
@@ -758,6 +854,36 @@ impl FontSource for FontGlyphs {
         }
         Some(xiu_glyphs::face_hash(&signature))
     }
+}
+
+impl FontSource for FontGlyphs {
+    fn grid_face(&self) -> ([u8; 32], u32) {
+        self.grid_face
+    }
+
+    fn source(&mut self, grapheme: &str) -> Option<[u8; 32]> {
+        self.source_for(grapheme, Face::Regular)
+    }
+
+    fn source_for(&mut self, grapheme: &str, face: Face) -> Option<[u8; 32]> {
+        let face = self.available_face(face);
+        let (signature, actual) = if crate::glyphs::is_powerline(grapheme) {
+            let (id, _, actual) = self.powerline_glyph(grapheme.chars().next()?, face)?;
+            (self.single_face_signature(id), actual)
+        } else if let Some((id, _, _)) = self.ascii_grid_glyph(grapheme, face) {
+            (self.single_face_signature(id), face)
+        } else {
+            let actual = self.shape(grapheme, face);
+            (self.shaped_signature()?, actual)
+        };
+        if actual == Face::Regular {
+            return Some(signature);
+        }
+        let mut tagged = [0; 33];
+        tagged[..32].copy_from_slice(&signature);
+        tagged[32] = actual as u8;
+        Some(xiu_glyphs::face_hash(&tagged))
+    }
 
     fn cell(&self) -> CellSize {
         self.cell
@@ -772,13 +898,17 @@ impl FontSource for FontGlyphs {
             self.shape_buffer.set_size(None, None);
         }
         self.last_shaped = None;
-        self.shape("0");
-        self.grid = self
+        self.shape("0", Face::Regular);
+        let grid = self
             .shape_buffer
             .layout_runs()
             .next()
             .and_then(|r| r.glyphs.first())
             .map(|g| g.font_id);
+        if self.grid != grid {
+            self.grid = grid;
+            self.grid_faces = self.find_grid_faces();
+        }
         let zero = self
             .shape_buffer
             .layout_runs()
@@ -801,19 +931,24 @@ impl FontSource for FontGlyphs {
     }
 
     fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>> {
+        self.draw_for(grapheme, width, height, Face::Regular)
+    }
+
+    fn draw_for(&mut self, grapheme: &str, width: u16, height: u16, face: Face) -> Option<Vec<u8>> {
+        let face = self.available_face(face);
         if crate::glyphs::is_powerline(grapheme) {
-            return self.draw_powerline(grapheme.chars().next()?, width, height);
+            return self.draw_powerline(grapheme.chars().next()?, width, height, face);
         }
         let (w, h) = (i32::from(width), i32::from(height));
         let mut out = vec![0u8; usize::from(width) * usize::from(height)];
-        if let Some((grid_id, glyph_id, advance)) = self.ascii_grid_glyph(grapheme) {
+        if let Some((grid_id, glyph_id, advance)) = self.ascii_grid_glyph(grapheme, face) {
             let x0 = ((w as f32 - advance) / 2.0).round().max(0.0);
             let (cache_key, px, py) = cosmic_text::CacheKey::new(
                 grid_id,
                 glyph_id,
                 self.font_px,
                 (x0, 0.0),
-                cosmic_text::Weight::NORMAL,
+                self.weight(face),
                 cosmic_text::CacheKeyFlags::empty(),
             );
             let mut target = RasterTarget {
@@ -837,7 +972,7 @@ impl FontSource for FontGlyphs {
             );
             return (rendered || grapheme.trim().is_empty()).then_some(out);
         }
-        self.draw_shaped(grapheme, w, h, out)
+        self.draw_shaped(grapheme, w, h, out, face)
     }
 
     fn describe(&self) -> String {
@@ -883,6 +1018,98 @@ pub fn system_glyphs(scale: f64) -> SystemGlyphs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_candidates_require_real_weight_and_style() {
+        use fontdb::Style::{Italic, Normal, Oblique};
+        let candidates = [
+            (400, Normal),
+            (599, Normal),
+            (600, Normal),
+            (700, Normal),
+            (400, Oblique),
+            (400, Italic),
+            (700, Oblique),
+            (600, Italic),
+        ];
+        for (face, expected) in [
+            (Face::Regular, (400, Normal)),
+            (Face::Bold, (700, Normal)),
+            (Face::Italic, (400, Italic)),
+            (Face::BoldItalic, (700, Oblique)),
+        ] {
+            let best = candidates
+                .into_iter()
+                .filter_map(|(w, s)| Some((face_score(face, fontdb::Weight(w), s)?, (w, s))))
+                .min_by_key(|(score, _)| *score)
+                .unwrap()
+                .1;
+            assert_eq!(best, expected);
+        }
+        assert!(face_score(Face::Bold, fontdb::Weight(599), Normal).is_none());
+        assert!(face_score(Face::Bold, fontdb::Weight(600), Normal).is_some());
+        assert!(face_score(Face::BoldItalic, fontdb::Weight(700), Normal).is_none());
+        assert!(face_score(Face::Italic, fontdb::Weight(700), Oblique).is_none());
+        assert!(face_score(Face::Italic, fontdb::Weight(400), Oblique).is_some());
+    }
+
+    #[test]
+    fn installed_faces_shape_and_rasterize_on_the_regular_grid() {
+        let mut source = system_glyphs(1.25);
+        let font = source.font_mut().unwrap();
+        let (w, h) = (font.cell.width as u16, font.cell.height as u16);
+        for face in [Face::Bold, Face::Italic, Face::BoldItalic] {
+            // Start with the selected grid family, then try another installed monospace family.
+            if font.grid_faces[face as usize].is_none() {
+                let family = font
+                    .fonts
+                    .db()
+                    .faces()
+                    .filter(|f| f.monospaced)
+                    .filter(|f| face_score(face, f.weight, f.style).is_some())
+                    .flat_map(|f| &f.families)
+                    .map(|(name, _)| name)
+                    .find(|name| {
+                        font.fonts.db().faces().any(|f| {
+                            face_score(Face::Regular, f.weight, f.style).is_some()
+                                && f.families.iter().any(|(regular, _)| regular == *name)
+                        })
+                    })
+                    .cloned();
+                let Some(family) = family else {
+                    eprintln!(
+                        "No installed monospace family supplies {face:?}; skipping this face"
+                    );
+                    continue;
+                };
+                font.family = Some(family);
+                font.set_scale(1.25);
+            }
+            let id = font.grid_faces[face as usize].expect("installed family member");
+            let info = font.fonts.db().face(id).unwrap();
+            assert!(face_score(face, info.weight, info.style).is_some());
+            let regular = font.source_for("a", Face::Regular).unwrap();
+            let styled = font.source_for("a", face).unwrap();
+            assert_ne!(styled, regular);
+            let fast = font.draw_for("a", w, h, face).unwrap();
+            assert_ne!(fast, font.draw_for("a", w, h, Face::Regular).unwrap());
+            font.shape("a", Face::Regular);
+            let shaped = font
+                .draw_shaped(
+                    "a",
+                    i32::from(w),
+                    i32::from(h),
+                    vec![0; usize::from(w) * usize::from(h)],
+                    face,
+                )
+                .unwrap();
+            assert_eq!(fast, shaped);
+            assert_eq!(
+                font.shape_buffer.layout_runs().next().unwrap().glyphs[0].font_id,
+                id
+            );
+        }
+    }
 
     #[test]
     fn the_grid_font_is_the_first_preferred_family_present() {
@@ -1040,7 +1267,7 @@ mod tests {
 
     /// The glyph ids `text` shapes to in `font` (0: the font's .notdef).
     fn glyph_ids(font: &mut FontGlyphs, text: &str) -> Vec<u16> {
-        font.shape(text);
+        font.shape(text, Face::Regular);
         font.shape_buffer
             .layout_runs()
             .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
@@ -1183,7 +1410,7 @@ mod tests {
             let Some(drawn) = font.draw(text, w * cells, h) else {
                 continue;
             };
-            font.shape(text);
+            font.shape(text, Face::Regular);
             let (physical, line_y) = {
                 let run = font.shape_buffer.layout_runs().next().unwrap();
                 (run.glyphs[0].physical((0.0, 0.0), 1.0), run.line_y)
@@ -1742,6 +1969,7 @@ mod tests {
                 i32::from(w),
                 i32::from(h),
                 vec![0; usize::from(w) * usize::from(h)],
+                Face::Regular,
             )
             .expect("shaped path draws a");
         assert_eq!(fixture.buffer_shapes, before + 1);
@@ -1769,7 +1997,13 @@ mod tests {
             );
             served.last_shaped = None;
             let shaped_pixels = served
-                .draw_shaped(grapheme, i32::from(w), i32::from(h), vec![0; buf_len])
+                .draw_shaped(
+                    grapheme,
+                    i32::from(w),
+                    i32::from(h),
+                    vec![0; buf_len],
+                    Face::Regular,
+                )
                 .expect("shaped path draws ASCII");
             assert_eq!(
                 fast_pixels, shaped_pixels,

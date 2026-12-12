@@ -19,6 +19,17 @@ use xiu_core::grid::CellSize;
 /// font selection, face identity digests, rasterization, placement or procedural symbols.
 pub const TERMINAL_RASTER_VERSION: u32 = 3;
 
+/// The face requested by the terminal pen. A source with no matching face draws Regular.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+#[repr(u8)]
+pub enum Face {
+    #[default]
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
 /// What draws one grapheme into a cell's box.
 pub trait GlyphSource {
     /// The size of one cell at the current scale, in physical pixels.
@@ -28,6 +39,9 @@ pub trait GlyphSource {
     /// Draws `grapheme` into a box of `width` x `height` pixels: one coverage byte per pixel,
     /// row by row (`width * height` bytes; what is not drawn is 0).
     fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8>;
+    fn rasterize_for(&mut self, grapheme: &str, width: u16, height: u16, _face: Face) -> Vec<u8> {
+        self.rasterize(grapheme, width, height)
+    }
     /// The current terminal sources provide masks. An RGBA source overrides this
     /// and draw_bitmap together, so lookup also selects the right atlas on a hit.
     fn kind(&self, _grapheme: &str) -> Kind {
@@ -36,13 +50,10 @@ pub trait GlyphSource {
 
     fn draw_bitmap(&mut self, grapheme: &str, width: u16, height: u16) -> Bitmap {
         let data = self.rasterize(grapheme, width, height);
-        Bitmap {
-            width,
-            height,
-            left: 0,
-            top: 0,
-            pixels: fit_coverage(data, width, height).into(),
-        }
+        mask_bitmap(data, width, height)
+    }
+    fn draw_bitmap_for(&mut self, grapheme: &str, width: u16, height: u16, _face: Face) -> Bitmap {
+        self.draw_bitmap(grapheme, width, height)
     }
 
     /// Budget source decisions for the visible grid before a changed frame.
@@ -56,6 +67,9 @@ pub trait GlyphSource {
     fn source(&mut self, _grapheme: &str) -> [u8; 32] {
         self.grid_face().0
     }
+    fn source_for(&mut self, grapheme: &str, _face: Face) -> [u8; 32] {
+        self.source(grapheme)
+    }
     /// The fonts it draws with, for the log.
     fn describe(&self) -> String;
 }
@@ -68,11 +82,23 @@ pub trait FontSource {
     fn set_scale(&mut self, scale: f64);
     fn grid_face(&self) -> ([u8; 32], u32);
     fn source(&mut self, grapheme: &str) -> Option<[u8; 32]>;
+    fn source_for(&mut self, grapheme: &str, _face: Face) -> Option<[u8; 32]> {
+        self.source(grapheme)
+    }
     /// The grid font's baseline from the top of a cell, in pixels: every glyph sits on it.
     fn baseline(&self) -> i32;
     /// `grapheme` drawn into a box of `width` x `height` pixels, or None when no font it holds
     /// has it (a blank grapheme is drawn: as nothing).
     fn draw(&mut self, grapheme: &str, width: u16, height: u16) -> Option<Vec<u8>>;
+    fn draw_for(
+        &mut self,
+        grapheme: &str,
+        width: u16,
+        height: u16,
+        _face: Face,
+    ) -> Option<Vec<u8>> {
+        self.draw(grapheme, width, height)
+    }
     fn describe(&self) -> String;
 }
 
@@ -111,14 +137,26 @@ impl Default for SourceMemo {
 }
 
 impl SourceMemo {
-    fn resolve(&mut self, grapheme: &str, shape: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
-        // 0xff cannot begin a UTF-8 label, keeping digests and literal keys disjoint.
-        let mut digest = [0xff; 33];
+    fn resolve(
+        &mut self,
+        grapheme: &str,
+        face: Face,
+        shape: impl FnOnce() -> [u8; 32],
+    ) -> [u8; 32] {
+        // Keep a borrowed UTF-8 slice for the regular face. 0xff cannot begin UTF-8,
+        // so tagged labels and bounded long-label digests stay disjoint from regular keys.
+        let mut tagged = [0; 258];
+        tagged[0] = 0xff;
+        tagged[1] = face as u8;
         let key = if grapheme.len() > 256 {
-            digest[1..].copy_from_slice(&face_hash(grapheme.as_bytes()));
-            &digest[..]
-        } else {
+            tagged[1] |= 0x80;
+            tagged[2..34].copy_from_slice(&face_hash(grapheme.as_bytes()));
+            &tagged[..34]
+        } else if face == Face::Regular {
             grapheme.as_bytes()
+        } else {
+            tagged[2..2 + grapheme.len()].copy_from_slice(grapheme.as_bytes());
+            &tagged[..2 + grapheme.len()]
         };
         if let Some(&source) = self.recent.get(key) {
             return source;
@@ -176,11 +214,14 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
             .map_or_else(|| self.fallback.grid_face(), FontSource::grid_face)
     }
     fn source(&mut self, grapheme: &str) -> [u8; 32] {
-        self.resolved.resolve(grapheme, || {
+        self.source_for(grapheme, Face::Regular)
+    }
+    fn source_for(&mut self, grapheme: &str, face: Face) -> [u8; 32] {
+        self.resolved.resolve(grapheme, face, || {
             self.font
                 .as_mut()
-                .and_then(|f| f.source(grapheme))
-                .unwrap_or_else(|| self.fallback.source(grapheme))
+                .and_then(|f| f.source_for(grapheme, face))
+                .unwrap_or_else(|| self.fallback.source_for(grapheme, face))
         })
     }
 
@@ -205,12 +246,22 @@ impl<F: FontSource, B: Fallback> GlyphSource for Layered<F, B> {
     }
 
     fn rasterize(&mut self, grapheme: &str, width: u16, height: u16) -> Vec<u8> {
+        self.rasterize_for(grapheme, width, height, Face::Regular)
+    }
+    fn rasterize_for(&mut self, grapheme: &str, width: u16, height: u16, face: Face) -> Vec<u8> {
         if let Some(font) = &mut self.font
-            && let Some(coverage) = font.draw(grapheme, width, height)
+            && let Some(coverage) = font.draw_for(grapheme, width, height, face)
         {
             return coverage;
         }
-        self.fallback.rasterize(grapheme, width, height)
+        self.fallback.rasterize_for(grapheme, width, height, face)
+    }
+    fn draw_bitmap_for(&mut self, grapheme: &str, width: u16, height: u16, face: Face) -> Bitmap {
+        mask_bitmap(
+            self.rasterize_for(grapheme, width, height, face),
+            width,
+            height,
+        )
     }
 
     fn describe(&self) -> String {
@@ -344,6 +395,15 @@ pub(crate) fn bitmap(
     grapheme: &str,
     key: &GlyphKey,
 ) -> Option<Bitmap> {
+    bitmap_for(source, grapheme, key, Face::Regular)
+}
+
+pub(crate) fn bitmap_for(
+    source: &mut dyn GlyphSource,
+    grapheme: &str,
+    key: &GlyphKey,
+    face: Face,
+) -> Option<Bitmap> {
     let Glyph::Terminal {
         cell: [width, height],
         ..
@@ -352,7 +412,17 @@ pub(crate) fn bitmap(
         return None;
     };
     let (width, height) = (*width, *height);
-    Some(source.draw_bitmap(grapheme, width, height))
+    Some(source.draw_bitmap_for(grapheme, width, height, face))
+}
+
+fn mask_bitmap(data: Vec<u8>, width: u16, height: u16) -> Bitmap {
+    Bitmap {
+        width,
+        height,
+        left: 0,
+        top: 0,
+        pixels: fit_coverage(data, width, height).into(),
+    }
 }
 
 /// A box with every pixel covered.
@@ -448,6 +518,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn regular_terminal_keys_match_the_version_three_warm_tier() {
+        let mut source = Layered::new(Some(StubFont::default()), MissingBoxes::new(1.));
+        let old_strike = Strike {
+            raster_version: RasterVersion::Terminal(3),
+            face_hash: [0; 32],
+            face_index: 0,
+            pixel_size_bits: xiu_core::grid::font_px(1.).to_bits(),
+            scale_bits: 1f64.to_bits(),
+        };
+        let long = "a".to_owned() + &"\u{301}".repeat(150);
+        for (g, cell) in [
+            ("a", [8, 16]),
+            ("a\u{301}", [8, 16]),
+            ("修", [16, 16]),
+            ("\u{e0b0}", [8, 16]),
+            (&long, [8, 16]),
+        ] {
+            let base_source = [0u8; 32]; // StubFont::source, before terminal faces.
+            let (label, digest) = if g.len() > 256 {
+                let mut bytes = [0; 64];
+                bytes[..32].copy_from_slice(&base_source);
+                bytes[32..].copy_from_slice(&face_hash(g.as_bytes()));
+                ("", face_hash(&bytes))
+            } else {
+                (g, base_source)
+            };
+            let old = GlyphKey {
+                strike: old_strike,
+                glyph: Glyph::Terminal {
+                    grapheme: label.into(),
+                    cell,
+                    source: digest,
+                },
+                kind: Kind::Mask,
+                subpixel_x: 0,
+                subpixel_y: 0,
+                variations: Box::default(),
+                synthetic_bold: false,
+                oblique_degrees_bits: 0,
+            };
+            assert_eq!(
+                terminal_key(
+                    strike(&source, 1.),
+                    g,
+                    cell,
+                    source.source_for(g, Face::Regular)
+                ),
+                old
+            );
+        }
+    }
+
+    #[test]
+    fn requested_face_reaches_the_bitmap_and_key_only_when_supplied() {
+        let key = |s: &mut dyn GlyphSource, f| {
+            terminal_key(strike(s, 1.), "a", [2; 2], s.source_for("a", f))
+        };
+        let mut plain = MissingBoxes::new(1.);
+        assert_eq!(key(&mut plain, Face::Bold), key(&mut plain, Face::Regular));
+        let mut supplied = Layered::new(
+            Some(StubFont {
+                bold: true,
+                has: &["a"],
+                ..Default::default()
+            }),
+            MissingBoxes::new(1.),
+        );
+        let regular = key(&mut supplied, Face::Regular);
+        let bold = key(&mut supplied, Face::Bold);
+        assert_ne!(bold, regular);
+        assert_eq!(key(&mut supplied, Face::Italic), regular);
+        for (face, key, ink) in [(Face::Bold, bold, 255), (Face::Regular, regular, b'a')] {
+            let image = bitmap_for(&mut supplied, "a", &key, face).unwrap();
+            assert_eq!(image.pixels.as_ref(), &[ink; 4]);
+        }
+    }
+
+    #[test]
     fn grapheme_keys_keep_the_text_after_65535_distinct_cells() {
         let s = strike(&MissingBoxes::new(1.), 1.);
         let key = |text: &str| terminal_key(s, text, [8, 16], [0; 32]);
@@ -522,6 +670,7 @@ mod tests {
         shapes: usize,
         has: &'static [&'static str],
         scale: f64,
+        bold: bool,
     }
 
     impl FontSource for StubFont {
@@ -531,6 +680,13 @@ mod tests {
         fn source(&mut self, _: &str) -> Option<[u8; 32]> {
             self.shapes += 1;
             Some([0; 32])
+        }
+        fn source_for(&mut self, g: &str, face: Face) -> Option<[u8; 32]> {
+            if self.bold && face == Face::Bold {
+                Some([1; 32])
+            } else {
+                self.source(g)
+            }
         }
         fn cell(&self) -> CellSize {
             CellSize {
@@ -548,6 +704,19 @@ mod tests {
             self.has
                 .contains(&grapheme)
                 .then(|| vec![grapheme.as_bytes()[0]; usize::from(width) * usize::from(height)])
+        }
+        fn draw_for(
+            &mut self,
+            grapheme: &str,
+            width: u16,
+            height: u16,
+            face: Face,
+        ) -> Option<Vec<u8>> {
+            if self.bold && face == Face::Bold {
+                Some(vec![255; usize::from(width) * usize::from(height)])
+            } else {
+                self.draw(grapheme, width, height)
+            }
         }
         fn describe(&self) -> String {
             "the stub font".into()
@@ -580,7 +749,7 @@ mod tests {
         for _ in 0..2 {
             memo.prepare_cells(chars.len());
             for g in &chars {
-                memo.resolve(g, || {
+                memo.resolve(g, Face::Regular, || {
                     shapes += 1;
                     [0; 32]
                 });
