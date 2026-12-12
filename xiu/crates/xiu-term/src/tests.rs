@@ -1790,3 +1790,315 @@ fn ascii_span_matches_per_char_randomized() {
         );
     }
 }
+
+// ---- XIUPERF-6: Ground-state printable ASCII span routing through Term::advance ----
+
+/// `Term::advance` routes Ground-state printable ASCII runs straight into `print_ascii_span` and
+/// produces the exact same cells, cursor, `last_char`, wrap state, scrollback, title, replies,
+/// damage, arrival times, and selection clearing as per-char printing across every split point of a
+/// mixed corpus. Fails if the span routing is undone or broken.
+#[test]
+fn advance_routes_ascii_spans_and_matches_per_char_across_all_splits() {
+    let mut corpus = Vec::new();
+    let parts: &[&[u8]] = &[
+        // Fresh (pristine) screen -> ASCII span across margin + pending wrap + controls.
+        b"0123456789abcdef\taftertab\x08!\x7f\r\n",
+        // Mid-run SGR and OSC 2 title + OSC 8 hyperlinks.
+        b"plain\x1b[1;31mboldred-wraps-across-margin!\x1b[48;2;10;20;30;4:3;58;5;200mstyled",
+        b"\x1b]2;span-title\x07\x1b]8;id=1;https://example.com/a\x1b\\linked\x1b]8;;\x1b\\\x1b[0m\r\n",
+        // Wide characters overwritten on left half, spacer, and straddled by ASCII spans.
+        "a修b日本語c😀d".as_bytes(),
+        b"\x1b[GX\x1b[2GY\x1b[5GZZZ\r\n",
+        // Combining mark right after an ASCII span at the right margin (pending wrap).
+        b"012345678e",
+        "\u{0301}".as_bytes(),
+        b"nextline\r\n",
+        // Broken UTF-8 immediately followed by an ASCII run.
+        b"a\xe2\x82bcdef\r\n",
+        // Autowrap off: overflowing ASCII span overwrites only the last column.
+        b"\x1b[?7labcdefghijklmno\x1b[?7h\r\n",
+        // Insert mode on/off with ASCII span.
+        b"hello\x1b[3G\x1b[4hXX\x1b[4l\r\n",
+        // DEC Special Graphics via G0 and G1 (SO/SI).
+        b"\x1b(0lqk\x1b(Bnorm\x1b)0\x0exq\x0fnorm\r\n",
+        // REP immediately after an ASCII span.
+        b"hello\x1b[4b\r\n",
+        // DCS and APC strings mid-stream followed by ASCII spans.
+        b"\x1bP$qm\x1b\\afterdcs\x1b_Gi=1;AAAA\x1b\\afterapc\r\n",
+        // Scroll region with wrapping ASCII spans.
+        b"\x1b[2;4r\x1b[4;1Hin-region-wrapping-past-margin\x1b[r\r\n",
+        // Alternate screen with ASCII spans.
+        b"\x1b[?1049h\x1b[Halt-screen-span-wrapping\x1b[?1049l",
+        // Scrollback eviction past `scrollback_rows = 8`.
+        b"scroll-01-wrap-beyond-ten\r\nscroll-02\r\n\x1b[32mscroll-03-green-long\x1b[0m\r\n",
+        b"scroll-04\r\nscroll-05\r\nscroll-06\r\nscroll-07\r\nscroll-08\r\nscroll-09\r\n",
+        // RIS (grid pristine again) followed immediately by an ASCII span.
+        b"\x1bcafter-ris-span",
+    ];
+    for p in parts {
+        corpus.extend_from_slice(p);
+    }
+
+    let mk = || {
+        Term::new(Config {
+            cols: 10,
+            rows: 5,
+            scrollback_rows: 8,
+            ..Default::default()
+        })
+    };
+
+    let mut whole = mk();
+    whole.advance(&corpus);
+    assert!(
+        whole.core.ascii_span_calls > 0,
+        "Term::advance did not route ASCII runs through print_ascii_span"
+    );
+    assert!(
+        whole.core.ascii_span_bytes > whole.core.ascii_span_calls * 2,
+        "ASCII runs were not batched as multi-byte spans: {} bytes in {} calls",
+        whole.core.ascii_span_bytes,
+        whole.core.ascii_span_calls
+    );
+    let whole_replies = whole.take_replies();
+
+    // 1-byte chunks route every single ASCII byte through `print_char`, pinning span vs per-char.
+    let mut one_byte = mk();
+    for b in &corpus {
+        one_byte.advance(std::slice::from_ref(b));
+    }
+    assert_terms_equal_cell_by_cell(&whole, &one_byte, false, "whole vs 1-byte");
+    assert_eq!(whole.title(), one_byte.title());
+    assert_eq!(whole_replies, one_byte.take_replies());
+
+    // Every single split point `0..=corpus.len()`.
+    for k in 0..=corpus.len() {
+        let mut t = mk();
+        t.advance(&corpus[..k]);
+        t.advance(&corpus[k..]);
+        assert_terms_equal_cell_by_cell(&whole, &t, false, &format!("split at {k}"));
+        assert_eq!(t.title(), whole.title(), "split at {k}: title");
+        assert_eq!(t.take_replies(), whole_replies, "split at {k}: replies");
+        assert_eq!(
+            t.core.ascii_span_bytes, whole.core.ascii_span_bytes,
+            "split at {k}: span bytes"
+        );
+    }
+
+    // Varied multi-chunk sizes.
+    for chunk_size in [2usize, 3, 5, 7, 13, 31] {
+        let mut t = mk();
+        for chunk in corpus.chunks(chunk_size) {
+            t.advance(chunk);
+        }
+        assert_terms_equal_cell_by_cell(&whole, &t, false, &format!("chunks({chunk_size})"));
+        assert_eq!(t.title(), whole.title(), "chunks({chunk_size}): title");
+        assert_eq!(
+            t.take_replies(),
+            whole_replies,
+            "chunks({chunk_size}): replies"
+        );
+    }
+
+    // Non-OSC corpus compared directly against `advance_vte_only` (bypassing `OscReader`).
+    let non_osc = b"0123456789abcdef\t\x1b[1;32mstyled-wrap-text\x1b[0m\r\n\
+                    a\xe4\xbf\xaeb\xe2\x82xyz\x1b[?7lnowrap-overflow\x1b[?7h\r\n\
+                    \x1b[4hins\x1b[4l\x1b(0lqk\x1b(Brep\x1b[4b\x1bP$qm\x1b\\done";
+    let mut routed = mk();
+    routed.advance(non_osc);
+    let mut vte_only = mk();
+    vte_only.advance_vte_only(non_osc);
+    assert!(routed.core.ascii_span_calls > 0);
+    assert_eq!(vte_only.core.ascii_span_calls, 0);
+    assert_terms_equal_cell_by_cell(&routed, &vte_only, false, "routed vs advance_vte_only");
+    assert_eq!(routed.take_replies(), vte_only.take_replies());
+
+    // Damage, arrival times, and selection clearing through `Term::advance`.
+    let mut span_sel = mk();
+    let mut byte_sel = mk();
+    for t in [&mut span_sel, &mut byte_sel] {
+        t.advance_at(100, b"row0\r\nrow1\r\nrow2");
+        let l1 = t.line_of(1, 0);
+        t.select_start(Point { line: l1, col: 0 }, SelKind::Chars);
+    }
+    span_sel.advance_at(200, b"\x1b[1;1H01234");
+    for b in b"\x1b[1;1H01234" {
+        byte_sel.advance_at(200, std::slice::from_ref(b));
+    }
+    assert!(span_sel.selection().is_some());
+    assert_eq!(span_sel.row(0).time, 100);
+    assert_eq!(span_sel.row(0).damage, span_sel.generation());
+    assert_terms_equal_cell_by_cell(&span_sel, &byte_sel, true, "selection kept on row 0");
+
+    // Wrapping into row 1 clears the selection.
+    span_sel.advance_at(300, b"56789abc");
+    for b in b"56789abc" {
+        byte_sel.advance_at(300, std::slice::from_ref(b));
+    }
+    assert!(span_sel.selection().is_none());
+    assert_eq!(span_sel.row(1).damage, span_sel.generation());
+    assert_terms_equal_cell_by_cell(&span_sel, &byte_sel, true, "selection cleared on wrap");
+
+    // Fresh row arrival time set through `print_ascii_span`.
+    span_sel.advance_at(400, b"\x1b[4;1Hfresh");
+    for b in b"\x1b[4;1Hfresh" {
+        byte_sel.advance_at(400, std::slice::from_ref(b));
+    }
+    assert_eq!(span_sel.row(3).time, 400);
+    assert_terms_equal_cell_by_cell(&span_sel, &byte_sel, true, "fresh row arrival time");
+}
+
+/// REP (`CSI n b`) immediately after a routed printable ASCII span repeats the span's last byte
+/// (plain, wrapping across the right margin, nowrap overflow, and split across `advance` calls).
+#[test]
+fn advance_rep_after_ascii_span() {
+    // Plain span followed by REP.
+    let mut t = term(20, 3);
+    t.advance(b"abcdef\x1b[4b");
+    assert_eq!(t.core.ascii_span_calls, 1);
+    assert_eq!(t.core.ascii_span_bytes, 6);
+    assert_eq!(line(&t, 0), "abcdefffff");
+    assert_eq!(at(&t), (0, 10));
+    assert_eq!(t.core.last_char, Some('f'));
+    let mut vte_only = term(20, 3);
+    vte_only.advance_vte_only(b"abcdef\x1b[4b");
+    assert_terms_equal_cell_by_cell(&t, &vte_only, false, "plain REP");
+
+    // Wrapping span followed by REP.
+    let mut t = term(5, 3);
+    t.advance(b"01234xy\x1b[3b");
+    assert_eq!(t.core.ascii_span_calls, 1);
+    assert_eq!(t.core.ascii_span_bytes, 7);
+    assert_eq!(lines(&t), vec!["01234", "xyyyy", ""]);
+    assert_eq!(t.core.last_char, Some('y'));
+    let mut vte_only = term(5, 3);
+    vte_only.advance_vte_only(b"01234xy\x1b[3b");
+    assert_terms_equal_cell_by_cell(&t, &vte_only, false, "wrapping REP");
+
+    // Nowrap overflowing span followed by REP on the next row.
+    let mut t = term(5, 3);
+    t.advance(b"\x1b[?7l0123456z\x1b[?7h\r\n\x1b[3b");
+    assert_eq!(t.core.ascii_span_calls, 1);
+    assert_eq!(t.core.ascii_span_bytes, 8);
+    assert_eq!(lines(&t), vec!["0123z", "zzz", ""]);
+    assert_eq!(t.core.last_char, Some('z'));
+    let mut vte_only = term(5, 3);
+    vte_only.advance_vte_only(b"\x1b[?7l0123456z\x1b[?7h\r\n\x1b[3b");
+    assert_terms_equal_cell_by_cell(&t, &vte_only, false, "nowrap REP");
+
+    // Split across two `advance` calls between the span and the CSI REP.
+    let mut split = term(20, 3);
+    split.advance(b"abcdef");
+    split.advance(b"\x1b[4b");
+    assert_eq!(split.core.ascii_span_calls, 1);
+    assert_eq!(split.core.ascii_span_bytes, 6);
+    assert_eq!(line(&split, 0), "abcdefffff");
+    assert_eq!(split.core.last_char, Some('f'));
+}
+
+/// DEC Special Graphics charset (G0 via `ESC ( 0`, G1 via `ESC ) 0` + SO/SI) maps `0x5F..=0x7E`
+/// identically when routed through the ASCII span path, including across chunk splits and REP.
+#[test]
+fn advance_dec_graphics_charset_with_ascii_span() {
+    let stream = b"\x1b(0lqqk A0\x1b(Blqqk\r\n\x1b)0abc\x0exmqj\x0fxmqj";
+    let mut whole = term(20, 3);
+    whole.advance(stream);
+    assert_eq!(whole.core.ascii_span_calls, 5);
+    assert_eq!(whole.core.ascii_span_bytes, 22);
+    assert_eq!(line(&whole, 0), "┌──┐ A0lqqk");
+    assert_eq!(line(&whole, 1), "abc│└─┘xmqj");
+
+    let mut vte_only = term(20, 3);
+    vte_only.advance_vte_only(stream);
+    assert_terms_equal_cell_by_cell(&whole, &vte_only, false, "graphics vs vte_only");
+
+    for k in 0..=stream.len() {
+        let mut t = term(20, 3);
+        t.advance(&stream[..k]);
+        t.advance(&stream[k..]);
+        assert_terms_equal_cell_by_cell(&whole, &t, false, &format!("graphics split {k}"));
+        assert_eq!(t.core.ascii_span_bytes, 22, "graphics split {k}");
+    }
+
+    // REP after a DEC graphics span repeats the mapped box-drawing character.
+    let mut rep = term(10, 2);
+    rep.advance(b"\x1b(0lq\x1b[3b");
+    assert_eq!(rep.core.ascii_span_calls, 1);
+    assert_eq!(rep.core.ascii_span_bytes, 2);
+    assert_eq!(line(&rep, 0), "┌────");
+    let mut vte_rep = term(10, 2);
+    vte_rep.advance_vte_only(b"\x1b(0lq\x1b[3b");
+    assert_terms_equal_cell_by_cell(&rep, &vte_rep, false, "graphics REP");
+}
+
+/// ESC, CSI, OSC, and DCS arriving mid-ASCII-run terminate the span at the exact ESC byte, route
+/// only Ground printable ASCII bytes into `print_ascii_span`, and match per-char dispatch across
+/// every split point.
+#[test]
+fn advance_esc_and_csi_mid_ascii_run() {
+    let cases: &[(&str, &[u8], u64, u64)] = &[
+        ("sgr mid-run", b"hello\x1b[31mworld\x1b[0m!", 3, 11),
+        ("esc save/restore mid-run", b"abcde\x1b7XY\x1b8Z", 3, 8),
+        ("cup mid-run", b"left\x1b[2;3Hmid\x1b[1;1HTOP", 3, 10),
+        (
+            "can and esc interrupting csi",
+            b"pre\x1b[1;2\x18mid\x1b[1;2\x1b[32mgreen",
+            3,
+            11,
+        ),
+    ];
+
+    for &(name, stream, want_calls, want_bytes) in cases {
+        let mut whole = term(20, 4);
+        whole.advance(stream);
+        assert_eq!(whole.core.ascii_span_calls, want_calls, "{name}: calls");
+        assert_eq!(whole.core.ascii_span_bytes, want_bytes, "{name}: bytes");
+
+        let mut vte_only = term(20, 4);
+        vte_only.advance_vte_only(stream);
+        assert_terms_equal_cell_by_cell(&whole, &vte_only, false, name);
+
+        for k in 0..=stream.len() {
+            let mut t = term(20, 4);
+            t.advance(&stream[..k]);
+            t.advance(&stream[k..]);
+            assert_terms_equal_cell_by_cell(&whole, &t, false, &format!("{name} split {k}"));
+            assert_eq!(
+                t.core.ascii_span_bytes, want_bytes,
+                "{name} split {k}: span bytes"
+            );
+        }
+    }
+
+    // Verify SGR colour boundaries and cursor positioning from the mid-run cases.
+    let mut sgr = term(20, 2);
+    sgr.advance(b"hello\x1b[31mworld\x1b[0m!");
+    assert_eq!(line(&sgr, 0), "helloworld!");
+    assert_eq!(sgr.row_cells(0)[4].fg, Color::DEFAULT);
+    assert_eq!(sgr.row_cells(0)[5].fg, Color::indexed(1));
+    assert_eq!(sgr.row_cells(0)[9].fg, Color::indexed(1));
+    assert_eq!(sgr.row_cells(0)[10].fg, Color::DEFAULT);
+
+    let mut esc = term(20, 2);
+    esc.advance(b"abcde\x1b7XY\x1b8Z");
+    assert_eq!(line(&esc, 0), "abcdeZY");
+
+    // OSC and DCS arriving mid-ASCII-run (with every split point).
+    let osc_dcs = b"pre\x1b]2;mid-title\x07mid\x1bP$qm\x1b\\post";
+    let mut whole = term(20, 2);
+    whole.advance(osc_dcs);
+    assert_eq!(whole.core.ascii_span_calls, 3);
+    assert_eq!(whole.core.ascii_span_bytes, 10);
+    assert_eq!(line(&whole, 0), "premidpost");
+    assert_eq!(whole.title(), "mid-title");
+    assert_eq!(whole.take_replies(), b"\x1bP1$r0m\x1b\\");
+    for k in 0..=osc_dcs.len() {
+        let mut t = term(20, 2);
+        t.advance(&osc_dcs[..k]);
+        t.advance(&osc_dcs[k..]);
+        assert_terms_equal_cell_by_cell(&whole, &t, false, &format!("osc/dcs split {k}"));
+        assert_eq!(t.title(), "mid-title", "osc/dcs split {k}");
+        assert_eq!(t.take_replies(), b"\x1bP1$r0m\x1b\\", "osc/dcs split {k}");
+        assert_eq!(t.core.ascii_span_bytes, 10, "osc/dcs split {k}");
+    }
+}

@@ -121,15 +121,22 @@ impl Core {
     }
 
     /// Writes a run of printable ASCII bytes (`0x20..=0x7E`) with the current pen as one span per row
-    /// (width 1 known, no per-char width lookup or grapheme work). Ready for Ground-state ASCII run
-    /// dispatch from `osc.rs`/`term.rs` once `term.rs` is free to edit, and pinned cell-by-cell against
-    /// [`Core::print_char`] in tests.
-    #[allow(dead_code)]
+    /// (width 1 known, no per-char width lookup or grapheme work). Called directly from the Ground-state
+    /// ASCII fast path in `osc.rs` and pinned cell-by-cell against [`Core::print_char`] in tests.
     pub(crate) fn print_ascii_span(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         debug_assert!(bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)));
+        #[cfg(test)]
+        {
+            self.ascii_span_calls += 1;
+            self.ascii_span_bytes += bytes.len() as u64;
+        }
+        if bytes.len() == 1 {
+            self.print_char(bytes[0] as char);
+            return;
+        }
         if self.cur.g[self.cur.gl & 1] != Charset::Ascii || self.modes.insert {
             for &b in bytes {
                 self.print_char(b as char);
@@ -187,7 +194,6 @@ impl Core {
                 if self.selection.is_some() {
                     self.selection_touched(row);
                 }
-                self.last_char = Some(last as char);
                 self.cur.col = cols - 1;
                 self.cur.pending = false;
                 break;
@@ -217,7 +223,6 @@ impl Core {
             if self.selection.is_some() {
                 self.selection_touched(row);
             }
-            self.last_char = Some(rest[k - 1] as char);
             if col + k >= cols {
                 self.cur.col = cols - 1;
                 self.cur.pending = self.modes.autowrap;
@@ -226,6 +231,7 @@ impl Core {
             }
             rest = &rest[k..];
         }
+        self.last_char = Some(bytes[bytes.len() - 1] as char);
     }
 
     fn print_cell(&mut self, c: char, w: usize) {

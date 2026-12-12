@@ -423,6 +423,11 @@ pub struct Core {
     pub(crate) palette_dirty: bool,
     /// The cell's size in pixels, for XTWINOPS 14 and 16 (the window sets it).
     pub(crate) cell_px: (u32, u32),
+    /// Ground-state ASCII span routing counters, for tests that pin the fast path.
+    #[cfg(test)]
+    pub(crate) ascii_span_calls: u64,
+    #[cfg(test)]
+    pub(crate) ascii_span_bytes: u64,
 }
 
 /// A tab's emulator.
@@ -498,6 +503,10 @@ impl Core {
             prompt_mark: None,
             palette_dirty: false,
             cell_px: (10, 20),
+            #[cfg(test)]
+            ascii_span_calls: 0,
+            #[cfg(test)]
+            ascii_span_bytes: 0,
             cfg,
         }
     }

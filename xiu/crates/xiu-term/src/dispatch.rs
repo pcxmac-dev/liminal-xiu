@@ -67,6 +67,7 @@ impl Perform for Core {
         self.print_char(c);
     }
 
+    #[inline]
     fn execute(&mut self, byte: u8) {
         match byte {
             0x07 => self.event(Event::Bell),
@@ -721,6 +722,12 @@ fn unhex(s: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl OscSink for Core {
+    #[inline]
+    fn print_ascii(&mut self, bytes: &[u8]) -> bool {
+        self.print_ascii_span(bytes);
+        true
+    }
+
     fn osc(&mut self, data: &[u8], bel: bool) {
         self.handle_osc(data, bel);
     }

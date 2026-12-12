@@ -17,7 +17,7 @@
 //!   not the first character's), so the reader holds an incomplete sequence at a chunk's end until it is whole. A pty
 //!   read can end anywhere, so this is the terminal's own need, found by the differential test.
 
-use memchr::memchr;
+use memchr::memchr3;
 
 /// OSC 52's cap: a program's copy (question 5).
 pub const CAP_CLIPBOARD: usize = 1 << 20;
@@ -26,6 +26,12 @@ pub const CAP_OTHER: usize = 4 << 10;
 
 /// What the reader hands on, beside `vte`'s own callbacks.
 pub trait OscSink {
+    /// A run of printable ASCII bytes (`0x20..=0x7E`) in Ground state. Returns `true` if handled,
+    /// or `false` to fall back to `vte::Parser`.
+    #[inline]
+    fn print_ascii(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
     /// An OSC string begins: the reader hands `vte` a CAN in place of its `]` next.
     fn osc_begin(&mut self) {}
     /// A whole string within its cap; `bel` when BEL ended it (an answer ends as its query did).
@@ -38,9 +44,17 @@ pub trait OscSink {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
+    /// `vte` is in `Ground` (with no partial UTF-8 sequence buffered in `vte`).
     Ground,
-    /// After an ESC that `vte` has: waiting for `]`.
+    /// After an ESC that `vte` has: waiting for `]` or an escape transition.
     Escape,
+    /// `vte` is in `EscapeIntermediate` (`ESC` followed by `0x20..=0x2F`).
+    EscapeIntermediate,
+    /// `vte` is in a CSI state (`CsiEntry`, `CsiParam`, `CsiIntermediate`, or `CsiIgnore`).
+    Csi,
+    /// `vte` is in a DCS or SOS/PM/APC string (`Dcs*` or `SosPmApcString`).
+    String,
+    /// Collecting an OSC string (`vte` was reset to `Ground` via CAN).
     Osc,
 }
 
@@ -105,6 +119,50 @@ fn incomplete_tail(b: &[u8]) -> usize {
 #[inline]
 fn stays_in_escape(b: u8) -> bool {
     matches!(b, 0x00..=0x17 | 0x19 | 0x1B..=0x1F | 0x7F..=0xFF)
+}
+
+/// Length of the leading contiguous run of printable ASCII bytes (`0x20..=0x7E`), given `bytes` is
+/// non-empty and `bytes[0]` is already known to be printable ASCII.
+#[inline]
+fn ascii_run_len(bytes: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO_20: u64 = 0x2020_2020_2020_2020;
+    const LO_01: u64 = 0x0101_0101_0101_0101;
+    let n = bytes.len();
+    let mut j = 1;
+    if j < n && bytes[j].wrapping_sub(0x20) < 0x5F {
+        j = 2;
+        while j + 8 <= n {
+            let w = u64::from_ne_bytes(bytes[j..j + 8].try_into().unwrap());
+            if (w | w.wrapping_sub(LO_20) | w.wrapping_add(LO_01)) & HI != 0 {
+                break;
+            }
+            j += 8;
+        }
+        while j < n && bytes[j].wrapping_sub(0x20) < 0x5F {
+            j += 1;
+        }
+    }
+    j
+}
+
+/// Scans a CSI sequence from `start` until a byte that exits CSI (`Ground` or `Escape`).
+/// Returns `Some((index, next_state))` for the exiting byte, or `None` if CSI stays open.
+#[inline]
+fn scan_csi(bytes: &[u8], start: usize) -> Option<(usize, State)> {
+    let mut j = start;
+    let n = bytes.len();
+    while j < n {
+        let b = bytes[j];
+        if matches!(b, 0x18 | 0x1A | 0x40..=0x7E) {
+            return Some((j, State::Ground));
+        }
+        if b == 0x1B {
+            return Some((j, State::Escape));
+        }
+        j += 1;
+    }
+    None
 }
 
 impl OscReader {
@@ -200,6 +258,7 @@ impl OscReader {
         let n = bytes.len();
         let mut i = 0;
         if self.carry_len > 0 {
+            debug_assert_eq!(self.state, State::Ground);
             let need = utf8_len(self.carry[0]);
             while i < n && self.carry_len < need && bytes[i] & 0xC0 == 0x80 {
                 self.carry[self.carry_len] = bytes[i];
@@ -213,24 +272,104 @@ impl OscReader {
             let held = self.carry;
             let k = std::mem::take(&mut self.carry_len);
             parser.advance(perf, &held[..k]);
+            if k < need && bytes[i] < 0x80 && bytes[i] != 0x1B {
+                // `held[..k]` may have left `vte` in its partial-UTF-8 state; hand it the cutting
+                // ASCII byte so `vte` flushes U+FFFD, handles the byte, and returns to Ground.
+                parser.advance(perf, &bytes[i..i + 1]);
+                i += 1;
+            }
         }
         while i < n {
             match self.state {
-                State::Ground => match memchr(0x1B, &bytes[i..]) {
-                    None => {
-                        let rest = &bytes[i..];
-                        let tail = incomplete_tail(rest);
-                        parser.advance(perf, &rest[..rest.len() - tail]);
-                        self.carry[..tail].copy_from_slice(&rest[rest.len() - tail..]);
-                        self.carry_len = tail;
-                        return;
+                State::Ground => {
+                    let b = bytes[i];
+                    if b.wrapping_sub(0x20) < 0x5F {
+                        let len = ascii_run_len(&bytes[i..]);
+                        let run = &bytes[i..i + len];
+                        if !perf.print_ascii(run) {
+                            parser.advance(perf, run);
+                        }
+                        i += len;
+                    } else if b == 0x1B {
+                        match bytes.get(i + 1).copied() {
+                            Some(b'[') => match scan_csi(bytes, i + 2) {
+                                Some((end, next_state)) => {
+                                    parser.advance(perf, &bytes[i..=end]);
+                                    self.state = next_state;
+                                    i = end + 1;
+                                }
+                                None => {
+                                    parser.advance(perf, &bytes[i..n]);
+                                    self.state = State::Csi;
+                                    return;
+                                }
+                            },
+                            Some(
+                                0x18
+                                | 0x1A
+                                | 0x30..=0x4F
+                                | 0x51..=0x57
+                                | 0x59
+                                | 0x5A
+                                | 0x5C
+                                | 0x60..=0x7E,
+                            ) => {
+                                // Single-byte ESC dispatch (e.g. ESC \, ESC 7, ESC 8, ESC M, ESC c)
+                                // or ESC CAN/SUB: `vte` handles both and stays in Ground.
+                                parser.advance(perf, &bytes[i..i + 2]);
+                                i += 2;
+                            }
+                            _ => {
+                                parser.advance(perf, &bytes[i..i + 1]);
+                                self.state = State::Escape;
+                                i += 1;
+                            }
+                        }
+                    } else if b < 0x20 {
+                        // C0 controls in Ground (not ESC): `vte` executes each and stays in Ground.
+                        perf.execute(b);
+                        i += 1;
+                        while i < n && bytes[i] < 0x20 && bytes[i] != 0x1B {
+                            perf.execute(bytes[i]);
+                            i += 1;
+                        }
+                    } else if b == 0x7F {
+                        // DEL in Ground: `vte` 0.15 prints it (as U+007F) and stays in Ground, so hand it on.
+                        parser.advance(perf, &bytes[i..i + 1]);
+                        i += 1;
+                    } else {
+                        // Non-ASCII (`0x80..=0xFF`) in Ground: scan contiguous non-ASCII bytes and
+                        // hand them to `vte` as one UTF-8 chunk, holding an incomplete tail across
+                        // chunk boundaries.
+                        let mut j = i + 1;
+                        while j < n && bytes[j] >= 0x80 {
+                            j += 1;
+                        }
+                        if j == n {
+                            let rest = &bytes[i..n];
+                            let tail = incomplete_tail(rest);
+                            if tail < rest.len() {
+                                parser.advance(perf, &rest[..rest.len() - tail]);
+                            }
+                            self.carry[..tail].copy_from_slice(&rest[rest.len() - tail..]);
+                            self.carry_len = tail;
+                            return;
+                        }
+                        let tail = incomplete_tail(&bytes[i..j]);
+                        if tail > 0 && bytes[j] != 0x1B {
+                            // Include the single following ASCII byte (not ESC) so `vte` flushes
+                            // U+FFFD, handles that byte, and is guaranteed back in Ground.
+                            parser.advance(perf, &bytes[i..=j]);
+                            i = j + 1;
+                        } else {
+                            // Either `&bytes[i..j]` ends in Ground (`tail == 0`), or `bytes[j]` is
+                            // ESC (the next iteration hands ESC to `vte`, which flushes U+FFFD and
+                            // enters Escape).
+                            parser.advance(perf, &bytes[i..j]);
+                            i = j;
+                        }
                     }
-                    Some(k) => {
-                        parser.advance(perf, &bytes[i..i + k + 1]);
-                        i += k + 1;
-                        self.state = State::Escape;
-                    }
-                },
+                }
                 State::Escape => {
                     let b = bytes[i];
                     if b == b']' {
@@ -246,11 +385,84 @@ impl OscReader {
                         }
                         parser.advance(perf, &bytes[i..j]);
                         i = j;
+                    } else if b == b'[' {
+                        match scan_csi(bytes, i + 1) {
+                            Some((end, next_state)) => {
+                                parser.advance(perf, &bytes[i..=end]);
+                                self.state = next_state;
+                                i = end + 1;
+                            }
+                            None => {
+                                parser.advance(perf, &bytes[i..n]);
+                                self.state = State::Csi;
+                                return;
+                            }
+                        }
+                    } else if matches!(b, b'P' | b'X' | b'^' | b'_') {
+                        parser.advance(perf, &bytes[i..i + 1]);
+                        self.state = State::String;
+                        i += 1;
+                    } else if matches!(b, 0x20..=0x2F) {
+                        parser.advance(perf, &bytes[i..i + 1]);
+                        self.state = State::EscapeIntermediate;
+                        i += 1;
                     } else {
-                        // CAN, SUB or any other byte: no OSC; the ground path hands it on
+                        // CAN, SUB, or any single-byte ESC final: `vte` returns to Ground.
+                        parser.advance(perf, &bytes[i..i + 1]);
                         self.state = State::Ground;
+                        i += 1;
                     }
                 }
+                State::EscapeIntermediate => {
+                    let mut j = i;
+                    while j < n {
+                        let b = bytes[j];
+                        if matches!(b, 0x18 | 0x1A | 0x30..=0x7E) {
+                            parser.advance(perf, &bytes[i..=j]);
+                            self.state = State::Ground;
+                            i = j + 1;
+                            break;
+                        }
+                        if b == 0x1B {
+                            parser.advance(perf, &bytes[i..=j]);
+                            self.state = State::Escape;
+                            i = j + 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j == n {
+                        parser.advance(perf, &bytes[i..n]);
+                        return;
+                    }
+                }
+                State::Csi => match scan_csi(bytes, i) {
+                    Some((end, next_state)) => {
+                        parser.advance(perf, &bytes[i..=end]);
+                        self.state = next_state;
+                        i = end + 1;
+                    }
+                    None => {
+                        parser.advance(perf, &bytes[i..n]);
+                        return;
+                    }
+                },
+                State::String => match memchr3(0x1B, 0x18, 0x1A, &bytes[i..]) {
+                    None => {
+                        parser.advance(perf, &bytes[i..]);
+                        return;
+                    }
+                    Some(k) => {
+                        let end = i + k;
+                        parser.advance(perf, &bytes[i..=end]);
+                        self.state = if bytes[end] == 0x1B {
+                            State::Escape
+                        } else {
+                            State::Ground
+                        };
+                        i = end + 1;
+                    }
+                },
                 State::Osc => {
                     let mut j = i;
                     while j < n && bytes[j] >= 0x20 {
@@ -352,6 +564,12 @@ pub(crate) mod tests {
     }
 
     impl OscSink for Rec {
+        fn print_ascii(&mut self, bytes: &[u8]) -> bool {
+            for &b in bytes {
+                self.ev.push(Ev::Print(b as char));
+            }
+            true
+        }
         fn osc_begin(&mut self) {
             self.drop_can = true;
         }
@@ -592,5 +810,54 @@ pub(crate) mod tests {
             }
             assert!(can[0][0], "round {round}: the OSC strings differ");
         }
+    }
+
+    /// `ascii_run_len` stops at every non-printable byte (control, DEL, non-ASCII) across SWAR
+    /// word boundaries, and `OscReader` hands only Ground printable ASCII runs to `print_ascii`.
+    #[test]
+    fn ascii_run_len_and_span_routing_boundaries() {
+        for stop in [0x00u8, 0x0A, 0x0D, 0x1B, 0x1F, 0x7F, 0x80, 0xC2, 0xFF] {
+            for pos in 1..24 {
+                let mut buf = vec![b'~'; 32];
+                buf[0] = b' ';
+                buf[pos] = stop;
+                assert_eq!(ascii_run_len(&buf), pos, "stop={stop:#04x} at pos={pos}");
+            }
+        }
+        let all = vec![b'A'; 25];
+        assert_eq!(ascii_run_len(&all), 25);
+
+        #[derive(Default)]
+        struct SpanRec {
+            spans: Vec<Vec<u8>>,
+            prints: Vec<char>,
+        }
+        impl Perform for SpanRec {
+            fn print(&mut self, c: char) {
+                self.prints.push(c);
+            }
+        }
+        impl OscSink for SpanRec {
+            fn print_ascii(&mut self, bytes: &[u8]) -> bool {
+                self.spans.push(bytes.to_vec());
+                true
+            }
+            fn osc(&mut self, _data: &[u8], _bel: bool) {}
+            fn osc_capped(&mut self, _num: Option<u32>, _len: usize) {}
+        }
+
+        let mut parser = vte::Parser::new();
+        let mut reader = OscReader::new();
+        let mut rec = SpanRec::default();
+        reader.advance(
+            &mut parser,
+            &mut rec,
+            b"hello world\x1b[31mred\r\n\x1b]2;title\x07\x1bP$qm\x1b\\\x1b_apc\x1b\\next",
+        );
+        assert_eq!(
+            rec.spans,
+            vec![b"hello world".to_vec(), b"red".to_vec(), b"next".to_vec()]
+        );
+        assert!(rec.prints.is_empty());
     }
 }
